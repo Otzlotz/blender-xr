@@ -1577,12 +1577,9 @@ static void wm_xr_session_events_dispatch(const wmWindowManager *wm,
                                               haptic,
                                               &val);
 
-        /* VR UI panel: its click action is handled here directly, and while a controller points
+        /* VR UI panel: its own actions are handled here directly, and while a controller points
          * at the panel no other action of that controller is started. */
-        if (wm_xr_ui_panel_is_click_action(action)) {
-          if (val != KM_NOTHING) {
-            wm_xr_ui_panel_click(wm, session_state, subaction_path, val);
-          }
+        if (wm_xr_ui_panel_action_handle(wm, session_state, action, subaction_path, val)) {
           continue;
         }
         if ((val == KM_PRESS) && !was_active_modal_subaction &&

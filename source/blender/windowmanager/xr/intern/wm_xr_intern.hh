@@ -105,6 +105,10 @@ struct wmXrUiPanelState {
   char press_path[64]; /* #XR_MAX_USER_PATH_LENGTH. */
   /** Controller (OpenXR user path) that last moved the cursor. */
   char pointer_path[64]; /* #XR_MAX_USER_PATH_LENGTH. */
+  /** Controller (OpenXR user path) that holds the panel to move it, empty if none. */
+  char grab_path[64]; /* #XR_MAX_USER_PATH_LENGTH. */
+  /** Panel transform relative to the grabbing controller. */
+  float grab_offset[4][4];
   /** Last cursor position sent to the window (window pixel coordinates). */
   int cursor_xy[2];
   bool has_cursor;
@@ -253,8 +257,14 @@ struct wmXrController {
 
   /** Whether the aim ray points at (or is pressing on) the VR UI panel. */
   bool ui_panel_hit;
-  /** Hit location on the panel (0..1 from the bottom left corner). */
+  /** Hit location on the panel (0..1 from the bottom left corner), smoothed. */
   float ui_panel_uv[2];
+  /** Whether #ui_panel_uv holds the value of the previous update, for smoothing. */
+  bool ui_panel_uv_valid;
+  /** Scrolling direction while the scroll action is held (1: up, -1: down, 0: none). */
+  int ui_panel_scroll_dir;
+  /** Time (seconds) of the next repeated scroll step. */
+  double ui_panel_scroll_next_time;
   /** Hit location in world space. */
   float ui_panel_hit_loc[3];
 };
@@ -383,13 +393,15 @@ void wm_xr_ui_panel_operatortypes_register();
 void wm_xr_ui_panel_free(wmXrSessionState *state);
 /** Update which controllers point at the panel and move the window's cursor accordingly. */
 void wm_xr_ui_panel_actions_update(const wmWindowManager *wm, wmXrSessionState *state);
-/** Whether \a action is the dedicated action to click on the panel (#WM_OT_xr_ui_click). */
-bool wm_xr_ui_panel_is_click_action(const wmXrAction *action);
-/** Handle the press or release of the panel click action. */
-void wm_xr_ui_panel_click(const wmWindowManager *wm,
-                          wmXrSessionState *state,
-                          const char *subaction_path,
-                          short val);
+/**
+ * Handle an event of the panel's own XR actions (click, grab, scroll), which are processed
+ * directly instead of running their operators. Returns false if \a action is not one of them.
+ */
+bool wm_xr_ui_panel_action_handle(const wmWindowManager *wm,
+                                  wmXrSessionState *state,
+                                  const wmXrAction *action,
+                                  const char *subaction_path,
+                                  short val);
 /**
  * Whether the controller is currently used for the panel. Other actions of this controller are
  * not started then, so e.g. the trigger does not teleport while clicking a button.
