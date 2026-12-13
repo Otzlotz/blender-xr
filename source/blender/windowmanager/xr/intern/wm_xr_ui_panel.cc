@@ -693,7 +693,7 @@ void wm_xr_ui_panel_draw(const wmXrSessionState *state)
     immBindBuiltinProgram(GPU_SHADER_3D_UNIFORM_COLOR);
     if (panel.grab_path[0] != '\0') {
       /* Highlight the frame while the panel is moved. */
-      immUniformColor4f(0.3f, 0.55f, 1.0f, 1.0f);
+      immUniformColor4fv(wmXrUiPanelState::accent_color);
     }
     else {
       immUniformColor4f(0.1f, 0.1f, 0.1f, 1.0f);
@@ -739,10 +739,10 @@ void wm_xr_ui_panel_draw(const wmXrSessionState *state)
       }
       const bool is_pressing = STREQ(panel.press_path, controller.subaction_path);
       if (is_pressing) {
-        immUniformColor4f(1.0f, 0.55f, 0.1f, 1.0f);
+        immUniformColor4fv(wmXrUiPanelState::accent_color);
       }
       else {
-        immUniformColor4f(1.0f, 1.0f, 1.0f, 1.0f);
+        immUniformColor4fv(wmXrUiPanelState::hover_color);
       }
       const float x = (controller.ui_panel_uv[0] - 0.5f) * panel.size[0];
       const float y = (controller.ui_panel_uv[1] - 0.5f) * panel.size[1];

@@ -369,7 +369,9 @@ static void wm_xr_controller_aim_draw(const XrSessionSettings *settings, wmXrSes
   immUniform1f("lineWidth", 3.0f * U.pixelsize);
 
   if (draw_ray) {
-    const float color[4] = {0.33f, 0.33f, 1.0f, 0.5f};
+    /* Blender orange, opaque while pointing at the VR UI panel. */
+    const float color[4] = {UNPACK3(wmXrUiPanelState::accent_color), 0.5f};
+    const float *color_panel = wmXrUiPanelState::accent_color;
     const float scale = settings->clip_end;
     float ray[3];
 
@@ -394,7 +396,7 @@ static void wm_xr_controller_aim_draw(const XrSessionSettings *settings, wmXrSes
 
       immAttrSkip(col);
       immVertex3fv(pos, mat[3]);
-      immAttr4fv(col, color);
+      immAttr4fv(col, controller.ui_panel_hit ? color_panel : color);
       immVertex3fv(pos, ray);
 
       immEnd();

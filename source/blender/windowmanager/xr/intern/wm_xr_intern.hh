@@ -112,6 +112,12 @@ struct wmXrUiPanelState {
   /** Last cursor position sent to the window (window pixel coordinates). */
   int cursor_xy[2];
   bool has_cursor;
+
+  /* Constants. */
+  /** Blender orange (#E87D0D), for the pressed cursor, the grab frame and the ray. */
+  static constexpr float accent_color[4] = {0.91f, 0.49f, 0.05f, 1.0f};
+  /** Light Blender orange (#FFA028), for the hover cursor. */
+  static constexpr float hover_color[4] = {1.0f, 0.63f, 0.16f, 1.0f};
 };
 
 struct wmXrSessionState {
