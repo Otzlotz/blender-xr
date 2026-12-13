@@ -667,9 +667,9 @@ bool wm_xr_ui_surface_ray_hit(const wmXrUiSurface &surface,
                               float r_xy[2],
                               float r_hit_base[3],
                               float *r_dist);
-/** Index of the pressable button at \a xy (surface pixels), -1 if none. */
 /** Place the labels of a radial surface (call after adding all buttons). */
 void wm_xr_ui_surface_radial_layout(wmXrUiSurface &surface);
+/** Index of the pressable button at \a xy (surface pixels), -1 if none. */
 int wm_xr_ui_surface_button_at(const wmXrUiSurface &surface, const float xy[2]);
 /** Redraw the off-screen texture if needed. Needs an active GPU context (not the XR one). */
 void wm_xr_ui_surface_render(wmXrUiSurface &surface);
@@ -714,12 +714,15 @@ void wm_xr_ui_panel_actions_update(const wmWindowManager *wm, wmXrSessionState *
 /**
  * Handle an event of the panel's own XR actions (click, grab, scroll), which are processed
  * directly instead of running their operators. Returns false if \a action is not one of them.
+ * \param is_repeat: \a val is #KM_PRESS because the button is still held (modal actions report
+ * a press on every update), not because it was just pressed.
  */
 bool wm_xr_ui_panel_action_handle(const wmWindowManager *wm,
                                   wmXrSessionState *state,
                                   const wmXrAction *action,
                                   const char *subaction_path,
-                                  short val);
+                                  short val,
+                                  bool is_repeat);
 /**
  * Whether the controller is currently used for the panel. Other actions of this controller are
  * not started then, so e.g. the trigger does not teleport while clicking a button.

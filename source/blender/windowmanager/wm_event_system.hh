@@ -167,10 +167,6 @@ void wm_event_add_ghostevent(wmWindowManager *wm,
 #ifdef WITH_XR_OPENXR
 void wm_event_add_xrevent(wmWindow *win, wmXrActionData *actiondata, short val);
 /**
- * Add a mouse event (#MOUSEMOVE, mouse buttons or wheel) at window coordinates \a xy, as if it
- * came from the OS. Used to operate a window's UI from VR controllers.
- */
-/**
  * Add a mouse or keyboard event to \a win as if it came from the OS (for the VR UI panel).
  * \param xy: Cursor position in window coordinates, null to keep the current one.
  * \param modifier: Extra modifier keys for this event only (virtual modifier keys in VR).
