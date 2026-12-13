@@ -35,6 +35,13 @@ class GHOST_XrSession {
 
   bool isRunning() const;
   void getRuntimeName(char *r_runtime_name);
+  /**
+   * Interaction profile (controller type) currently used for \a subaction_path, e.g.
+   * "/interaction_profiles/oculus/touch_controller". Empty if none is active (yet).
+   */
+  void getInteractionProfile(const char *subaction_path,
+                             char *r_profile,
+                             size_t r_profile_maxncpy);
   bool needsUpsideDownDrawing() const;
 
   void unbindGraphicsContext(); /* Public so context can ensure it's unbound as needed. */

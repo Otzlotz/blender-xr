@@ -6616,23 +6616,41 @@ void wm_event_add_xrevent(wmWindow *win, wmXrActionData *actiondata, short val)
   WM_event_add(win, &event);
 }
 
-void wm_event_add_xr_ui_mouse(wmWindow *win,
-                              const wmEventType type,
-                              const short val,
-                              const int xy[2])
+void wm_event_add_xr_ui(wmWindow *win,
+                        const wmEventType type,
+                        const short val,
+                        const int xy[2],
+                        const wmEventModifierFlag modifier,
+                        const char *utf8)
 {
-  /* Inject a mouse event into a window as if it came from the OS, used to operate a window's UI
-   * that is displayed inside the VR session (see `wm_xr_ui_panel.cc`). This mirrors the logic of
-   * #wm_event_add_ghostevent (and #WM_event_add_simulate), without requiring GHOST data. */
+  /* Inject a mouse or keyboard event into a window as if it came from the OS, used to operate a
+   * window's UI that is displayed inside the VR session (see `wm_xr_ui_panel.cc`). This mirrors
+   * the logic of #wm_event_add_ghostevent (and #WM_event_add_simulate), without requiring GHOST
+   * data.
+   *
+   * The virtual modifier keys of the VR UI (\a modifier) only apply to this event, they are
+   * combined with the real keyboard modifiers but never stored in the window's event state, so
+   * they can't get stuck. */
   wmEvent *event_state = win->runtime->eventstate;
 
   wmEvent event = *event_state;
   event.flag = eWM_EventFlag(0);
   event.prev_type = event.type;
   event.prev_val = event.val;
-  copy_v2_v2_int(event.xy, xy);
+  if (xy) {
+    copy_v2_v2_int(event.xy, xy);
+  }
   event.type = type;
   event.val = val;
+  event.modifier = wmEventModifierFlag(event_state->modifier | modifier);
+  event.keymodifier = EVENT_NONE;
+  memset(event.utf8_buf, 0, sizeof(event.utf8_buf));
+  if (utf8 && (val == KM_PRESS) && ISKEYBOARD(type)) {
+    const int utf8_len = BLI_str_utf8_size_or_error(utf8);
+    if (utf8_len > 0 && utf8_len <= int(sizeof(event.utf8_buf))) {
+      memcpy(event.utf8_buf, utf8, size_t(utf8_len));
+    }
+  }
 
   if (type == MOUSEMOVE) {
     BLI_assert(val == KM_NOTHING);
@@ -6643,15 +6661,16 @@ void wm_event_add_xr_ui_mouse(wmWindow *win,
 
   copy_v2_v2_int(event_state->xy, event.xy);
 
-  if (ISMOUSE_BUTTON(type)) {
+  if (ISMOUSE_BUTTON(type) || ISKEYBOARD(type)) {
     BLI_assert(ELEM(val, KM_PRESS, KM_RELEASE));
     const uint64_t event_time_ms = uint64_t(BLI_time_now_seconds() * 1000.0);
+    /* `is_keyboard` is false so the virtual modifiers are not written into the event state. */
     wm_event_state_update_and_click_set_ex(&event,
                                            event_time_ms,
                                            event_state,
                                            &win->runtime->eventstate_prev_press_time_ms,
                                            false,
-                                           true);
+                                           ISMOUSE_BUTTON(type));
   }
 
   wm_event_add_intern(win, &event);

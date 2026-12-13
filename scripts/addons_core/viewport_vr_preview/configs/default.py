@@ -511,6 +511,123 @@ actionconfig_data = [
                     },
                 ),
                 (
+                    "ui_context",
+                    {
+                        "type": "FLOAT",
+                        "user_paths": ["/user/hand/left", "/user/hand/right"],
+                        "op": "wm.xr_ui_context",
+                        "op_mode": "MODAL",
+                        "bimanual": "False",
+                        "haptic_name": "",
+                        "haptic_match_user_paths": "False",
+                        "haptic_duration": "0.0",
+                        "haptic_frequency": "0.0",
+                        "haptic_amplitude": "0.0",
+                        "haptic_mode": "PRESS",
+                    },
+                    None,
+                    {
+                        "bindings": [
+                            (
+                                "huawei",
+                                {
+                                    "profile": "/interaction_profiles/huawei/controller",
+                                    "component_paths": [
+                                        "/input/home/click",
+                                        "/input/home/click",
+                                    ],
+                                    "threshold": "0.5",
+                                    "axis_region": "ANY",
+                                },
+                            ),
+                            (
+                                "index",
+                                {
+                                    "profile": "/interaction_profiles/valve/index_controller",
+                                    "component_paths": [
+                                        "/input/b/click",
+                                        "/input/b/click",
+                                    ],
+                                    "threshold": "0.5",
+                                    "axis_region": "ANY",
+                                },
+                            ),
+                            (
+                                "oculus",
+                                {
+                                    "profile": "/interaction_profiles/oculus/touch_controller",
+                                    "component_paths": [
+                                        "/input/y/click",
+                                        "/input/b/click",
+                                    ],
+                                    "threshold": "0.5",
+                                    "axis_region": "ANY",
+                                },
+                            ),
+                            (
+                                "reverb_g2",
+                                {
+                                    "profile": "/interaction_profiles/hp/mixed_reality_controller",
+                                    "component_paths": [
+                                        "/input/y/click",
+                                        "/input/b/click",
+                                    ],
+                                    "threshold": "0.5",
+                                    "axis_region": "ANY",
+                                },
+                            ),
+                            (
+                                "vive",
+                                {
+                                    "profile": "/interaction_profiles/htc/vive_controller",
+                                    "component_paths": [
+                                        "/input/trackpad/click",
+                                        "/input/trackpad/click",
+                                    ],
+                                    "threshold": "0.5",
+                                    "axis_region": "ANY",
+                                },
+                            ),
+                            (
+                                "vive_cosmos",
+                                {
+                                    "profile": "/interaction_profiles/htc/vive_cosmos_controller",
+                                    "component_paths": [
+                                        "/input/y/click",
+                                        "/input/b/click",
+                                    ],
+                                    "threshold": "0.5",
+                                    "axis_region": "ANY",
+                                },
+                            ),
+                            (
+                                "vive_focus",
+                                {
+                                    "profile": "/interaction_profiles/htc/vive_focus3_controller",
+                                    "component_paths": [
+                                        "/input/y/click",
+                                        "/input/b/click",
+                                    ],
+                                    "threshold": "0.5",
+                                    "axis_region": "ANY",
+                                },
+                            ),
+                            (
+                                "wmr",
+                                {
+                                    "profile": "/interaction_profiles/microsoft/motion_controller",
+                                    "component_paths": [
+                                        "/input/trackpad/click",
+                                        "/input/trackpad/click",
+                                    ],
+                                    "threshold": "0.5",
+                                    "axis_region": "ANY",
+                                },
+                            ),
+                        ],
+                    },
+                ),
+                (
                     "ui_grab",
                     {
                         "type": "FLOAT",

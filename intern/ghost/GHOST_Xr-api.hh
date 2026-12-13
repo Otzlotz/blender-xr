@@ -114,6 +114,14 @@ int GHOST_XrSessionIsRunning(const GHOST_IXrContext *xr_context);
  * Get the OpenXR runtime name for the session in \p xr_context.
  */
 void GHOST_XrSessionGetRuntimeName(GHOST_IXrContext *xr_context, char *r_runtime_name);
+/**
+ * Get the interaction profile (controller type) currently used for \a subaction_path (e.g.
+ * "/user/hand/left"). Empty string if unknown. Meant for diagnostics.
+ */
+void GHOST_XrSessionGetInteractionProfile(GHOST_IXrContext *xr_context,
+                                          const char *subaction_path,
+                                          char *r_profile,
+                                          size_t r_profile_maxncpy);
 
 /**
  * Check if \a xr_context has a session that requires an upside-down frame-buffer (compared to

@@ -170,7 +170,18 @@ void wm_event_add_xrevent(wmWindow *win, wmXrActionData *actiondata, short val);
  * Add a mouse event (#MOUSEMOVE, mouse buttons or wheel) at window coordinates \a xy, as if it
  * came from the OS. Used to operate a window's UI from VR controllers.
  */
-void wm_event_add_xr_ui_mouse(wmWindow *win, wmEventType type, short val, const int xy[2]);
+/**
+ * Add a mouse or keyboard event to \a win as if it came from the OS (for the VR UI panel).
+ * \param xy: Cursor position in window coordinates, null to keep the current one.
+ * \param modifier: Extra modifier keys for this event only (virtual modifier keys in VR).
+ * \param utf8: Text input of a key press, may be null.
+ */
+void wm_event_add_xr_ui(wmWindow *win,
+                        wmEventType type,
+                        short val,
+                        const int xy[2],
+                        wmEventModifierFlag modifier,
+                        const char *utf8);
 #endif
 
 void wm_event_do_depsgraph(bContext *C, bool is_after_open_file);

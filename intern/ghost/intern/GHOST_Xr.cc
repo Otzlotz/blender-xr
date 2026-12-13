@@ -87,6 +87,17 @@ void GHOST_XrSessionGetRuntimeName(GHOST_IXrContext *xr_context, char *r_runtime
   GHOST_XR_CAPI_CALL_RET(xr_session->getRuntimeName(r_runtime_name), xr_context);
 }
 
+void GHOST_XrSessionGetInteractionProfile(GHOST_IXrContext *xr_context,
+                                          const char *subaction_path,
+                                          char *r_profile,
+                                          size_t r_profile_maxncpy)
+{
+  GHOST_XrSession *xr_session = xr_context->getSession();
+  r_profile[0] = '\0';
+  GHOST_XR_CAPI_CALL_RET(
+      xr_session->getInteractionProfile(subaction_path, r_profile, r_profile_maxncpy), xr_context);
+}
+
 void GHOST_XrGraphicsContextBindFuncs(GHOST_IXrContext *xr_context,
                                       GHOST_XrGraphicsContextBindFn bind_fn,
                                       GHOST_XrGraphicsContextUnbindFn unbind_fn)

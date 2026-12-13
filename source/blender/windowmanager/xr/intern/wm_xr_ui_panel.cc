@@ -5,29 +5,39 @@
 /** \file
  * \ingroup wm
  *
- * \name Window-Manager XR UI Panel (experimental)
+ * \name Window-Manager XR UI Panels (experimental)
  *
- * Shows a regular Blender window as a floating panel inside the VR session, and lets the VR
- * controllers operate it:
- * - The window is composited into an off-screen texture every time it is redrawn
- *   (#wm_xr_ui_panel_window_draw_post), the texture is drawn as a quad in VR.
+ * Shows regular Blender windows as floating panels inside the VR session, and lets the VR
+ * controllers operate them:
+ * - Each window is composited into an off-screen texture every time it is redrawn
+ *   (#wm_xr_ui_panel_window_draw_post), the texture is drawn as a quad in VR. Up to
+ *   #XR_UI_PANELS_MAX windows can be shown at the same time.
  * - The aim ray of a controller acts as mouse cursor (#wm_xr_ui_panel_actions_update): the hit
  *   location on the quad is converted to window coordinates and sent to the window as
  *   #MOUSEMOVE event.
  * - Dedicated XR actions are handled directly (#wm_xr_ui_panel_action_handle):
- *   - #WM_OT_xr_ui_click (trigger): #LEFTMOUSE press/release.
+ *   - #WM_OT_xr_ui_click (trigger): #LEFTMOUSE press/release, presses VR-only buttons.
+ *   - #WM_OT_xr_ui_context (B/Y button): #RIGHTMOUSE press/release (context menus).
  *   - #WM_OT_xr_ui_grab (grip): move the panel with the controller.
  *   - #WM_OT_xr_ui_scroll (thumbstick up/down): repeated mouse wheel events.
  * - To make the desktop UI easier to use with a shaky ray, the cursor is smoothed, snaps to the
- *   nearest interactive button when close to it, and the window can use a larger UI scale
+ *   nearest interactive button when close to it, stays at the pressed location until the ray
+ *   moved clearly (so clicks don't turn into drags), and the window can use a larger UI scale
  *   (#wmWindowRuntime::xr_ui_scale).
+ * - VR-only widgets (see `wm_xr_ui_surface.cc`):
+ *   - A toolbar below each panel: virtual Ctrl/Shift/Alt keys, keyboard, pin mode (room, world,
+ *     hand), diagnostics, close.
+ *   - A virtual keyboard that opens automatically while a text or number field is edited.
+ *   - A resize handle at the bottom right corner of each panel.
  *
- * Since the window is real, everything inside it works as usual: buttons, sliders, menus,
+ * Since the windows are real, everything inside them works as usual: buttons, sliders, menus,
  * pop-ups, tooltips, add-on panels, any editor type.
  */
 
 #include "BLI_listbase.hh"
+#include "BLI_math_constants.hh"
 #include "BLI_math_matrix_c.hh"
+#include "BLI_math_rotation_c.hh"
 #include "BLI_math_vector_c.hh"
 #include "BLI_rect.hh"
 #include "BLI_string.hh"
@@ -44,6 +54,7 @@
 #include "DNA_screen_types.h"
 #include "DNA_windowmanager_types.h"
 
+#include "GPU_context.hh"
 #include "GPU_framebuffer.hh"
 #include "GPU_immediate.hh"
 #include "GPU_immediate_util.hh"
@@ -73,26 +84,65 @@ namespace blender {
 
 /** Panel size per window pixel, in base space units (meters at the default scale). */
 static constexpr float ui_panel_size_per_pixel = 0.0006f;
-/** Distance from the viewer at which the panel is placed. */
+/** Distance from the viewer at which new panels are placed. */
 static constexpr float ui_panel_distance = 0.7f;
-/** How far below eye level the panel center is placed. */
+/** How far below eye level new panels are placed. */
 static constexpr float ui_panel_height_offset = 0.15f;
+/** Horizontal angle between panels placed next to each other (degrees). */
+static constexpr float ui_panel_placement_angle = 40.0f;
+/** Range of the physical size factor of a panel. */
+static constexpr float ui_panel_scale_min = 0.3f;
+static constexpr float ui_panel_scale_max = 4.0f;
 
 /** Maximum distance (window pixels) at which the cursor snaps to a button. */
 static constexpr float ui_panel_snap_radius = 14.0f;
 /** Cursor smoothing: movements below this distance (window pixels) are damped. */
 static constexpr float ui_panel_smooth_distance = 40.0f;
 static constexpr float ui_panel_smooth_min_factor = 0.2f;
+/**
+ * While a mouse button is held, the cursor stays at the pressed location until the ray moved
+ * this far (window pixels), then the press becomes a drag. Avoids accidental drags when clicking
+ * with a shaky ray, while dragging number fields or sliders still works.
+ */
+static constexpr float ui_panel_drag_threshold = 12.0f;
 /** Interval of repeated scroll steps while the thumbstick is held (seconds). */
 static constexpr double ui_panel_scroll_interval = 0.08;
 
+/** Gap between a panel and the widgets attached to it (base space units, unscaled). */
+static constexpr float ui_panel_widget_gap = 0.01f;
+/** Size of the resize handle at the bottom right corner (base space units, unscaled). */
+static constexpr float ui_panel_handle_size = 0.035f;
+/** Interval of updates of the diagnostics text (seconds). */
+static constexpr double ui_panel_info_interval = 0.5;
+
 static const char *ui_click_ot_idname = "WM_OT_xr_ui_click";
+static const char *ui_context_ot_idname = "WM_OT_xr_ui_context";
 static const char *ui_grab_ot_idname = "WM_OT_xr_ui_grab";
 static const char *ui_scroll_ot_idname = "WM_OT_xr_ui_scroll";
 
 enum eXrUiScrollDirection {
   XR_UI_SCROLL_UP = 0,
   XR_UI_SCROLL_DOWN = 1,
+};
+
+/** Button IDs of the panel toolbar. */
+enum eXrUiToolbarButton {
+  XR_UI_TOOLBAR_CTRL = 1,
+  XR_UI_TOOLBAR_SHIFT,
+  XR_UI_TOOLBAR_ALT,
+  XR_UI_TOOLBAR_KEYBOARD,
+  XR_UI_TOOLBAR_PIN,
+  XR_UI_TOOLBAR_INFO,
+  XR_UI_TOOLBAR_CLOSE,
+};
+
+/** Result of #wm_xr_ui_panel_snap_to_button(). */
+enum eXrUiSnapResult {
+  XR_UI_SNAP_NONE = 0,
+  /** The cursor is over an interactive button already. */
+  XR_UI_SNAP_INSIDE,
+  /** The cursor was moved onto a nearby button. */
+  XR_UI_SNAP_SNAPPED,
 };
 
 /* -------------------------------------------------------------------- */
@@ -123,56 +173,159 @@ static void wm_xr_ui_panel_window_ui_scale_set(wmWindow *win, const float scale)
   WM_main_add_notifier(NC_SCREEN | NA_EDITED, nullptr);
 }
 
-static void wm_xr_ui_panel_disable(wmXrSessionState *state)
+static wmXrController *wm_xr_ui_panel_controller_find(wmXrSessionState *state,
+                                                      const char *subaction_path)
 {
-  wmXrUiPanelState &panel = state->ui_panel;
-  panel.is_enabled = false;
-  panel.is_placed = false;
-  panel.win = nullptr;
-  panel.has_cursor = false;
-  panel.press_path[0] = '\0';
-  panel.pointer_path[0] = '\0';
-  panel.grab_path[0] = '\0';
-  /* The off-screen buffer is kept until the session ends, it has to be freed with a GPU context
-   * active, see #wm_xr_ui_panel_free(). */
+  if (subaction_path[0] == '\0') {
+    return nullptr;
+  }
+  return static_cast<wmXrController *>(BLI_findstring(
+      &state->controllers, subaction_path, offsetof(wmXrController, subaction_path)));
+}
 
-  for (wmXrController &controller : state->controllers) {
-    controller.ui_panel_hit = false;
-    controller.ui_panel_uv_valid = false;
-    controller.ui_panel_scroll_dir = 0;
+static int wm_xr_ui_panel_index_of_window(const wmXrUiPanelState &ui, const wmWindow *win)
+{
+  for (int i = 0; i < XR_UI_PANELS_MAX; i++) {
+    if (ui.panels[i].win == win) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+static int wm_xr_ui_panel_count(const wmXrUiPanelState &ui)
+{
+  int count = 0;
+  for (const wmXrUiPanel &panel : ui.panels) {
+    if (panel.win) {
+      count++;
+    }
+  }
+  return count;
+}
+
+/** Virtual modifier keys that apply to the next event. */
+static wmEventModifierFlag wm_xr_ui_panel_modifier_get(const wmXrUiPanelState &ui)
+{
+  return wmEventModifierFlag(ui.modifier_once | ui.modifier_locked);
+}
+
+static void wm_xr_ui_panel_toolbars_tag(wmXrUiPanelState &ui)
+{
+  for (wmXrUiPanel &panel : ui.panels) {
+    panel.toolbar.is_dirty = true;
   }
 }
 
-/** Disable the panel and restore the UI scale of its window (if still open). */
-static void wm_xr_ui_panel_disable_and_restore(const wmWindowManager *wm, wmXrSessionState *state)
+/** One-shot modifier keys are used up by a click or key press. */
+static void wm_xr_ui_panel_modifier_once_clear(wmXrUiPanelState &ui)
 {
-  wmWindow *win = state->ui_panel.win;
-  if (wm_xr_ui_panel_window_is_valid(wm, win)) {
-    wm_xr_ui_panel_window_ui_scale_set(win, 1.0f);
+  if (ui.modifier_once != 0) {
+    ui.modifier_once = 0;
+    wm_xr_ui_panel_toolbars_tag(ui);
   }
-  wm_xr_ui_panel_disable(state);
+}
+
+/** Matrix with scale removed. */
+static void wm_xr_ui_panel_mat_normalized(const float mat[4][4], float r_mat[4][4])
+{
+  copy_m4_m4(r_mat, mat);
+  normalize_m4(r_mat);
+}
+
+/** Matrix of \a parent translated by \a x, \a y in its local XY plane. */
+static void wm_xr_ui_panel_mat_offset(const float parent[4][4],
+                                      const float x,
+                                      const float y,
+                                      float r_mat[4][4])
+{
+  copy_m4_m4(r_mat, parent);
+  madd_v3_v3fl(r_mat[3], parent[0], x);
+  madd_v3_v3fl(r_mat[3], parent[1], y);
+  /* Slightly in front, avoids z-fighting with the panel backdrop. */
+  madd_v3_v3fl(r_mat[3], parent[2], 0.0005f);
+}
+
+/** Remove a panel. GPU data stays allocated for reuse, see #wm_xr_ui_panel_free(). */
+static void wm_xr_ui_panel_remove(const wmWindowManager *wm, wmXrSessionState *state, int index)
+{
+  wmXrUiPanelState &ui = state->ui_panel;
+  wmXrUiPanel &panel = ui.panels[index];
+  if (wm_xr_ui_panel_window_is_valid(wm, panel.win)) {
+    if (panel.has_cursor) {
+      const int xy[2] = {-1, -1};
+      wm_event_add_xr_ui(panel.win, MOUSEMOVE, KM_NOTHING, xy, wmEventModifierFlag(0), nullptr);
+    }
+    wm_xr_ui_panel_window_ui_scale_set(panel.win, 1.0f);
+  }
+
+  GPUOffScreen *offscreen = panel.offscreen;
+  GPUOffScreen *toolbar_offscreen = panel.toolbar.offscreen;
+  panel = wmXrUiPanel{};
+  panel.offscreen = offscreen;
+  panel.toolbar.offscreen = toolbar_offscreen;
+
+  if (ui.keyboard_panel == index) {
+    ui.keyboard_panel = -1;
+    ui.keyboard_forced = false;
+  }
+  if (ui.info_panel == index) {
+    ui.info_panel = -1;
+  }
+
+  for (wmXrController &controller : state->controllers) {
+    if (controller.ui_panel_index == index) {
+      controller.ui_panel_index = -1;
+      controller.ui_panel_hit = false;
+      controller.ui_ray_target = XR_UI_RAY_TARGET_NONE;
+    }
+    if (controller.ui_panel_uv_index == index) {
+      controller.ui_panel_uv_index = -1;
+    }
+    if (controller.ui_press_surface == &panel.toolbar) {
+      controller.ui_press_surface = nullptr;
+    }
+    if (controller.ui_surface == &panel.toolbar) {
+      controller.ui_surface = nullptr;
+    }
+  }
+}
+
+static void wm_xr_ui_panel_remove_all(const wmWindowManager *wm, wmXrSessionState *state)
+{
+  for (int i = 0; i < XR_UI_PANELS_MAX; i++) {
+    if (state->ui_panel.panels[i].win) {
+      wm_xr_ui_panel_remove(wm, state, i);
+    }
+  }
 }
 
 void wm_xr_ui_panel_free(wmXrSessionState *state)
 {
-  wmXrUiPanelState &panel = state->ui_panel;
-  if (panel.offscreen) {
-    GPU_offscreen_free(panel.offscreen);
-    panel.offscreen = nullptr;
-  }
+  wmXrUiPanelState &ui = state->ui_panel;
   if (const wmWindowManager *wm = G_MAIN ? G_MAIN->wm.first() : nullptr) {
-    wm_xr_ui_panel_disable_and_restore(wm, state);
+    wm_xr_ui_panel_remove_all(wm, state);
   }
-  else {
-    wm_xr_ui_panel_disable(state);
+  for (wmXrUiPanel &panel : ui.panels) {
+    if (panel.offscreen) {
+      GPU_offscreen_free(panel.offscreen);
+    }
+    wm_xr_ui_surface_free(panel.toolbar);
+    panel = wmXrUiPanel{};
   }
+  wm_xr_ui_surface_free(ui.keyboard);
+  wm_xr_ui_surface_free(ui.info);
+  ui = wmXrUiPanelState{};
+  ui.keyboard_panel = -1;
+  ui.info_panel = -1;
 }
 
 /**
- * Place the panel in front of the viewer, upright and facing the viewer.
- * Base space is Z-up (see #wm_xr_session_base_pose_calc()).
+ * Place a new panel in front of the viewer, upright and facing the viewer. Further panels are
+ * placed next to it, alternating right and left. Base space is Z-up (see
+ * #wm_xr_session_base_pose_calc()).
  */
-static bool wm_xr_ui_panel_place(wmXrSessionState *state)
+static bool wm_xr_ui_panel_place(wmXrSessionState *state, wmXrUiPanel &panel)
 {
   if (!state->is_view_data_set) {
     return false;
@@ -187,6 +340,20 @@ static bool wm_xr_ui_panel_place(wmXrSessionState *state)
     copy_v3_fl3(forward, 0.0f, 1.0f, 0.0f);
   }
 
+  /* 0, +1, -1, +2, -2, ... steps for each panel that is placed already. */
+  int placed = 0;
+  for (const wmXrUiPanel &other : state->ui_panel.panels) {
+    if (other.win && other.is_placed && &other != &panel) {
+      placed++;
+    }
+  }
+  const int step = (placed + 1) / 2 * ((placed % 2) ? -1 : 1);
+  if (step != 0) {
+    float rot[3][3];
+    axis_angle_to_mat3_single(rot, 'Z', DEG2RADF(ui_panel_placement_angle * float(step)));
+    mul_m3_v3(rot, forward);
+  }
+
   const float up[3] = {0.0f, 0.0f, 1.0f};
   float x_axis[3], y_axis[3], z_axis[3];
   negate_v3_v3(z_axis, forward);
@@ -194,7 +361,7 @@ static bool wm_xr_ui_panel_place(wmXrSessionState *state)
   normalize_v3(x_axis);
   cross_v3_v3v3(y_axis, z_axis, x_axis);
 
-  float(*mat)[4] = state->ui_panel.mat_base;
+  float(*mat)[4] = panel.mat_base;
   unit_m4(mat);
   copy_v3_v3(mat[0], x_axis);
   copy_v3_v3(mat[1], y_axis);
@@ -202,49 +369,11 @@ static bool wm_xr_ui_panel_place(wmXrSessionState *state)
   madd_v3_v3v3fl(mat[3], viewer_mat[3], forward, ui_panel_distance);
   mat[3][2] -= ui_panel_height_offset;
 
-  state->ui_panel.is_placed = true;
+  panel.is_placed = true;
   return true;
 }
 
-/**
- * Intersect a controller aim ray (base space) with the panel.
- * \param unbounded: Also return hits outside of the panel rectangle (for dragging).
- */
-static bool wm_xr_ui_panel_ray_hit(const wmXrUiPanelState &panel,
-                                   const float panel_imat[4][4],
-                                   const float aim_mat_base[4][4],
-                                   const bool unbounded,
-                                   float r_uv[2],
-                                   float r_hit_base[3])
-{
-  float origin[3], dir[3];
-  mul_v3_m4v3(origin, panel_imat, aim_mat_base[3]);
-  /* The aim pose points along its negative Z axis. */
-  negate_v3_v3(dir, aim_mat_base[2]);
-  mul_mat3_m4_v3(panel_imat, dir);
-
-  if (fabsf(dir[2]) < 1e-6f) {
-    return false;
-  }
-  const float t = -origin[2] / dir[2];
-  if (t <= 0.0f) {
-    return false;
-  }
-
-  float hit[3];
-  madd_v3_v3v3fl(hit, origin, dir, t);
-
-  r_uv[0] = hit[0] / panel.size[0] + 0.5f;
-  r_uv[1] = hit[1] / panel.size[1] + 0.5f;
-  if (!unbounded && (r_uv[0] < 0.0f || r_uv[0] > 1.0f || r_uv[1] < 0.0f || r_uv[1] > 1.0f)) {
-    return false;
-  }
-
-  mul_v3_m4v3(r_hit_base, panel.mat_base, hit);
-  return true;
-}
-
-static void wm_xr_ui_panel_uv_to_window_xy(const wmXrUiPanelState &panel,
+static void wm_xr_ui_panel_uv_to_window_xy(const wmXrUiPanel &panel,
                                            const float uv[2],
                                            int r_xy[2])
 {
@@ -252,14 +381,30 @@ static void wm_xr_ui_panel_uv_to_window_xy(const wmXrUiPanelState &panel,
   r_xy[1] = int(uv[1] * float(panel.win_size[1]));
 }
 
-static wmXrController *wm_xr_ui_panel_controller_find(wmXrSessionState *state,
-                                                      const char *subaction_path)
+/** Whether any button of the window is in text or number editing. */
+static bool wm_xr_ui_panel_window_is_text_editing(wmWindow *win)
 {
-  if (subaction_path[0] == '\0') {
-    return nullptr;
+  bScreen *screen = WM_window_get_active_screen(win);
+  if (!screen) {
+    return false;
   }
-  return static_cast<wmXrController *>(BLI_findstring(
-      &state->controllers, subaction_path, offsetof(wmXrController, subaction_path)));
+  auto region_is_editing = [](ARegion *region) {
+    ui::Button *but = ui::region_find_active_but(region);
+    return but && ui::button_is_editing(but);
+  };
+  for (ARegion &region : screen->regionbase) {
+    if (region_is_editing(&region)) {
+      return true;
+    }
+  }
+  ED_screen_areas_iter (win, screen, area) {
+    for (ARegion &region : area->regionbase) {
+      if (region_is_editing(&region)) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 /** \} */
@@ -273,17 +418,582 @@ void wm_xr_ui_panel_window_draw_post(bContext *C, wmWindowManager *wm, wmWindow 
   if (!wm->xr.runtime) {
     return;
   }
-  wmXrUiPanelState &panel = wm->xr.runtime->session_state.ui_panel;
-  if (!panel.is_enabled || panel.win != win) {
+  wmXrUiPanelState &ui = wm->xr.runtime->session_state.ui_panel;
+  const int index = wm_xr_ui_panel_index_of_window(ui, win);
+  if (index == -1) {
     return;
   }
+  wmXrUiPanel &panel = ui.panels[index];
 
   wm_draw_window_to_offscreen(C, win, &panel.offscreen);
   if (panel.offscreen) {
     panel.win_size[0] = GPU_offscreen_width(panel.offscreen);
     panel.win_size[1] = GPU_offscreen_height(panel.offscreen);
-    panel.size[0] = float(panel.win_size[0]) * ui_panel_size_per_pixel;
-    panel.size[1] = float(panel.win_size[1]) * ui_panel_size_per_pixel;
+  }
+}
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name VR-only Widgets (toolbar, keyboard, diagnostics)
+ * \{ */
+
+/** Height of the toolbar in pixels. */
+static constexpr int ui_toolbar_height = 48;
+
+static void wm_xr_ui_panel_toolbar_build(const wmXrUiPanelState &ui,
+                                         wmXrUiPanel &panel,
+                                         const int index)
+{
+  wmXrUiSurface &toolbar = panel.toolbar;
+  const int hover = toolbar.hover_button;
+  const int press = toolbar.press_button;
+
+  const struct {
+    int id;
+    int width;
+    const char *label;
+  } items[] = {
+      {XR_UI_TOOLBAR_CTRL, 80, "Ctrl"},
+      {XR_UI_TOOLBAR_SHIFT, 80, "Shift"},
+      {XR_UI_TOOLBAR_ALT, 80, "Alt"},
+      {0, 16, nullptr},
+      {XR_UI_TOOLBAR_KEYBOARD, 120, "Keyboard"},
+      {0, 16, nullptr},
+      {XR_UI_TOOLBAR_PIN,
+       140,
+       (panel.anchor == XR_UI_PANEL_ANCHOR_HAND)  ? "Pin: Hand" :
+       (panel.anchor == XR_UI_PANEL_ANCHOR_WORLD) ? "Pin: World" :
+                                                    "Pin: Room"},
+      {XR_UI_TOOLBAR_INFO, 70, "Info"},
+      {XR_UI_TOOLBAR_CLOSE, 80, "Close"},
+  };
+
+  int width = 0;
+  for (const auto &item : items) {
+    width += item.width;
+  }
+  wm_xr_ui_surface_reset(toolbar, width, ui_toolbar_height, ui_panel_size_per_pixel * panel.scale);
+
+  const int modifier_items[][2] = {
+      {XR_UI_TOOLBAR_CTRL, KM_CTRL}, {XR_UI_TOOLBAR_SHIFT, KM_SHIFT}, {XR_UI_TOOLBAR_ALT, KM_ALT}};
+
+  int x = 0;
+  for (const auto &item : items) {
+    if (item.label) {
+      int flag = 0;
+      for (const auto &modifier_item : modifier_items) {
+        if (modifier_item[0] == item.id) {
+          if (ui.modifier_locked & modifier_item[1]) {
+            flag |= XR_UI_BUTTON_LOCKED;
+          }
+          else if (ui.modifier_once & modifier_item[1]) {
+            flag |= XR_UI_BUTTON_ACTIVE;
+          }
+        }
+      }
+      if ((item.id == XR_UI_TOOLBAR_KEYBOARD && ui.keyboard_panel == index) ||
+          (item.id == XR_UI_TOOLBAR_INFO && ui.info_panel == index))
+      {
+        flag |= XR_UI_BUTTON_ACTIVE;
+      }
+      const rcti rect = {x, x + item.width, 0, ui_toolbar_height};
+      wm_xr_ui_surface_button_add(toolbar, item.id, rect, item.label, flag);
+    }
+    x += item.width;
+  }
+
+  /* Keep the hover and press state (same layout every time). */
+  toolbar.hover_button = (hover < toolbar.buttons_len) ? hover : -1;
+  toolbar.press_button = (press < toolbar.buttons_len) ? press : -1;
+}
+
+/** Special keys of the virtual keyboard (character keys use their index in #keyboard_keys). */
+enum eXrUiKey {
+  XR_UI_KEY_ESC = 1000,
+  XR_UI_KEY_BACKSPACE,
+  XR_UI_KEY_TAB,
+  XR_UI_KEY_ENTER,
+  XR_UI_KEY_SHIFT,
+  XR_UI_KEY_SPACE,
+  XR_UI_KEY_LEFT,
+  XR_UI_KEY_RIGHT,
+  XR_UI_KEY_DELETE,
+  XR_UI_KEY_HIDE,
+};
+
+struct XrUiKeyDef {
+  /** Row, from the top. */
+  int row;
+  /** Width in key units. */
+  float width;
+  /** #eXrUiKey for special keys, 0 for character keys. */
+  int special;
+  const char *label;
+  const char *label_shift;
+  /** Event type (e.g. #EVT_AKEY), #EVT_UNKNOWNKEY for characters without own key type. */
+  int type;
+};
+
+/* German (QWERTZ) layout, with keys for text editing and navigation. */
+static const XrUiKeyDef keyboard_keys[] = {
+    {0, 1.25f, XR_UI_KEY_ESC, "Esc", "Esc", EVT_ESCKEY},
+    {0, 1, 0, "1", "!", EVT_ONEKEY},
+    {0, 1, 0, "2", "\"", EVT_TWOKEY},
+    {0, 1, 0, "3", "§", EVT_THREEKEY},
+    {0, 1, 0, "4", "$", EVT_FOURKEY},
+    {0, 1, 0, "5", "%", EVT_FIVEKEY},
+    {0, 1, 0, "6", "&", EVT_SIXKEY},
+    {0, 1, 0, "7", "/", EVT_SEVENKEY},
+    {0, 1, 0, "8", "(", EVT_EIGHTKEY},
+    {0, 1, 0, "9", ")", EVT_NINEKEY},
+    {0, 1, 0, "0", "=", EVT_ZEROKEY},
+    {0, 1, 0, "ß", "?", EVT_UNKNOWNKEY},
+    {0, 1.75f, XR_UI_KEY_BACKSPACE, "Back", "Back", EVT_BACKSPACEKEY},
+
+    {1, 1.5f, XR_UI_KEY_TAB, "Tab", "Tab", EVT_TABKEY},
+    {1, 1, 0, "q", "Q", EVT_QKEY},
+    {1, 1, 0, "w", "W", EVT_WKEY},
+    {1, 1, 0, "e", "E", EVT_EKEY},
+    {1, 1, 0, "r", "R", EVT_RKEY},
+    {1, 1, 0, "t", "T", EVT_TKEY},
+    {1, 1, 0, "z", "Z", EVT_ZKEY},
+    {1, 1, 0, "u", "U", EVT_UKEY},
+    {1, 1, 0, "i", "I", EVT_IKEY},
+    {1, 1, 0, "o", "O", EVT_OKEY},
+    {1, 1, 0, "p", "P", EVT_PKEY},
+    {1, 1, 0, "ü", "Ü", EVT_UNKNOWNKEY},
+    {1, 1.5f, 0, "+", "*", EVT_UNKNOWNKEY},
+
+    {2, 1.75f, XR_UI_KEY_DELETE, "Del", "Del", EVT_DELKEY},
+    {2, 1, 0, "a", "A", EVT_AKEY},
+    {2, 1, 0, "s", "S", EVT_SKEY},
+    {2, 1, 0, "d", "D", EVT_DKEY},
+    {2, 1, 0, "f", "F", EVT_FKEY},
+    {2, 1, 0, "g", "G", EVT_GKEY},
+    {2, 1, 0, "h", "H", EVT_HKEY},
+    {2, 1, 0, "j", "J", EVT_JKEY},
+    {2, 1, 0, "k", "K", EVT_KKEY},
+    {2, 1, 0, "l", "L", EVT_LKEY},
+    {2, 1, 0, "ö", "Ö", EVT_UNKNOWNKEY},
+    {2, 1, 0, "ä", "Ä", EVT_UNKNOWNKEY},
+    {2, 1.25f, XR_UI_KEY_ENTER, "Enter", "Enter", EVT_RETKEY},
+
+    {3, 1.5f, XR_UI_KEY_SHIFT, "Shift", "Shift", EVT_LEFTSHIFTKEY},
+    {3, 1, 0, "<", ">", EVT_UNKNOWNKEY},
+    {3, 1, 0, "y", "Y", EVT_YKEY},
+    {3, 1, 0, "x", "X", EVT_XKEY},
+    {3, 1, 0, "c", "C", EVT_CKEY},
+    {3, 1, 0, "v", "V", EVT_VKEY},
+    {3, 1, 0, "b", "B", EVT_BKEY},
+    {3, 1, 0, "n", "N", EVT_NKEY},
+    {3, 1, 0, "m", "M", EVT_MKEY},
+    {3, 1, 0, ",", ";", EVT_COMMAKEY},
+    {3, 1, 0, ".", ":", EVT_PERIODKEY},
+    {3, 1, 0, "-", "_", EVT_MINUSKEY},
+    {3, 1.5f, 0, "#", "'", EVT_UNKNOWNKEY},
+
+    {4, 2.0f, XR_UI_KEY_HIDE, "Hide", "Hide", EVENT_NONE},
+    {4, 1.5f, 0, "@", "@", EVT_UNKNOWNKEY},
+    {4, 6.0f, XR_UI_KEY_SPACE, "Space", "Space", EVT_SPACEKEY},
+    {4, 1.5f, XR_UI_KEY_LEFT, "Left", "Left", EVT_LEFTARROWKEY},
+    {4, 1.5f, XR_UI_KEY_RIGHT, "Right", "Right", EVT_RIGHTARROWKEY},
+    {4, 1.5f, 0, "€", "€", EVT_UNKNOWNKEY},
+};
+
+/** Size of one key unit in pixels. */
+static constexpr int ui_keyboard_key_size = 56;
+static constexpr int ui_keyboard_rows = 5;
+
+static void wm_xr_ui_panel_keyboard_build(wmXrUiPanelState &ui, const float scale)
+{
+  wmXrUiSurface &keyboard = ui.keyboard;
+  const int hover = keyboard.hover_button;
+  const int press = keyboard.press_button;
+
+  /* Width of the widest row. */
+  float row_width[ui_keyboard_rows] = {0.0f};
+  for (const XrUiKeyDef &key : keyboard_keys) {
+    row_width[key.row] += key.width;
+  }
+  float max_width = 0.0f;
+  for (const float width : row_width) {
+    max_width = max_ff(max_width, width);
+  }
+  const int width = int(max_width * float(ui_keyboard_key_size));
+  const int height = ui_keyboard_rows * ui_keyboard_key_size;
+  wm_xr_ui_surface_reset(keyboard, width, height, ui_panel_size_per_pixel * scale);
+
+  float x = 0.0f;
+  int row = -1;
+  for (int i = 0; i < int(ARRAY_SIZE(keyboard_keys)); i++) {
+    const XrUiKeyDef &key = keyboard_keys[i];
+    if (key.row != row) {
+      row = key.row;
+      /* Center the row. */
+      x = (max_width - row_width[row]) * 0.5f * float(ui_keyboard_key_size);
+    }
+    const int key_width = int(key.width * float(ui_keyboard_key_size));
+    const int y = height - (row + 1) * ui_keyboard_key_size;
+    const rcti rect = {int(x), int(x) + key_width, y, y + ui_keyboard_key_size};
+    int flag = 0;
+    if (key.special == XR_UI_KEY_SHIFT && ui.keyboard_shift) {
+      flag |= XR_UI_BUTTON_ACTIVE;
+    }
+    wm_xr_ui_surface_button_add(keyboard,
+                                key.special ? key.special : i,
+                                rect,
+                                ui.keyboard_shift ? key.label_shift : key.label,
+                                flag);
+    x += float(key_width);
+  }
+
+  keyboard.hover_button = (hover < keyboard.buttons_len) ? hover : -1;
+  keyboard.press_button = (press < keyboard.buttons_len) ? press : -1;
+}
+
+/** Short name of a controller ("Left", "Right") for the diagnostics. */
+static const char *wm_xr_ui_panel_controller_name(const char *subaction_path)
+{
+  if (STREQ(subaction_path, "/user/hand/left")) {
+    return "Left";
+  }
+  if (STREQ(subaction_path, "/user/hand/right")) {
+    return "Right";
+  }
+  return subaction_path;
+}
+
+static void wm_xr_ui_panel_info_update(const wmWindowManager *wm, wmXrSessionState *state)
+{
+  wmXrUiPanelState &ui = state->ui_panel;
+  const double time = BLI_time_now_seconds();
+  if (time < ui.info_update_time && ui.info.buttons_len > 0) {
+    return;
+  }
+  ui.info_update_time = time + ui_panel_info_interval;
+
+  /* Collect the lines first, only redraw if something changed. */
+  char lines[4][96];
+  int lines_len = 0;
+
+  char runtime_name[128];
+  WM_xr_session_runtime_name_get(&wm->xr, runtime_name);
+  SNPRINTF(lines[lines_len], "OpenXR runtime: %s", runtime_name[0] ? runtime_name : "-");
+  lines_len++;
+
+  for (const wmXrController &controller : state->controllers) {
+    if (lines_len >= int(ARRAY_SIZE(lines))) {
+      break;
+    }
+    char profile[256];
+    wm_xr_session_interaction_profile_get(
+        &wm->xr, controller.subaction_path, profile, sizeof(profile));
+    /* Strip the common prefix. */
+    const char *prefix = "/interaction_profiles/";
+    const char *profile_short = STRPREFIX(profile, prefix) ? profile + strlen(prefix) : profile;
+    SNPRINTF(lines[lines_len],
+             "%s: %s%s",
+             wm_xr_ui_panel_controller_name(controller.subaction_path),
+             profile_short[0] ? profile_short : "-",
+             controller.aim_active ? "" : " (not tracked)");
+    lines_len++;
+  }
+
+  bool changed = (ui.info.buttons_len != lines_len);
+  for (int i = 0; !changed && i < lines_len; i++) {
+    changed = !STREQ(ui.info.buttons[i].label, lines[i]);
+  }
+  if (!changed) {
+    return;
+  }
+
+  const int line_height = 30;
+  const int width = 640;
+  wm_xr_ui_surface_reset(ui.info, width, line_height * lines_len, ui.info.px_size);
+  for (int i = 0; i < lines_len; i++) {
+    const int y = (lines_len - 1 - i) * line_height;
+    const rcti rect = {0, width, y, y + line_height};
+    wm_xr_ui_surface_button_add(ui.info, 0, rect, lines[i], XR_UI_BUTTON_LABEL);
+  }
+}
+
+/** Update visibility, contents and placement of all VR-only widgets. */
+static void wm_xr_ui_panel_widgets_update(const wmWindowManager *wm, wmXrSessionState *state)
+{
+  wmXrUiPanelState &ui = state->ui_panel;
+
+  /* Show the keyboard while text is edited in one of the windows. */
+  int editing_panel = -1;
+  for (int i = 0; i < XR_UI_PANELS_MAX; i++) {
+    wmXrUiPanel &panel = ui.panels[i];
+    if (panel.win && wm_xr_ui_panel_window_is_text_editing(panel.win)) {
+      editing_panel = i;
+      break;
+    }
+  }
+  if (editing_panel != -1) {
+    ui.keyboard_panel = editing_panel;
+  }
+  else if (!ui.keyboard_forced) {
+    ui.keyboard_panel = -1;
+  }
+
+  for (int i = 0; i < XR_UI_PANELS_MAX; i++) {
+    wmXrUiPanel &panel = ui.panels[i];
+    if (!panel.win || !panel.is_placed || panel.win_size[0] < 1) {
+      panel.toolbar.is_visible = false;
+      continue;
+    }
+    /* Rebuilding is cheap, the texture is only redrawn if the buttons changed. */
+    wmXrUiSurface previous = panel.toolbar;
+    wm_xr_ui_panel_toolbar_build(ui, panel, i);
+    bool changed = previous.buttons_len != panel.toolbar.buttons_len ||
+                   previous.px_size != panel.toolbar.px_size;
+    for (int b = 0; !changed && b < panel.toolbar.buttons_len; b++) {
+      changed = panel.toolbar.buttons[b].flag != previous.buttons[b].flag ||
+                !STREQ(panel.toolbar.buttons[b].label, previous.buttons[b].label);
+    }
+    panel.toolbar.is_dirty = changed || previous.is_dirty;
+    panel.toolbar.is_visible = true;
+
+    const float half_y = panel.size[1] * 0.5f;
+    const float gap = ui_panel_widget_gap * panel.scale;
+    const float toolbar_h = float(panel.toolbar.size_px[1]) * panel.toolbar.px_size;
+    wm_xr_ui_panel_mat_offset(
+        panel.mat_base, 0.0f, -half_y - gap - toolbar_h * 0.5f, panel.toolbar.mat_base);
+  }
+
+  /* Keyboard below the toolbar of its panel. */
+  if (ui.keyboard_panel != -1 && ui.panels[ui.keyboard_panel].toolbar.is_visible) {
+    wmXrUiPanel &panel = ui.panels[ui.keyboard_panel];
+    const float px_size = ui_panel_size_per_pixel * panel.scale;
+    if (ui.keyboard.buttons_len == 0 || ui.keyboard.px_size != px_size) {
+      wm_xr_ui_panel_keyboard_build(ui, panel.scale);
+    }
+    const float half_y = panel.size[1] * 0.5f;
+    const float gap = ui_panel_widget_gap * panel.scale;
+    const float toolbar_h = float(panel.toolbar.size_px[1]) * panel.toolbar.px_size;
+    const float keyboard_h = float(ui.keyboard.size_px[1]) * ui.keyboard.px_size;
+    wm_xr_ui_panel_mat_offset(panel.mat_base,
+                              0.0f,
+                              -half_y - gap - toolbar_h - gap - keyboard_h * 0.5f,
+                              ui.keyboard.mat_base);
+    ui.keyboard.is_visible = true;
+  }
+  else {
+    ui.keyboard.is_visible = false;
+  }
+
+  /* Diagnostics above the panel. */
+  if (ui.info_panel != -1 && ui.panels[ui.info_panel].toolbar.is_visible) {
+    wmXrUiPanel &panel = ui.panels[ui.info_panel];
+    const float px_size = ui_panel_size_per_pixel * panel.scale;
+    if (ui.info.px_size != px_size) {
+      ui.info.px_size = px_size;
+      ui.info.buttons_len = 0;
+    }
+    wm_xr_ui_panel_info_update(wm, state);
+    const float half_y = panel.size[1] * 0.5f;
+    const float gap = ui_panel_widget_gap * panel.scale;
+    const float info_h = float(ui.info.size_px[1]) * ui.info.px_size;
+    wm_xr_ui_panel_mat_offset(
+        panel.mat_base, 0.0f, half_y + gap + info_h * 0.5f, ui.info.mat_base);
+    ui.info.is_visible = true;
+  }
+  else {
+    ui.info.is_visible = false;
+  }
+}
+
+void wm_xr_ui_panel_surfaces_render(wmWindowManager *wm)
+{
+  if (!wm->xr.runtime || !WM_xr_session_is_ready(&wm->xr)) {
+    return;
+  }
+  if (GPU_context_active_get() == nullptr) {
+    /* Try again on the next redraw. */
+    return;
+  }
+  wmXrUiPanelState &ui = wm->xr.runtime->session_state.ui_panel;
+  for (wmXrUiPanel &panel : ui.panels) {
+    if (panel.win) {
+      wm_xr_ui_surface_render(panel.toolbar);
+    }
+  }
+  wm_xr_ui_surface_render(ui.keyboard);
+  wm_xr_ui_surface_render(ui.info);
+}
+
+/** Send a key press and release of the virtual keyboard to the window of its panel. */
+static void wm_xr_ui_panel_keyboard_key_send(wmXrUiPanelState &ui, const int button_index)
+{
+  if (ui.keyboard_panel == -1) {
+    return;
+  }
+  wmXrUiPanel &panel = ui.panels[ui.keyboard_panel];
+  const wmXrUiButton &button = ui.keyboard.buttons[button_index];
+
+  if (button.id == XR_UI_KEY_HIDE) {
+    ui.keyboard_forced = false;
+    ui.keyboard_panel = -1;
+    /* Stays hidden only if no text is edited, end text editing like the escape key would. */
+  }
+  if (button.id == XR_UI_KEY_SHIFT) {
+    ui.keyboard_shift = !ui.keyboard_shift;
+    ui.keyboard.buttons_len = 0; /* Rebuild with the other labels. */
+    return;
+  }
+
+  const XrUiKeyDef *key = nullptr;
+  if (button.id >= 0 && button.id < int(ARRAY_SIZE(keyboard_keys))) {
+    key = &keyboard_keys[button.id];
+  }
+  else {
+    for (const XrUiKeyDef &key_def : keyboard_keys) {
+      if (key_def.special == button.id) {
+        key = &key_def;
+        break;
+      }
+    }
+  }
+  if (!key) {
+    return;
+  }
+
+  wmEventType type = wmEventType(key->type);
+  if (button.id == XR_UI_KEY_HIDE) {
+    /* Hiding also ends text editing (keeping the edited text), like confirming with enter. */
+    type = wm_xr_ui_panel_window_is_text_editing(panel.win) ? EVT_RETKEY : EVENT_NONE;
+  }
+  if (type == EVENT_NONE) {
+    return;
+  }
+
+  wmEventModifierFlag modifier = wm_xr_ui_panel_modifier_get(ui);
+  const char *utf8 = nullptr;
+  if (key->special == 0) {
+    utf8 = ui.keyboard_shift ? key->label_shift : key->label;
+    if (ui.keyboard_shift) {
+      modifier = wmEventModifierFlag(modifier | KM_SHIFT);
+    }
+  }
+  /* Typing with the cursor outside of the window would send key presses nowhere (e.g. for
+   * shortcuts), use the last location inside the window. */
+  const int *xy = panel.last_inside_xy;
+  wm_event_add_xr_ui(panel.win, type, KM_PRESS, xy, modifier, utf8);
+  wm_event_add_xr_ui(panel.win, type, KM_RELEASE, xy, modifier, nullptr);
+
+  /* Like on phone keyboards, shift only applies to the next character. */
+  if (key->special == 0 && ui.keyboard_shift) {
+    ui.keyboard_shift = false;
+    ui.keyboard.buttons_len = 0;
+  }
+  wm_xr_ui_panel_modifier_once_clear(ui);
+}
+
+/** Cycle a virtual modifier key: off, next event only, locked. */
+static void wm_xr_ui_panel_modifier_toggle(wmXrUiPanelState &ui, const int modifier)
+{
+  if (ui.modifier_locked & modifier) {
+    ui.modifier_locked &= ~modifier;
+  }
+  else if (ui.modifier_once & modifier) {
+    ui.modifier_once &= ~modifier;
+    ui.modifier_locked |= modifier;
+  }
+  else {
+    ui.modifier_once |= modifier;
+  }
+  wm_xr_ui_panel_toolbars_tag(ui);
+}
+
+/** Cycle the pin mode of a panel: room, world, hand. */
+static void wm_xr_ui_panel_pin_toggle(wmXrSessionState *state,
+                                      wmXrUiPanel &panel,
+                                      const wmXrController &clicking_controller)
+{
+  float nav_mat[4][4];
+  wm_xr_pose_scale_to_mat(&state->nav_pose, state->viewer_scale, nav_mat);
+
+  switch (panel.anchor) {
+    case XR_UI_PANEL_ANCHOR_ROOM: {
+      panel.anchor = XR_UI_PANEL_ANCHOR_WORLD;
+      mul_m4_m4m4(panel.anchor_mat_world, nav_mat, panel.mat_base);
+      break;
+    }
+    case XR_UI_PANEL_ANCHOR_WORLD: {
+      /* Follow the other hand (the one that does not click), so the panel can be held like a
+       * tablet and operated with the clicking hand. */
+      const wmXrController *anchor = nullptr;
+      for (const wmXrController &controller : state->controllers) {
+        if (&controller != &clicking_controller && controller.grip_active) {
+          anchor = &controller;
+          break;
+        }
+      }
+      if (!anchor) {
+        anchor = &clicking_controller;
+      }
+      float grip_mat[4][4], grip_imat[4][4];
+      wm_xr_ui_panel_mat_normalized(anchor->grip_mat_base, grip_mat);
+      invert_m4_m4(grip_imat, grip_mat);
+      mul_m4_m4m4(panel.anchor_offset, grip_imat, panel.mat_base);
+      STRNCPY(panel.anchor_path, anchor->subaction_path);
+      panel.anchor = XR_UI_PANEL_ANCHOR_HAND;
+      break;
+    }
+    default: {
+      panel.anchor = XR_UI_PANEL_ANCHOR_ROOM;
+      panel.anchor_path[0] = '\0';
+      break;
+    }
+  }
+  panel.toolbar.is_dirty = true;
+}
+
+/** A toolbar button was clicked. */
+static void wm_xr_ui_panel_toolbar_exec(const wmWindowManager *wm,
+                                        wmXrSessionState *state,
+                                        const int panel_index,
+                                        const int button_id,
+                                        const wmXrController &controller)
+{
+  wmXrUiPanelState &ui = state->ui_panel;
+  wmXrUiPanel &panel = ui.panels[panel_index];
+  switch (button_id) {
+    case XR_UI_TOOLBAR_CTRL:
+      wm_xr_ui_panel_modifier_toggle(ui, KM_CTRL);
+      break;
+    case XR_UI_TOOLBAR_SHIFT:
+      wm_xr_ui_panel_modifier_toggle(ui, KM_SHIFT);
+      break;
+    case XR_UI_TOOLBAR_ALT:
+      wm_xr_ui_panel_modifier_toggle(ui, KM_ALT);
+      break;
+    case XR_UI_TOOLBAR_KEYBOARD:
+      if (ui.keyboard_panel == panel_index && ui.keyboard_forced) {
+        ui.keyboard_forced = false;
+        ui.keyboard_panel = -1;
+      }
+      else {
+        ui.keyboard_forced = true;
+        ui.keyboard_panel = panel_index;
+      }
+      break;
+    case XR_UI_TOOLBAR_PIN:
+      wm_xr_ui_panel_pin_toggle(state, panel, controller);
+      break;
+    case XR_UI_TOOLBAR_INFO:
+      ui.info_panel = (ui.info_panel == panel_index) ? -1 : panel_index;
+      ui.info.buttons_len = 0;
+      ui.info_update_time = 0.0;
+      break;
+    case XR_UI_TOOLBAR_CLOSE:
+      wm_xr_ui_panel_remove(wm, state, panel_index);
+      break;
+    default:
+      break;
   }
 }
 
@@ -293,23 +1003,16 @@ void wm_xr_ui_panel_window_draw_post(bContext *C, wmWindowManager *wm, wmWindow 
 /** \name Input
  * \{ */
 
-/** Controller aim matrix in base space, with scale removed. */
-static void wm_xr_ui_panel_controller_mat_get(const wmXrController &controller, float r_mat[4][4])
-{
-  copy_m4_m4(r_mat, controller.aim_mat_base);
-  normalize_m4(r_mat);
-}
-
 /**
  * Find the closest interactive button to \a xy (window coordinates) and move \a xy onto it, if
  * \a xy is not over a button already and the button is within #ui_panel_snap_radius.
  * Pop-up regions (menus) are tested first, since they are drawn on top.
  */
-static void wm_xr_ui_panel_snap_to_button(wmWindow *win, int xy[2])
+static eXrUiSnapResult wm_xr_ui_panel_snap_to_button(wmWindow *win, int xy[2])
 {
   bScreen *screen = WM_window_get_active_screen(win);
   if (!screen) {
-    return;
+    return XR_UI_SNAP_NONE;
   }
 
   const float pt[2] = {float(xy[0]), float(xy[1])};
@@ -360,18 +1063,24 @@ static void wm_xr_ui_panel_snap_to_button(wmWindow *win, int xy[2])
     }
   };
 
+  auto result = [&]() {
+    if (inside) {
+      return XR_UI_SNAP_INSIDE;
+    }
+    if (found) {
+      xy[0] = int(best_pt[0]);
+      xy[1] = int(best_pt[1]);
+      return XR_UI_SNAP_SNAPPED;
+    }
+    return XR_UI_SNAP_NONE;
+  };
+
   /* Pop-ups (menus, search, tooltips) take precedence: when the cursor is over one, don't snap
    * to buttons underneath it. */
   for (ARegion &region : screen->regionbase) {
     if (region.runtime->visible && BLI_rcti_isect_pt_v(&region.winrct, xy)) {
-      found = false;
-      best_dist = ui_panel_snap_radius;
       test_region(&region);
-      if (found && !inside) {
-        xy[0] = int(best_pt[0]);
-        xy[1] = int(best_pt[1]);
-      }
-      return;
+      return result();
     }
   }
   for (ARegion &region : screen->regionbase) {
@@ -382,213 +1091,595 @@ static void wm_xr_ui_panel_snap_to_button(wmWindow *win, int xy[2])
       test_region(&region);
     }
   }
-
-  if (found && !inside) {
-    xy[0] = int(best_pt[0]);
-    xy[1] = int(best_pt[1]);
-  }
+  return result();
 }
 
-static void wm_xr_ui_panel_cursor_move(wmXrUiPanelState &panel, const int xy[2])
+static void wm_xr_ui_panel_cursor_move(const wmXrUiPanelState &ui,
+                                       wmXrUiPanel &panel,
+                                       const int xy[2])
 {
   if (!panel.has_cursor || xy[0] != panel.cursor_xy[0] || xy[1] != panel.cursor_xy[1]) {
-    wm_event_add_xr_ui_mouse(panel.win, MOUSEMOVE, KM_NOTHING, xy);
+    const wmEventModifierFlag modifier = (panel.press_path[0] != '\0') ?
+                                             wmEventModifierFlag(panel.press_modifier) :
+                                             wm_xr_ui_panel_modifier_get(ui);
+    wm_event_add_xr_ui(panel.win, MOUSEMOVE, KM_NOTHING, xy, modifier, nullptr);
     copy_v2_v2_int(panel.cursor_xy, xy);
     panel.has_cursor = true;
   }
+  if (xy[0] >= 0 && xy[1] >= 0 && xy[0] < panel.win_size[0] && xy[1] < panel.win_size[1]) {
+    copy_v2_v2_int(panel.last_inside_xy, xy);
+  }
 }
 
-/** Cursor position for a controller: smoothed hit location, snapped unless dragging. */
-static void wm_xr_ui_panel_controller_cursor_get(const wmXrUiPanelState &panel,
-                                                 const wmXrController &controller,
-                                                 int r_xy[2])
+/**
+ * Cursor position for a controller: smoothed hit location, snapped to buttons. While pressing,
+ * the cursor stays at the pressed location until the ray moved by #ui_panel_drag_threshold.
+ */
+static eXrUiSnapResult wm_xr_ui_panel_controller_cursor_get(wmXrUiPanel &panel,
+                                                            const wmXrController &controller,
+                                                            int r_xy[2])
 {
   wm_xr_ui_panel_uv_to_window_xy(panel, controller.ui_panel_uv, r_xy);
-  if (panel.press_path[0] == '\0') {
-    wm_xr_ui_panel_snap_to_button(panel.win, r_xy);
+
+  if (STREQ(panel.press_path, controller.subaction_path)) {
+    if (!panel.press_is_drag) {
+      const float delta[2] = {float(r_xy[0] - panel.press_raw_xy[0]),
+                              float(r_xy[1] - panel.press_raw_xy[1])};
+      if (len_v2(delta) < ui_panel_drag_threshold) {
+        copy_v2_v2_int(r_xy, panel.press_xy);
+        return XR_UI_SNAP_INSIDE;
+      }
+      panel.press_is_drag = true;
+    }
+    /* Keep the offset of a snapped press, so a drag doesn't jump. */
+    r_xy[0] += panel.press_xy[0] - panel.press_raw_xy[0];
+    r_xy[1] += panel.press_xy[1] - panel.press_raw_xy[1];
+    return XR_UI_SNAP_NONE;
   }
+
+  return wm_xr_ui_panel_snap_to_button(panel.win, r_xy);
+}
+
+/** Apply the pin mode of a panel (follow the anchor), unless the panel is moved by hand. */
+static void wm_xr_ui_panel_anchor_apply(wmXrSessionState *state,
+                                        wmXrUiPanel &panel,
+                                        const float nav_mat[4][4])
+{
+  if (panel.grab_path[0] != '\0') {
+    return;
+  }
+  switch (panel.anchor) {
+    case XR_UI_PANEL_ANCHOR_WORLD: {
+      float nav_imat[4][4], mat[4][4];
+      invert_m4_m4(nav_imat, nav_mat);
+      mul_m4_m4m4(mat, nav_imat, panel.anchor_mat_world);
+      /* Keep the physical size when the navigation scale changes. */
+      wm_xr_ui_panel_mat_normalized(mat, panel.mat_base);
+      break;
+    }
+    case XR_UI_PANEL_ANCHOR_HAND: {
+      const wmXrController *controller = wm_xr_ui_panel_controller_find(state, panel.anchor_path);
+      if (controller && controller->grip_active) {
+        float grip_mat[4][4];
+        wm_xr_ui_panel_mat_normalized(controller->grip_mat_base, grip_mat);
+        mul_m4_m4m4(panel.mat_base, grip_mat, panel.anchor_offset);
+      }
+      break;
+    }
+    default:
+      break;
+  }
+}
+
+/** After moving a panel by hand, store its new location relative to its anchor. */
+static void wm_xr_ui_panel_anchor_store(wmXrSessionState *state,
+                                        wmXrUiPanel &panel,
+                                        const float nav_mat[4][4])
+{
+  switch (panel.anchor) {
+    case XR_UI_PANEL_ANCHOR_WORLD: {
+      mul_m4_m4m4(panel.anchor_mat_world, nav_mat, panel.mat_base);
+      break;
+    }
+    case XR_UI_PANEL_ANCHOR_HAND: {
+      const wmXrController *controller = wm_xr_ui_panel_controller_find(state, panel.anchor_path);
+      if (controller) {
+        float grip_mat[4][4], grip_imat[4][4];
+        wm_xr_ui_panel_mat_normalized(controller->grip_mat_base, grip_mat);
+        invert_m4_m4(grip_imat, grip_mat);
+        mul_m4_m4m4(panel.anchor_offset, grip_imat, panel.mat_base);
+      }
+      break;
+    }
+    default:
+      break;
+  }
+}
+
+/** Whether the controller is busy with any VR UI interaction (press, drag, grab, resize). */
+static bool wm_xr_ui_panel_controller_is_busy(const wmXrUiPanelState &ui,
+                                              const wmXrController &controller)
+{
+  if (controller.ui_press_surface) {
+    return true;
+  }
+  for (const wmXrUiPanel &panel : ui.panels) {
+    if (panel.win && (STREQ(panel.press_path, controller.subaction_path) ||
+                      STREQ(panel.grab_path, controller.subaction_path) ||
+                      STREQ(panel.resize_path, controller.subaction_path)))
+    {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** Hit test of one controller against all panels and widgets, the closest hit wins. */
+static void wm_xr_ui_panel_controller_hit_test(wmXrSessionState *state,
+                                               wmXrController &controller,
+                                               const float nav_mat[4][4])
+{
+  wmXrUiPanelState &ui = state->ui_panel;
+
+  const int prev_uv_index = controller.ui_panel_uv_index;
+  controller.ui_panel_hit = false;
+  controller.ui_ray_target = XR_UI_RAY_TARGET_NONE;
+  controller.ui_panel_index = -1;
+  controller.ui_surface = nullptr;
+  controller.ui_surface_button = -1;
+  controller.ui_panel_uv_index = -1;
+
+  if (!controller.aim_active) {
+    return;
+  }
+
+  float best_dist = FLT_MAX;
+  float best_hit[3];
+  float best_uv[2];
+
+  /* Mouse button held on a window: keep using that window, also outside of it (dragging). */
+  int force_panel = -1;
+  bool force_resize = false;
+  for (int i = 0; i < XR_UI_PANELS_MAX; i++) {
+    const wmXrUiPanel &panel = ui.panels[i];
+    if (!panel.win) {
+      continue;
+    }
+    if (STREQ(panel.press_path, controller.subaction_path)) {
+      force_panel = i;
+    }
+    else if (STREQ(panel.resize_path, controller.subaction_path)) {
+      force_panel = i;
+      force_resize = true;
+    }
+  }
+
+  for (int i = 0; i < XR_UI_PANELS_MAX; i++) {
+    wmXrUiPanel &panel = ui.panels[i];
+    if (!panel.win || !panel.is_placed || panel.win_size[0] < 1 || panel.win_size[1] < 1) {
+      continue;
+    }
+    if (force_panel != -1 && force_panel != i) {
+      continue;
+    }
+
+    float imat[4][4];
+    invert_m4_m4(imat, panel.mat_base);
+    float origin[3], dir[3];
+    mul_v3_m4v3(origin, imat, controller.aim_mat_base[3]);
+    negate_v3_v3(dir, controller.aim_mat_base[2]);
+    mul_mat3_m4_v3(imat, dir);
+    if (fabsf(dir[2]) < 1e-6f) {
+      continue;
+    }
+    const float t = -origin[2] / dir[2];
+    if (t <= 0.0f) {
+      continue;
+    }
+    float local[3];
+    madd_v3_v3v3fl(local, origin, dir, t);
+    float hit_base[3];
+    mul_v3_m4v3(hit_base, panel.mat_base, local);
+    const float dist = len_v3v3(controller.aim_mat_base[3], hit_base);
+
+    const float half_x = panel.size[0] * 0.5f;
+    const float half_y = panel.size[1] * 0.5f;
+    const float handle = ui_panel_handle_size * panel.scale;
+    const float uv[2] = {local[0] / panel.size[0] + 0.5f, local[1] / panel.size[1] + 0.5f};
+
+    const bool in_window = uv[0] >= 0.0f && uv[0] <= 1.0f && uv[1] >= 0.0f && uv[1] <= 1.0f;
+    const bool in_handle = local[0] >= half_x && local[0] <= half_x + handle &&
+                           local[1] <= -half_y && local[1] >= -half_y - handle;
+
+    if (force_panel == i || ((in_window || in_handle) && dist < best_dist)) {
+      best_dist = dist;
+      copy_v3_v3(best_hit, hit_base);
+      copy_v2_v2(best_uv, uv);
+      controller.ui_panel_index = i;
+      controller.ui_surface = nullptr;
+      controller.ui_ray_target = (force_resize || (force_panel != i && in_handle)) ?
+                                     XR_UI_RAY_TARGET_HANDLE :
+                                     XR_UI_RAY_TARGET_WINDOW;
+    }
+  }
+
+  if (force_panel == -1) {
+    /* VR-only widgets. */
+    auto test_surface = [&](wmXrUiSurface &surface, const int panel_index) {
+      float xy[2], hit_base[3], dist;
+      if (wm_xr_ui_surface_ray_hit(surface, controller.aim_mat_base, xy, hit_base, &dist) &&
+          dist < best_dist)
+      {
+        best_dist = dist;
+        copy_v3_v3(best_hit, hit_base);
+        controller.ui_panel_index = panel_index;
+        controller.ui_surface = &surface;
+        controller.ui_surface_button = wm_xr_ui_surface_button_at(surface, xy);
+        controller.ui_ray_target = XR_UI_RAY_TARGET_WIDGET;
+      }
+    };
+    for (int i = 0; i < XR_UI_PANELS_MAX; i++) {
+      if (ui.panels[i].win) {
+        test_surface(ui.panels[i].toolbar, i);
+      }
+    }
+    test_surface(ui.keyboard, ui.keyboard_panel);
+    test_surface(ui.info, ui.info_panel);
+  }
+
+  if (controller.ui_ray_target == XR_UI_RAY_TARGET_NONE) {
+    return;
+  }
+  controller.ui_panel_hit = true;
+
+  if (controller.ui_ray_target == XR_UI_RAY_TARGET_WINDOW) {
+    wmXrUiPanel &panel = ui.panels[controller.ui_panel_index];
+    /* Smooth small movements (hand tremor), follow large ones directly. */
+    if (prev_uv_index == controller.ui_panel_index) {
+      const float delta_px[2] = {
+          (best_uv[0] - controller.ui_panel_uv[0]) * float(panel.win_size[0]),
+          (best_uv[1] - controller.ui_panel_uv[1]) * float(panel.win_size[1])};
+      const float fac = clamp_f(
+          len_v2(delta_px) / ui_panel_smooth_distance, ui_panel_smooth_min_factor, 1.0f);
+      interp_v2_v2v2(controller.ui_panel_uv, controller.ui_panel_uv, best_uv, fac);
+    }
+    else {
+      copy_v2_v2(controller.ui_panel_uv, best_uv);
+    }
+    controller.ui_panel_uv_index = controller.ui_panel_index;
+
+    /* Ray end point at the smoothed location. */
+    const float local[3] = {(controller.ui_panel_uv[0] - 0.5f) * panel.size[0],
+                            (controller.ui_panel_uv[1] - 0.5f) * panel.size[1],
+                            0.0f};
+    mul_v3_m4v3(best_hit, panel.mat_base, local);
+  }
+
+  /* Ray end point in world space. */
+  mul_v3_m4v3(controller.ui_panel_hit_loc, nav_mat, best_hit);
 }
 
 void wm_xr_ui_panel_actions_update(const wmWindowManager *wm, wmXrSessionState *state)
 {
-  wmXrUiPanelState &panel = state->ui_panel;
+  wmXrUiPanelState &ui = state->ui_panel;
 
-  for (wmXrController &controller : state->controllers) {
-    controller.ui_panel_hit = false;
-  }
-
-  if (!panel.is_enabled) {
-    return;
-  }
-  if (!wm_xr_ui_panel_window_is_valid(wm, panel.win)) {
-    /* Window was closed. */
-    wm_xr_ui_panel_disable(state);
-    return;
-  }
-  if (!panel.is_placed && !wm_xr_ui_panel_place(state)) {
-    return;
-  }
-  if (panel.win_size[0] < 1 || panel.win_size[1] < 1) {
-    /* Window not captured yet. */
-    return;
-  }
-
-  /* Move the panel with the grabbing controller. */
-  if (panel.grab_path[0] != '\0') {
-    const wmXrController *controller = wm_xr_ui_panel_controller_find(state, panel.grab_path);
-    if (!controller) {
-      panel.grab_path[0] = '\0';
-    }
-    else if (controller->aim_active) {
-      float controller_mat[4][4];
-      wm_xr_ui_panel_controller_mat_get(*controller, controller_mat);
-      mul_m4_m4m4(panel.mat_base, controller_mat, panel.grab_offset);
+  /* Windows may be closed at any time. */
+  for (int i = 0; i < XR_UI_PANELS_MAX; i++) {
+    if (ui.panels[i].win && !wm_xr_ui_panel_window_is_valid(wm, ui.panels[i].win)) {
+      ui.panels[i].win = nullptr; /* Don't touch the closed window. */
+      wm_xr_ui_panel_remove(wm, state, i);
     }
   }
 
-  float panel_imat[4][4], nav_mat[4][4];
-  invert_m4_m4(panel_imat, panel.mat_base);
+  if (wm_xr_ui_panel_count(ui) == 0) {
+    for (wmXrController &controller : state->controllers) {
+      controller.ui_panel_hit = false;
+      controller.ui_ray_target = XR_UI_RAY_TARGET_NONE;
+      controller.ui_panel_index = -1;
+      controller.ui_surface = nullptr;
+      controller.ui_press_surface = nullptr;
+      controller.ui_panel_scroll_dir = 0;
+    }
+    ui.keyboard.is_visible = false;
+    ui.info.is_visible = false;
+    return;
+  }
+
+  float nav_mat[4][4];
   wm_xr_pose_scale_to_mat(&state->nav_pose, state->viewer_scale, nav_mat);
 
-  wmXrController *pointer = nullptr;
-  for (wmXrController &controller : state->controllers) {
-    const bool was_hit = controller.ui_panel_uv_valid;
-    controller.ui_panel_uv_valid = false;
-    if (!controller.aim_active) {
+  /* Placement, pin mode, moving by hand, resizing. */
+  for (wmXrUiPanel &panel : ui.panels) {
+    if (!panel.win) {
       continue;
     }
-    const bool is_pressing = STREQ(panel.press_path, controller.subaction_path);
-    float uv[2], hit_base[3];
-    if (!wm_xr_ui_panel_ray_hit(
-            panel, panel_imat, controller.aim_mat_base, is_pressing, uv, hit_base))
-    {
+    if (panel.scale <= 0.0f) {
+      panel.scale = 1.0f;
+    }
+    if (!panel.is_placed && !wm_xr_ui_panel_place(state, panel)) {
       continue;
     }
 
-    /* Smooth small movements (hand tremor), follow large ones directly. */
-    if (was_hit) {
-      const float delta_px[2] = {(uv[0] - controller.ui_panel_uv[0]) * float(panel.win_size[0]),
-                                 (uv[1] - controller.ui_panel_uv[1]) * float(panel.win_size[1])};
-      const float fac = clamp_f(
-          len_v2(delta_px) / ui_panel_smooth_distance, ui_panel_smooth_min_factor, 1.0f);
-      interp_v2_v2v2(controller.ui_panel_uv, controller.ui_panel_uv, uv, fac);
-    }
-    else {
-      copy_v2_v2(controller.ui_panel_uv, uv);
-    }
-    controller.ui_panel_uv_valid = true;
-    controller.ui_panel_hit = true;
+    wm_xr_ui_panel_anchor_apply(state, panel, nav_mat);
 
-    /* Ray end point (world space) at the smoothed location. */
-    const float local[3] = {(controller.ui_panel_uv[0] - 0.5f) * panel.size[0],
-                            (controller.ui_panel_uv[1] - 0.5f) * panel.size[1],
-                            0.0f};
-    mul_v3_m4v3(hit_base, panel.mat_base, local);
-    mul_v3_m4v3(controller.ui_panel_hit_loc, nav_mat, hit_base);
-
-    /* The pressing controller always wins, then the one that moved the cursor last. */
-    if (is_pressing) {
-      pointer = &controller;
-    }
-    else if (panel.press_path[0] == '\0' &&
-             (!pointer || STREQ(panel.pointer_path, controller.subaction_path)))
-    {
-      pointer = &controller;
-    }
-  }
-
-  if (pointer) {
-    int xy[2];
-    wm_xr_ui_panel_controller_cursor_get(panel, *pointer, xy);
-    wm_xr_ui_panel_cursor_move(panel, xy);
-    STRNCPY(panel.pointer_path, pointer->subaction_path);
-
-    /* Repeated scrolling while the thumbstick is held. */
-    if (pointer->ui_panel_scroll_dir != 0) {
-      const double time = BLI_time_now_seconds();
-      if (time >= pointer->ui_panel_scroll_next_time) {
-        wm_event_add_xr_ui_mouse(panel.win,
-                                 (pointer->ui_panel_scroll_dir > 0) ? WHEELUPMOUSE :
-                                                                      WHEELDOWNMOUSE,
-                                 KM_PRESS,
-                                 panel.cursor_xy);
-        pointer->ui_panel_scroll_next_time = time + ui_panel_scroll_interval;
+    if (panel.grab_path[0] != '\0') {
+      const wmXrController *controller = wm_xr_ui_panel_controller_find(state, panel.grab_path);
+      if (!controller) {
+        panel.grab_path[0] = '\0';
+      }
+      else if (controller->aim_active) {
+        float controller_mat[4][4];
+        wm_xr_ui_panel_mat_normalized(controller->aim_mat_base, controller_mat);
+        mul_m4_m4m4(panel.mat_base, controller_mat, panel.grab_offset);
       }
     }
+
+    if (panel.resize_path[0] != '\0') {
+      const wmXrController *controller = wm_xr_ui_panel_controller_find(state, panel.resize_path);
+      float imat[4][4], origin[3], dir[3];
+      invert_m4_m4(imat, panel.mat_base);
+      if (controller && controller->aim_active) {
+        mul_v3_m4v3(origin, imat, controller->aim_mat_base[3]);
+        negate_v3_v3(dir, controller->aim_mat_base[2]);
+        mul_mat3_m4_v3(imat, dir);
+        if (fabsf(dir[2]) > 1e-6f) {
+          const float t = -origin[2] / dir[2];
+          if (t > 0.0f) {
+            float local[3];
+            madd_v3_v3v3fl(local, origin, dir, t);
+            const float dist = len_v2(local);
+            if (panel.resize_start_dist > 1e-4f) {
+              panel.scale = clamp_f(panel.resize_start_scale * dist / panel.resize_start_dist,
+                                    ui_panel_scale_min,
+                                    ui_panel_scale_max);
+            }
+          }
+        }
+      }
+    }
+
+    panel.size[0] = float(panel.win_size[0]) * ui_panel_size_per_pixel * panel.scale;
+    panel.size[1] = float(panel.win_size[1]) * ui_panel_size_per_pixel * panel.scale;
   }
-  else if (panel.has_cursor && panel.press_path[0] == '\0') {
-    /* Cursor left the panel: move it out of the window so hover highlights are cleared. */
-    const int xy[2] = {-1, -1};
-    wm_event_add_xr_ui_mouse(panel.win, MOUSEMOVE, KM_NOTHING, xy);
-    panel.has_cursor = false;
+
+  wm_xr_ui_panel_widgets_update(wm, state);
+
+  for (wmXrController &controller : state->controllers) {
+    wm_xr_ui_panel_controller_hit_test(state, controller, nav_mat);
+  }
+
+  /* Hover highlight of VR-only buttons (only changes tag the surface for redraw). */
+  auto surface_hover_update = [&](wmXrUiSurface &surface) {
+    int hover = -1;
+    for (const wmXrController &controller : state->controllers) {
+      if (controller.ui_surface == &surface) {
+        hover = controller.ui_surface_button;
+      }
+    }
+    wm_xr_ui_surface_hover_set(surface, hover);
+  };
+  for (wmXrUiPanel &panel : ui.panels) {
+    surface_hover_update(panel.toolbar);
+  }
+  surface_hover_update(ui.keyboard);
+
+  /* Move the cursor of each window to the controller that points at it. */
+  for (int i = 0; i < XR_UI_PANELS_MAX; i++) {
+    wmXrUiPanel &panel = ui.panels[i];
+    if (!panel.win || panel.win_size[0] < 1) {
+      continue;
+    }
+
+    wmXrController *pointer = nullptr;
+    for (wmXrController &controller : state->controllers) {
+      if (controller.ui_panel_index != i || controller.ui_ray_target != XR_UI_RAY_TARGET_WINDOW) {
+        continue;
+      }
+      /* The pressing controller always wins, then the one that moved the cursor last. */
+      if (STREQ(panel.press_path, controller.subaction_path)) {
+        pointer = &controller;
+        break;
+      }
+      if (panel.press_path[0] == '\0' &&
+          (!pointer || STREQ(panel.pointer_path, controller.subaction_path)))
+      {
+        pointer = &controller;
+      }
+    }
+
+    if (pointer) {
+      int xy[2];
+      if (wm_xr_ui_panel_controller_cursor_get(panel, *pointer, xy) != XR_UI_SNAP_NONE &&
+          !panel.press_is_drag)
+      {
+        pointer->ui_ray_target = XR_UI_RAY_TARGET_WINDOW_BUTTON;
+      }
+      wm_xr_ui_panel_cursor_move(ui, panel, xy);
+      STRNCPY(panel.pointer_path, pointer->subaction_path);
+
+      /* Repeated scrolling while the thumbstick is held. */
+      if (pointer->ui_panel_scroll_dir != 0) {
+        const double time = BLI_time_now_seconds();
+        if (time >= pointer->ui_panel_scroll_next_time) {
+          wm_event_add_xr_ui(panel.win,
+                             (pointer->ui_panel_scroll_dir > 0) ? WHEELUPMOUSE : WHEELDOWNMOUSE,
+                             KM_PRESS,
+                             panel.cursor_xy,
+                             wm_xr_ui_panel_modifier_get(ui),
+                             nullptr);
+          pointer->ui_panel_scroll_next_time = time + ui_panel_scroll_interval;
+        }
+      }
+    }
+    else if (panel.has_cursor && panel.press_path[0] == '\0') {
+      /* Cursor left the window: move it out so hover highlights are cleared. */
+      const int xy[2] = {-1, -1};
+      wm_event_add_xr_ui(panel.win, MOUSEMOVE, KM_NOTHING, xy, wmEventModifierFlag(0), nullptr);
+      panel.has_cursor = false;
+    }
   }
 }
 
-static void wm_xr_ui_panel_click(wmXrSessionState *state,
-                                 const char *subaction_path,
-                                 const short val)
+/** Mouse button press or release (trigger: left, B/Y: right) for a controller. */
+static void wm_xr_ui_panel_mouse_button(const wmWindowManager *wm,
+                                        wmXrSessionState *state,
+                                        wmXrController &controller,
+                                        const wmEventType type,
+                                        const short val)
 {
-  wmXrUiPanelState &panel = state->ui_panel;
+  wmXrUiPanelState &ui = state->ui_panel;
 
   if (val == KM_PRESS) {
     /* Modal XR actions send press events every update while held, only use the first one. */
-    if (panel.press_path[0] != '\0') {
+    if (wm_xr_ui_panel_controller_is_busy(ui, controller) || controller.gesture_action) {
       return;
     }
-    const wmXrController *controller = wm_xr_ui_panel_controller_find(state, subaction_path);
-    if (!controller || !controller->ui_panel_hit) {
-      return;
+    const int index = controller.ui_panel_index;
+    switch (controller.ui_ray_target) {
+      case XR_UI_RAY_TARGET_WINDOW:
+      case XR_UI_RAY_TARGET_WINDOW_BUTTON: {
+        wmXrUiPanel &panel = ui.panels[index];
+        if (panel.press_path[0] != '\0') {
+          /* The other controller is pressing already. */
+          return;
+        }
+        int xy[2];
+        wm_xr_ui_panel_controller_cursor_get(panel, controller, xy);
+        wm_xr_ui_panel_cursor_move(ui, panel, xy);
+        STRNCPY(panel.pointer_path, controller.subaction_path);
+
+        panel.press_type = type;
+        panel.press_modifier = wm_xr_ui_panel_modifier_get(ui);
+        copy_v2_v2_int(panel.press_xy, panel.cursor_xy);
+        wm_xr_ui_panel_uv_to_window_xy(panel, controller.ui_panel_uv, panel.press_raw_xy);
+        panel.press_is_drag = false;
+        wm_event_add_xr_ui(panel.win,
+                           type,
+                           KM_PRESS,
+                           panel.cursor_xy,
+                           wmEventModifierFlag(panel.press_modifier),
+                           nullptr);
+        STRNCPY(panel.press_path, controller.subaction_path);
+        break;
+      }
+      case XR_UI_RAY_TARGET_WIDGET: {
+        if (type != LEFTMOUSE || !controller.ui_surface || controller.ui_surface_button == -1) {
+          return;
+        }
+        wmXrUiSurface &surface = *controller.ui_surface;
+        wm_xr_ui_surface_press_set(surface, controller.ui_surface_button);
+        controller.ui_press_surface = &surface;
+        if (&surface == &ui.keyboard) {
+          /* Keys act on press, for faster typing. */
+          wm_xr_ui_panel_keyboard_key_send(ui, controller.ui_surface_button);
+        }
+        break;
+      }
+      case XR_UI_RAY_TARGET_HANDLE: {
+        if (type != LEFTMOUSE) {
+          return;
+        }
+        wmXrUiPanel &panel = ui.panels[index];
+        float imat[4][4], local[3];
+        invert_m4_m4(imat, panel.mat_base);
+        float hit_base[3], nav_mat[4][4], nav_imat[4][4];
+        wm_xr_pose_scale_to_mat(&state->nav_pose, state->viewer_scale, nav_mat);
+        invert_m4_m4(nav_imat, nav_mat);
+        mul_v3_m4v3(hit_base, nav_imat, controller.ui_panel_hit_loc);
+        mul_v3_m4v3(local, imat, hit_base);
+        panel.resize_start_dist = len_v2(local);
+        panel.resize_start_scale = panel.scale;
+        STRNCPY(panel.resize_path, controller.subaction_path);
+        break;
+      }
+      default:
+        break;
     }
-    if (!STREQ(panel.pointer_path, subaction_path) || !panel.has_cursor) {
-      int xy[2];
-      wm_xr_ui_panel_controller_cursor_get(panel, *controller, xy);
-      wm_xr_ui_panel_cursor_move(panel, xy);
-    }
-    wm_event_add_xr_ui_mouse(panel.win, LEFTMOUSE, KM_PRESS, panel.cursor_xy);
-    STRNCPY(panel.press_path, subaction_path);
-    STRNCPY(panel.pointer_path, subaction_path);
+    return;
   }
-  else if (val == KM_RELEASE && STREQ(panel.press_path, subaction_path)) {
-    wm_event_add_xr_ui_mouse(panel.win, LEFTMOUSE, KM_RELEASE, panel.cursor_xy);
-    panel.press_path[0] = '\0';
+
+  if (val != KM_RELEASE) {
+    return;
+  }
+
+  for (int i = 0; i < XR_UI_PANELS_MAX; i++) {
+    wmXrUiPanel &panel = ui.panels[i];
+    if (!panel.win) {
+      continue;
+    }
+    if (STREQ(panel.press_path, controller.subaction_path) && panel.press_type == type) {
+      wm_event_add_xr_ui(panel.win,
+                         type,
+                         KM_RELEASE,
+                         panel.cursor_xy,
+                         wmEventModifierFlag(panel.press_modifier),
+                         nullptr);
+      panel.press_path[0] = '\0';
+      panel.press_is_drag = false;
+      wm_xr_ui_panel_modifier_once_clear(ui);
+    }
+    if (type == LEFTMOUSE && STREQ(panel.resize_path, controller.subaction_path)) {
+      panel.resize_path[0] = '\0';
+    }
+  }
+
+  if (type == LEFTMOUSE && controller.ui_press_surface) {
+    wmXrUiSurface &surface = *controller.ui_press_surface;
+    const int button = surface.press_button;
+    wm_xr_ui_surface_press_set(surface, -1);
+    controller.ui_press_surface = nullptr;
+    /* Toolbar buttons act on release, if the ray is still on the button. */
+    if (button != -1 && controller.ui_surface == &surface &&
+        controller.ui_surface_button == button)
+    {
+      for (int i = 0; i < XR_UI_PANELS_MAX; i++) {
+        if (&ui.panels[i].toolbar == &surface && ui.panels[i].win) {
+          wm_xr_ui_panel_toolbar_exec(wm, state, i, surface.buttons[button].id, controller);
+          break;
+        }
+      }
+    }
   }
 }
 
 static void wm_xr_ui_panel_grab(wmXrSessionState *state,
-                                const char *subaction_path,
+                                wmXrController &controller,
                                 const short val)
 {
-  wmXrUiPanelState &panel = state->ui_panel;
+  wmXrUiPanelState &ui = state->ui_panel;
 
   if (val == KM_PRESS) {
-    if (panel.grab_path[0] != '\0') {
+    if (wm_xr_ui_panel_controller_is_busy(ui, controller) || controller.gesture_action ||
+        controller.ui_panel_index == -1)
+    {
       return;
     }
-    const wmXrController *controller = wm_xr_ui_panel_controller_find(state, subaction_path);
-    if (!controller || !controller->ui_panel_hit || !panel.is_placed) {
+    wmXrUiPanel &panel = ui.panels[controller.ui_panel_index];
+    if (panel.grab_path[0] != '\0' || !panel.is_placed) {
       return;
     }
     float controller_mat[4][4], controller_imat[4][4];
-    wm_xr_ui_panel_controller_mat_get(*controller, controller_mat);
+    wm_xr_ui_panel_mat_normalized(controller.aim_mat_base, controller_mat);
     invert_m4_m4(controller_imat, controller_mat);
     mul_m4_m4m4(panel.grab_offset, controller_imat, panel.mat_base);
-    STRNCPY(panel.grab_path, subaction_path);
+    STRNCPY(panel.grab_path, controller.subaction_path);
   }
-  else if (val == KM_RELEASE && STREQ(panel.grab_path, subaction_path)) {
-    panel.grab_path[0] = '\0';
+  else if (val == KM_RELEASE) {
+    float nav_mat[4][4];
+    wm_xr_pose_scale_to_mat(&state->nav_pose, state->viewer_scale, nav_mat);
+    for (wmXrUiPanel &panel : ui.panels) {
+      if (panel.win && STREQ(panel.grab_path, controller.subaction_path)) {
+        panel.grab_path[0] = '\0';
+        wm_xr_ui_panel_anchor_store(state, panel, nav_mat);
+      }
+    }
   }
 }
 
-static void wm_xr_ui_panel_scroll(wmXrSessionState *state,
+static void wm_xr_ui_panel_scroll(wmXrController &controller,
                                   const wmXrAction *action,
-                                  const char *subaction_path,
                                   const short val)
 {
-  wmXrController *controller = wm_xr_ui_panel_controller_find(state, subaction_path);
-  if (!controller) {
-    return;
-  }
-
   int direction = XR_UI_SCROLL_UP;
   if (action->op_properties) {
     if (const IDProperty *prop = IDP_GetPropertyFromGroup_null(action->op_properties, "direction"))
@@ -601,14 +1692,16 @@ static void wm_xr_ui_panel_scroll(wmXrSessionState *state,
   const int dir = (direction == XR_UI_SCROLL_DOWN) ? -1 : 1;
 
   if (val == KM_PRESS) {
-    if (controller->ui_panel_scroll_dir == 0 && controller->ui_panel_hit) {
-      controller->ui_panel_scroll_dir = dir;
+    if (controller.ui_panel_scroll_dir == 0 && !controller.gesture_action &&
+        ELEM(controller.ui_ray_target, XR_UI_RAY_TARGET_WINDOW, XR_UI_RAY_TARGET_WINDOW_BUTTON))
+    {
+      controller.ui_panel_scroll_dir = dir;
       /* First step on the next update. */
-      controller->ui_panel_scroll_next_time = 0.0;
+      controller.ui_panel_scroll_next_time = 0.0;
     }
   }
-  else if (val == KM_RELEASE && controller->ui_panel_scroll_dir == dir) {
-    controller->ui_panel_scroll_dir = 0;
+  else if (val == KM_RELEASE && controller.ui_panel_scroll_dir == dir) {
+    controller.ui_panel_scroll_dir = 0;
   }
 }
 
@@ -623,25 +1716,29 @@ bool wm_xr_ui_panel_action_handle(const wmWindowManager *wm,
   }
   const char *idname = action->ot->idname;
   const bool is_click = STREQ(idname, ui_click_ot_idname);
+  const bool is_context = STREQ(idname, ui_context_ot_idname);
   const bool is_grab = STREQ(idname, ui_grab_ot_idname);
   const bool is_scroll = STREQ(idname, ui_scroll_ot_idname);
-  if (!(is_click || is_grab || is_scroll)) {
+  if (!(is_click || is_context || is_grab || is_scroll)) {
     return false;
   }
 
-  wmXrUiPanelState &panel = state->ui_panel;
-  if (val == KM_NOTHING || !panel.is_enabled || !wm_xr_ui_panel_window_is_valid(wm, panel.win)) {
+  wmXrController *controller = wm_xr_ui_panel_controller_find(state, subaction_path);
+  if (val == KM_NOTHING || !controller || wm_xr_ui_panel_count(state->ui_panel) == 0) {
     return true;
   }
 
   if (is_click) {
-    wm_xr_ui_panel_click(state, subaction_path, val);
+    wm_xr_ui_panel_mouse_button(wm, state, *controller, LEFTMOUSE, val);
+  }
+  else if (is_context) {
+    wm_xr_ui_panel_mouse_button(wm, state, *controller, RIGHTMOUSE, val);
   }
   else if (is_grab) {
-    wm_xr_ui_panel_grab(state, subaction_path, val);
+    wm_xr_ui_panel_grab(state, *controller, val);
   }
   else {
-    wm_xr_ui_panel_scroll(state, action, subaction_path, val);
+    wm_xr_ui_panel_scroll(*controller, action, val);
   }
   return true;
 }
@@ -649,16 +1746,16 @@ bool wm_xr_ui_panel_action_handle(const wmWindowManager *wm,
 bool wm_xr_ui_panel_controller_is_captured(const wmXrSessionState *state,
                                            const char *subaction_path)
 {
-  const wmXrUiPanelState &panel = state->ui_panel;
-  if (!panel.is_enabled) {
+  const wmXrUiPanelState &ui = state->ui_panel;
+  if (wm_xr_ui_panel_count(ui) == 0) {
     return false;
-  }
-  if (STREQ(panel.press_path, subaction_path) || STREQ(panel.grab_path, subaction_path)) {
-    return true;
   }
   const wmXrController *controller = static_cast<const wmXrController *>(BLI_findstring(
       &state->controllers, subaction_path, offsetof(wmXrController, subaction_path)));
-  return controller && controller->ui_panel_hit;
+  if (!controller) {
+    return false;
+  }
+  return controller->ui_panel_hit || wm_xr_ui_panel_controller_is_busy(ui, *controller);
 }
 
 /** \} */
@@ -667,46 +1764,67 @@ bool wm_xr_ui_panel_controller_is_captured(const wmXrSessionState *state,
 /** \name Drawing
  * \{ */
 
-void wm_xr_ui_panel_draw(const wmXrSessionState *state)
+static void wm_xr_ui_panel_draw_one(const wmXrSessionState *state,
+                                    const int index,
+                                    const float nav_mat[4][4])
 {
-  const wmXrUiPanelState &panel = state->ui_panel;
-  if (!panel.is_enabled || !panel.is_placed || !panel.offscreen) {
-    return;
-  }
+  const wmXrUiPanel &panel = state->ui_panel.panels[index];
 
-  float nav_mat[4][4], mat[4][4];
-  wm_xr_pose_scale_to_mat(
-      &state->nav_pose_last_actions_sync, state->viewer_scale_last_actions_sync, nav_mat);
+  float mat[4][4];
   mul_m4_m4m4(mat, nav_mat, panel.mat_base);
 
   const float half_x = panel.size[0] * 0.5f;
   const float half_y = panel.size[1] * 0.5f;
+  const bool is_grabbed = panel.grab_path[0] != '\0';
 
   GPU_matrix_push();
   GPU_matrix_mul(mat);
   GPU_depth_test(GPU_DEPTH_LESS_EQUAL);
 
+  uint pos = GPU_vertformat_attr_add(immVertexFormat(), "pos", gpu::VertAttrType::SFLOAT_32_32);
+
   /* Opaque backdrop (also outlines the panel), the window texture may contain transparency. */
   {
-    const float border = (panel.grab_path[0] != '\0') ? 0.008f : 0.004f;
-    uint pos = GPU_vertformat_attr_add(immVertexFormat(), "pos", gpu::VertAttrType::SFLOAT_32_32);
+    const float border = (is_grabbed ? 0.008f : 0.004f) * panel.scale;
     immBindBuiltinProgram(GPU_SHADER_3D_UNIFORM_COLOR);
-    if (panel.grab_path[0] != '\0') {
+    if (is_grabbed) {
       /* Highlight the frame while the panel is moved. */
-      immUniformColor4fv(wmXrUiPanelState::accent_color);
+      immUniformColor4fv(wmXrUiPanelState::handle_color);
     }
     else {
       immUniformColor4f(0.1f, 0.1f, 0.1f, 1.0f);
     }
     GPU_blend(GPU_BLEND_NONE);
     immRectf(pos, -half_x - border, -half_y - border, half_x + border, half_y + border);
+
+    /* Resize handle: a triangle at the bottom right corner. */
+    bool handle_active = panel.resize_path[0] != '\0';
+    for (const wmXrController &controller : state->controllers) {
+      if (controller.ui_panel_index == index &&
+          controller.ui_ray_target == XR_UI_RAY_TARGET_HANDLE)
+      {
+        handle_active = true;
+      }
+    }
+    const float handle = ui_panel_handle_size * panel.scale;
+    if (handle_active) {
+      immUniformColor4fv(wmXrUiPanelState::handle_color);
+    }
+    else {
+      immUniformColor4f(0.35f, 0.35f, 0.35f, 1.0f);
+    }
+    immBegin(GPU_PRIM_TRIS, 3);
+    immVertex2f(pos, half_x + handle, -half_y);
+    immVertex2f(pos, half_x + handle, -half_y - handle);
+    immVertex2f(pos, half_x, -half_y - handle);
+    immEnd();
     immUnbindProgram();
   }
 
   /* Window contents. */
-  {
+  if (panel.offscreen) {
     GPUVertFormat *format = immVertexFormat();
-    uint pos = GPU_vertformat_attr_add(format, "pos", gpu::VertAttrType::SFLOAT_32_32);
+    uint tex_pos = GPU_vertformat_attr_add(format, "pos", gpu::VertAttrType::SFLOAT_32_32);
     uint texco = GPU_vertformat_attr_add(format, "texCoord", gpu::VertAttrType::SFLOAT_32_32);
 
     GPU_blend(GPU_BLEND_ALPHA_PREMULT);
@@ -720,30 +1838,28 @@ void wm_xr_ui_panel_draw(const wmXrSessionState *state)
     GPU_matrix_translate_3f(0.0f, 0.0f, 0.0005f);
     const rctf rect = {-half_x, half_x, -half_y, half_y};
     const rctf uv = {0.0f, 1.0f, 0.0f, 1.0f};
-    immRectf_with_texco(pos, texco, rect, uv);
+    immRectf_with_texco(tex_pos, texco, rect, uv);
 
     immUnbindProgram();
   }
 
-  /* Cursor dots where controllers point at the panel. */
+  /* Cursor dots where controllers point at the window. */
   {
-    uint pos = GPU_vertformat_attr_add(immVertexFormat(), "pos", gpu::VertAttrType::SFLOAT_32_32);
+    pos = GPU_vertformat_attr_add(immVertexFormat(), "pos", gpu::VertAttrType::SFLOAT_32_32);
     immBindBuiltinProgram(GPU_SHADER_3D_UNIFORM_COLOR);
     GPU_blend(GPU_BLEND_NONE);
     GPU_matrix_translate_3f(0.0f, 0.0f, 0.0005f);
 
-    const float dot = 0.003f;
+    const float dot = 0.003f * panel.scale;
     for (const wmXrController &controller : state->controllers) {
-      if (!controller.ui_panel_hit) {
+      if (controller.ui_panel_index != index ||
+          !ELEM(controller.ui_ray_target, XR_UI_RAY_TARGET_WINDOW, XR_UI_RAY_TARGET_WINDOW_BUTTON))
+      {
         continue;
       }
       const bool is_pressing = STREQ(panel.press_path, controller.subaction_path);
-      if (is_pressing) {
-        immUniformColor4fv(wmXrUiPanelState::accent_color);
-      }
-      else {
-        immUniformColor4fv(wmXrUiPanelState::hover_color);
-      }
+      immUniformColor4fv(is_pressing ? wmXrUiPanelState::accent_color :
+                                       wmXrUiPanelState::hover_color);
       const float x = (controller.ui_panel_uv[0] - 0.5f) * panel.size[0];
       const float y = (controller.ui_panel_uv[1] - 0.5f) * panel.size[1];
       immRectf(pos, x - dot, y - dot, x + dot, y + dot);
@@ -752,6 +1868,29 @@ void wm_xr_ui_panel_draw(const wmXrSessionState *state)
   }
 
   GPU_matrix_pop();
+
+  wm_xr_ui_surface_draw(panel.toolbar, nav_mat);
+}
+
+void wm_xr_ui_panel_draw(const wmXrSessionState *state)
+{
+  const wmXrUiPanelState &ui = state->ui_panel;
+  if (wm_xr_ui_panel_count(ui) == 0) {
+    return;
+  }
+
+  float nav_mat[4][4];
+  wm_xr_pose_scale_to_mat(
+      &state->nav_pose_last_actions_sync, state->viewer_scale_last_actions_sync, nav_mat);
+
+  for (int i = 0; i < XR_UI_PANELS_MAX; i++) {
+    const wmXrUiPanel &panel = ui.panels[i];
+    if (panel.win && panel.is_placed && panel.win_size[0] > 0) {
+      wm_xr_ui_panel_draw_one(state, i, nav_mat);
+    }
+  }
+  wm_xr_ui_surface_draw(ui.keyboard, nav_mat);
+  wm_xr_ui_surface_draw(ui.info, nav_mat);
 }
 
 /** \} */
@@ -776,19 +1915,34 @@ static wmOperatorStatus wm_xr_ui_panel_toggle_exec(bContext *C, wmOperator *op)
   }
 
   wmXrSessionState *state = &wm->xr.runtime->session_state;
-  wmXrUiPanelState &panel = state->ui_panel;
+  wmXrUiPanelState &ui = state->ui_panel;
 
-  if (panel.is_enabled && panel.win == win) {
-    wm_xr_ui_panel_disable_and_restore(wm, state);
+  const int existing = wm_xr_ui_panel_index_of_window(ui, win);
+  if (existing != -1) {
+    wm_xr_ui_panel_remove(wm, state, existing);
     return OPERATOR_FINISHED;
   }
 
-  wm_xr_ui_panel_disable_and_restore(wm, state);
-  panel.is_enabled = true;
+  const int index = wm_xr_ui_panel_index_of_window(ui, nullptr);
+  if (index == -1) {
+    BKE_reportf(op->reports, RPT_ERROR, "At most %d windows can be shown in VR", XR_UI_PANELS_MAX);
+    return OPERATOR_CANCELLED;
+  }
+  if (wm_xr_ui_panel_count(ui) == 0) {
+    /* First panel: start with a clean state. */
+    ui.keyboard_panel = -1;
+    ui.info_panel = -1;
+    ui.keyboard_forced = false;
+  }
+
+  wmXrUiPanel &panel = ui.panels[index];
   panel.win = win;
   panel.win_size[0] = panel.win_size[1] = 0;
+  panel.scale = 1.0f;
+  panel.anchor = XR_UI_PANEL_ANCHOR_ROOM;
   /* Placed in front of the viewer on the next actions update. */
   panel.is_placed = false;
+  panel.toolbar.hover_button = panel.toolbar.press_button = -1;
 
   wm_xr_ui_panel_window_ui_scale_set(win, RNA_float_get(op->ptr, "ui_scale"));
   /* Make sure the window is redrawn, so its contents are captured. */
@@ -803,7 +1957,8 @@ static void WM_OT_xr_ui_panel_toggle(wmOperatorType *ot)
   ot->idname = "WM_OT_xr_ui_panel_toggle";
   ot->description =
       "Show this window as a panel inside the running VR session and operate it with the "
-      "controllers (experimental), or hide it if already shown";
+      "controllers (experimental), or hide it if already shown. Several windows can be shown at "
+      "the same time";
 
   ot->exec = wm_xr_ui_panel_toggle_exec;
   ot->poll = wm_xr_ui_panel_toggle_poll;
@@ -850,8 +2005,18 @@ static void WM_OT_xr_ui_click(wmOperatorType *ot)
   ot->name = "XR UI Click";
   ot->idname = ui_click_ot_idname;
   ot->description =
-      "Click on the window shown in VR with the controller that points at it. Meant to be "
-      "assigned to an XR action";
+      "Click on the window shown in VR with the controller that points at it (left mouse "
+      "button), or press a VR toolbar or keyboard button. Meant to be assigned to an XR action";
+  wm_xr_ui_action_ot_init(ot);
+}
+
+static void WM_OT_xr_ui_context(wmOperatorType *ot)
+{
+  ot->name = "XR UI Context Click";
+  ot->idname = ui_context_ot_idname;
+  ot->description =
+      "Right click on the window shown in VR with the controller that points at it (e.g. to "
+      "open context menus). Meant to be assigned to an XR action";
   wm_xr_ui_action_ot_init(ot);
 }
 
@@ -891,6 +2056,7 @@ void wm_xr_ui_panel_operatortypes_register()
 {
   WM_operatortype_append(WM_OT_xr_ui_panel_toggle);
   WM_operatortype_append(WM_OT_xr_ui_click);
+  WM_operatortype_append(WM_OT_xr_ui_context);
   WM_operatortype_append(WM_OT_xr_ui_grab);
   WM_operatortype_append(WM_OT_xr_ui_scroll);
 }

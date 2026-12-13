@@ -1859,6 +1859,11 @@ void wm_draw_update(bContext *C)
 
   CTX_wm_window_set(C, nullptr);
 
+#ifdef WITH_XR_OPENXR
+  /* Textures of VR-only widgets, drawn before the XR surface uses them. */
+  wm_xr_ui_panel_surfaces_render(wm);
+#endif
+
   /* Draw surfaces (non-windows, currently only used for XR). */
   wm_surfaces_iter(C, wm_draw_surface);
 

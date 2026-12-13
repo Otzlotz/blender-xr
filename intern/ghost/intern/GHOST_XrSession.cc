@@ -636,6 +636,36 @@ void GHOST_XrSession::getRuntimeName(char *r_runtime_name)
   blender::BLI_strncpy(r_runtime_name, instance_properties.runtimeName, XR_MAX_RUNTIME_NAME_SIZE);
 }
 
+void GHOST_XrSession::getInteractionProfile(const char *subaction_path,
+                                            char *r_profile,
+                                            size_t r_profile_maxncpy)
+{
+  /* Diagnostics only, so this doesn't throw on failure but returns an empty string. */
+  r_profile[0] = '\0';
+  if (oxr_->session == XR_NULL_HANDLE) {
+    return;
+  }
+  XrInstance instance = context_->getInstance();
+  XrPath path;
+  if (XR_FAILED(xrStringToPath(instance, subaction_path, &path))) {
+    return;
+  }
+  XrInteractionProfileState profile_state{XR_TYPE_INTERACTION_PROFILE_STATE};
+  if (XR_FAILED(xrGetCurrentInteractionProfile(oxr_->session, path, &profile_state)) ||
+      profile_state.interactionProfile == XR_NULL_PATH)
+  {
+    return;
+  }
+  char buf[XR_MAX_PATH_LENGTH];
+  uint32_t len = 0;
+  if (XR_FAILED(xrPathToString(
+          instance, profile_state.interactionProfile, XR_MAX_PATH_LENGTH, &len, buf)))
+  {
+    return;
+  }
+  blender::BLI_strncpy(r_profile, buf, r_profile_maxncpy);
+}
+
 /** \} */ /* State Queries */
 
 /* -------------------------------------------------------------------- */

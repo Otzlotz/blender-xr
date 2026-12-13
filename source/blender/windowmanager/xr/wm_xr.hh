@@ -35,6 +35,11 @@ void wm_xr_operatortypes_register();
  * that is shown inside VR if \a win is the window mirrored into the VR session.
  */
 void wm_xr_ui_panel_window_draw_post(bContext *C, wmWindowManager *wm, wmWindow *win);
+/**
+ * Redraw the textures of VR-only widgets (panel toolbars, virtual keyboard) that changed. Called
+ * after the windows are drawn, with a window's GPU context active.
+ */
+void wm_xr_ui_panel_surfaces_render(wmWindowManager *wm);
 
 /* `wm_xr_location_scouting.cc` */
 

@@ -15,6 +15,7 @@
 #include "GHOST_Types.hh"
 
 #include "DNA_listBase.h"
+#include "DNA_vec_types.h"
 #include "DNA_xr_types.h"
 
 #include "wm_xr.hh"
@@ -30,6 +31,7 @@ struct wmWindow;
 struct wmWindowManager;
 struct wmXrActionSet;
 struct wmXrController;
+struct wmXrAction;
 struct wmXrData;
 
 namespace gpu {
@@ -80,45 +82,183 @@ struct wmXrViewfinderState {
   static constexpr float xr_ui_unit_fac = 0.05f;
 };
 
-/**
- * Experimental: a regular Blender window shown as a floating panel inside VR, operated with the
- * controllers (see `wm_xr_ui_panel.cc`).
- */
-struct wmXrUiPanelState {
-  bool is_enabled;
-  /** Whether #mat_base is set, the panel is placed lazily once the viewer pose is known. */
-  bool is_placed;
+/* -------------------------------------------------------------------- */
+/** \name VR UI (experimental)
+ *
+ * Regular Blender windows shown as floating panels inside VR and operated with the controllers
+ * (`wm_xr_ui_panel.cc`), plus small VR-only widgets drawn next to them, such as the panel
+ * toolbar and the virtual keyboard (`wm_xr_ui_surface.cc`).
+ * \{ */
 
-  /** The mirrored window. May be closed at any time, validate before use. */
+/** Maximum number of buttons of a #wmXrUiSurface. */
+#define XR_UI_SURFACE_BUTTONS_MAX 64
+/** Maximum number of windows shown in VR at the same time. */
+#define XR_UI_PANELS_MAX 8
+
+enum eXrUiButtonFlag {
+  /** Toggled on (e.g. a virtual modifier key that applies to the next click). */
+  XR_UI_BUTTON_ACTIVE = (1 << 0),
+  /** Toggled on permanently (e.g. a locked virtual modifier key). */
+  XR_UI_BUTTON_LOCKED = (1 << 1),
+  /** Text only, can't be pressed. */
+  XR_UI_BUTTON_LABEL = (1 << 2),
+};
+
+struct wmXrUiButton {
+  /** Meaning is defined by the owner of the surface. */
+  int id;
+  /** Location in surface pixels, origin at the bottom left. */
+  rcti rect;
+  char label[32];
+  /** #eXrUiButtonFlag. */
+  int flag;
+};
+
+/**
+ * A flat VR-only widget: buttons with text labels, drawn with the regular 2D drawing code into an
+ * off-screen texture whenever they change, and shown as a quad in VR. Used for the panel toolbar,
+ * the virtual keyboard and the diagnostics line; meant as the base for further VR tools (radial
+ * menus, wrist menus).
+ */
+struct wmXrUiSurface {
+  /** Size in pixels. */
+  int size_px[2];
+  /** Base space units per pixel. */
+  float px_size;
+  /** Transform in base space (without navigation), origin at the center. */
+  float mat_base[4][4];
+  bool is_visible;
+  /** The buttons changed, #offscreen needs to be redrawn. */
+  bool is_dirty;
+
+  wmXrUiButton buttons[XR_UI_SURFACE_BUTTONS_MAX];
+  int buttons_len;
+  /** Index into #buttons, -1 if none. */
+  int hover_button;
+  int press_button;
+
+  GPUOffScreen *offscreen;
+};
+
+enum eXrUiPanelAnchor {
+  /** The panel stays at its place in the room (tracking space), it moves along when navigating. */
+  XR_UI_PANEL_ANCHOR_ROOM = 0,
+  /** The panel stays at its place in the scene, navigation moves the viewer away from it. */
+  XR_UI_PANEL_ANCHOR_WORLD = 1,
+  /** The panel follows a controller (like a tablet held in the hand). */
+  XR_UI_PANEL_ANCHOR_HAND = 2,
+};
+
+/** One window shown in VR. */
+struct wmXrUiPanel {
+  /** The mirrored window, null if this slot is unused. May be closed at any time. */
   wmWindow *win;
   /** Copy of the window contents, updated whenever the window is redrawn. */
   GPUOffScreen *offscreen;
   /** Size of #offscreen (window size in pixels) when it was last updated. */
   int win_size[2];
 
+  /** Whether #mat_base is set, the panel is placed lazily once the viewer pose is known. */
+  bool is_placed;
   /** Panel transform in base space (without navigation), origin at the panel center. */
   float mat_base[4][4];
+  /** Physical size factor (changed with the resize handle). */
+  float scale;
   /** Panel size in base space units. */
   float size[2];
 
-  /** Controller (OpenXR user path) that is pressing on the panel, empty if none. */
-  char press_path[64]; /* #XR_MAX_USER_PATH_LENGTH. */
-  /** Controller (OpenXR user path) that last moved the cursor. */
-  char pointer_path[64]; /* #XR_MAX_USER_PATH_LENGTH. */
-  /** Controller (OpenXR user path) that holds the panel to move it, empty if none. */
-  char grab_path[64]; /* #XR_MAX_USER_PATH_LENGTH. */
+  /** #eXrUiPanelAnchor. */
+  int anchor;
+  /** Controller (OpenXR user path) the panel follows with #XR_UI_PANEL_ANCHOR_HAND. */
+  char anchor_path[64]; /* #XR_MAX_USER_PATH_LENGTH. */
+  /** Panel transform relative to the grip pose of the anchor controller. */
+  float anchor_offset[4][4];
+  /** Panel transform in world space with #XR_UI_PANEL_ANCHOR_WORLD. */
+  float anchor_mat_world[4][4];
+
+  /** Controller that holds the panel to move it, empty if none. */
+  char grab_path[64];
   /** Panel transform relative to the grabbing controller. */
   float grab_offset[4][4];
+
+  /** Controller that drags the resize handle, empty if none. */
+  char resize_path[64];
+  float resize_start_dist;
+  float resize_start_scale;
+
+  /** Controller that is pressing a mouse button on the window, empty if none. */
+  char press_path[64];
+  /** #LEFTMOUSE or #RIGHTMOUSE. */
+  int press_type;
+  /** Virtual modifier keys at the time of the press, used until the release. */
+  int press_modifier;
+  /** Cursor position of the press, the cursor stays there until the ray moved far enough. */
+  int press_xy[2];
+  /** Ray hit (window pixels, not snapped to buttons) at the time of the press. */
+  int press_raw_xy[2];
+  /** The press turned into a drag (e.g. dragging a number field). */
+  bool press_is_drag;
+
+  /** Controller that last moved the cursor. */
+  char pointer_path[64];
   /** Last cursor position sent to the window (window pixel coordinates). */
   int cursor_xy[2];
   bool has_cursor;
+  /** Last cursor position inside the window, key presses of the virtual keyboard go there. */
+  int last_inside_xy[2];
+
+  /** Buttons below the panel (virtual modifier keys, keyboard, pin, close, ...). */
+  wmXrUiSurface toolbar;
+};
+
+/** State of all VR UI panels. */
+struct wmXrUiPanelState {
+  wmXrUiPanel panels[XR_UI_PANELS_MAX];
+
+  /** Virtual modifier keys (#wmEventModifierFlag) that apply to the next click or key only. */
+  int modifier_once;
+  /** Virtual modifier keys (#wmEventModifierFlag) that stay active until turned off. */
+  int modifier_locked;
+
+  /** Virtual keyboard, shown below the panel that edits text (or where it was opened). */
+  wmXrUiSurface keyboard;
+  /** Index of the panel the keyboard belongs to, -1 if hidden. */
+  int keyboard_panel;
+  /** The keyboard was opened with the toolbar button (and is not only shown for text editing). */
+  bool keyboard_forced;
+  bool keyboard_shift;
+
+  /** Diagnostics (runtime and controller types), shown above the panel #info_panel. */
+  wmXrUiSurface info;
+  int info_panel;
+  /** Time (seconds) of the next update of the diagnostics text. */
+  double info_update_time;
 
   /* Constants. */
   /** Blender orange (#E87D0D), for the pressed cursor, the grab frame and the ray. */
   static constexpr float accent_color[4] = {0.91f, 0.49f, 0.05f, 1.0f};
-  /** Light Blender orange (#FFA028), for the hover cursor. */
+  /** Light Blender orange (#FFA028), for the hover cursor and buttons under the ray. */
   static constexpr float hover_color[4] = {1.0f, 0.63f, 0.16f, 1.0f};
+  /** Ray color while pointing at VR-only widgets (toolbar, keyboard). */
+  static constexpr float widget_color[4] = {0.95f, 0.95f, 0.95f, 1.0f};
+  /** Ray color while pointing at a handle (resize corner) or moving a panel. */
+  static constexpr float handle_color[4] = {1.0f, 0.86f, 0.3f, 1.0f};
 };
+
+/** What a controller's aim ray points at, for the ray color and input handling. */
+enum eXrUiRayTarget {
+  XR_UI_RAY_TARGET_NONE = 0,
+  /** Empty part of a mirrored window. */
+  XR_UI_RAY_TARGET_WINDOW,
+  /** Interactive button of a mirrored window (or the cursor snapped to one). */
+  XR_UI_RAY_TARGET_WINDOW_BUTTON,
+  /** VR-only widget (toolbar, keyboard). */
+  XR_UI_RAY_TARGET_WIDGET,
+  /** Resize handle of a panel. */
+  XR_UI_RAY_TARGET_HANDLE,
+};
+
+/** \} */
 
 struct wmXrSessionState {
   bool is_started;
@@ -261,18 +401,34 @@ struct wmXrController {
   /** Controller model. */
   gpu::Batch *model;
 
-  /** Whether the aim ray points at (or is pressing on) the VR UI panel. */
+  /** Whether the aim ray points at (or is used by) the VR UI, see #ui_ray_target. */
   bool ui_panel_hit;
-  /** Hit location on the panel (0..1 from the bottom left corner), smoothed. */
+  /** #eXrUiRayTarget. */
+  int ui_ray_target;
+  /** Index of the panel the ray points at (window, toolbar or resize handle), -1 if none. */
+  int ui_panel_index;
+  /** VR-only widget the ray points at, null if none. */
+  wmXrUiSurface *ui_surface;
+  /** Button of #ui_surface under the ray, -1 if none. */
+  int ui_surface_button;
+  /** VR-only widget on which this controller pressed a button, null if none. */
+  wmXrUiSurface *ui_press_surface;
+  /** Hit location on the window of #ui_panel_index (0..1 from the bottom left), smoothed. */
   float ui_panel_uv[2];
-  /** Whether #ui_panel_uv holds the value of the previous update, for smoothing. */
-  bool ui_panel_uv_valid;
+  /** Panel for which #ui_panel_uv holds the value of the previous update (for smoothing). */
+  int ui_panel_uv_index;
   /** Scrolling direction while the scroll action is held (1: up, -1: down, 0: none). */
   int ui_panel_scroll_dir;
   /** Time (seconds) of the next repeated scroll step. */
   double ui_panel_scroll_next_time;
   /** Hit location in world space. */
   float ui_panel_hit_loc[3];
+
+  /**
+   * Modal XR action that is running for this controller (e.g. navigation grab). While a gesture
+   * runs, no other action of this controller starts, see #wm_xr_session_events_dispatch().
+   */
+  const wmXrAction *gesture_action;
 };
 
 struct wmXrAction {
@@ -393,6 +549,49 @@ bool wm_xr_passthrough_enabled(void *customdata);
  */
 void wm_xr_disable_passthrough(void *customdata);
 
+/* `wm_xr_ui_surface.cc` */
+
+/** Remove all buttons and set the size (pixels) and scale (base space units per pixel). */
+void wm_xr_ui_surface_reset(wmXrUiSurface &surface, int width, int height, float px_size);
+/** \return Index of the new button, -1 if the surface is full. */
+int wm_xr_ui_surface_button_add(
+    wmXrUiSurface &surface, int id, const rcti &rect, const char *label, int flag = 0);
+/** Index of the button with \a id, -1 if none. */
+int wm_xr_ui_surface_button_find_id(const wmXrUiSurface &surface, int id);
+/** Change the flags of a button, tags the surface for redraw if they changed. */
+void wm_xr_ui_surface_button_flag_set(wmXrUiSurface &surface, int index, int flag);
+void wm_xr_ui_surface_hover_set(wmXrUiSurface &surface, int index);
+void wm_xr_ui_surface_press_set(wmXrUiSurface &surface, int index);
+/** Free GPU data, needs an active GPU context. */
+void wm_xr_ui_surface_free(wmXrUiSurface &surface);
+/**
+ * Intersect a controller aim ray (base space) with the surface.
+ * \param r_xy: Hit location in surface pixels.
+ * \param r_dist: Distance along the ray.
+ */
+bool wm_xr_ui_surface_ray_hit(const wmXrUiSurface &surface,
+                              const float aim_mat_base[4][4],
+                              float r_xy[2],
+                              float r_hit_base[3],
+                              float *r_dist);
+/** Index of the pressable button at \a xy (surface pixels), -1 if none. */
+int wm_xr_ui_surface_button_at(const wmXrUiSurface &surface, const float xy[2]);
+/** Redraw the off-screen texture if needed. Needs an active GPU context (not the XR one). */
+void wm_xr_ui_surface_render(wmXrUiSurface &surface);
+/** Draw the surface as quad in VR (inside the XR view drawing). */
+void wm_xr_ui_surface_draw(const wmXrUiSurface &surface, const float nav_mat[4][4]);
+/**
+ * Drawing helper for custom surfaces such as radial menus: a filled ring sector in pixel space,
+ * angles in degrees (counter-clockwise, 0 is the positive X axis).
+ */
+void wm_xr_ui_draw_ring_sector(float center_x,
+                               float center_y,
+                               float radius_inner,
+                               float radius_outer,
+                               float angle_start,
+                               float angle_sweep,
+                               const float color[4]);
+
 /* `wm_xr_ui_panel.cc` */
 
 void wm_xr_ui_panel_operatortypes_register();
@@ -415,6 +614,16 @@ bool wm_xr_ui_panel_action_handle(const wmWindowManager *wm,
 bool wm_xr_ui_panel_controller_is_captured(const wmXrSessionState *state,
                                            const char *subaction_path);
 void wm_xr_ui_panel_draw(const wmXrSessionState *state);
+
+/* `wm_xr_session.cc` */
+
+/**
+ * Interaction profile (controller type) currently used for \a subaction_path, empty if unknown.
+ */
+void wm_xr_session_interaction_profile_get(const wmXrData *xr,
+                                           const char *subaction_path,
+                                           char *r_profile,
+                                           size_t r_profile_maxncpy);
 
 /* `wm_xr_location_scouting.cc` */
 

@@ -205,6 +205,19 @@ void WM_xr_session_runtime_name_get(const wmXrData *xr, char *r_runtime_name)
   GHOST_XrSessionGetRuntimeName(xr->runtime->ghost_context, r_runtime_name);
 }
 
+void wm_xr_session_interaction_profile_get(const wmXrData *xr,
+                                           const char *subaction_path,
+                                           char *r_profile,
+                                           size_t r_profile_maxncpy)
+{
+  r_profile[0] = '\0';
+  if (!WM_xr_session_exists(xr)) {
+    return;
+  }
+  GHOST_XrSessionGetInteractionProfile(
+      xr->runtime->ghost_context, subaction_path, r_profile, r_profile_maxncpy);
+}
+
 static void wm_xr_session_base_pose_calc(const Scene *scene,
                                          const XrSessionSettings *settings,
                                          GHOST_XrPose *r_base_pose,
@@ -1550,6 +1563,16 @@ static void wm_xr_session_events_dispatch(const wmWindowManager *wm,
   /* Check haptic action timers. */
   wm_xr_session_haptic_timers_check(active_haptic_actions, time_now);
 
+  /* A gesture whose modal action is not running anymore (e.g. the action set changed before the
+   * release) must not block the controller. */
+  for (wmXrController &controller : session_state->controllers) {
+    if (controller.gesture_action &&
+        !wm_xr_session_modal_action_test(active_modal_actions, controller.gesture_action, nullptr))
+    {
+      controller.gesture_action = nullptr;
+    }
+  }
+
   for (uint action_idx = 0; action_idx < count; ++action_idx) {
     wmXrAction *action = actions[action_idx];
     if (action && action->ot) {
@@ -1577,19 +1600,36 @@ static void wm_xr_session_events_dispatch(const wmWindowManager *wm,
                                               haptic,
                                               &val);
 
-        /* VR UI panel: its own actions are handled here directly, and while a controller points
-         * at the panel no other action of that controller is started. */
+        /* VR UI panels: their own actions are handled here directly. */
         if (wm_xr_ui_panel_action_handle(wm, session_state, action, subaction_path, val)) {
           continue;
         }
+
+        /* One gesture at a time per controller: while a controller points at (or operates) the
+         * VR UI, or a modal action of it is running (e.g. navigation grab), no other action of
+         * that controller is started. So e.g. the trigger does not teleport while clicking a
+         * button, and the thumbstick does not fly while teleporting. */
+        wmXrController *controller = static_cast<wmXrController *>(
+            BLI_findstring(&session_state->controllers,
+                           subaction_path,
+                           offsetof(wmXrController, subaction_path)));
         if ((val == KM_PRESS) && !was_active_modal_subaction &&
-            wm_xr_ui_panel_controller_is_captured(session_state, subaction_path))
+            (wm_xr_ui_panel_controller_is_captured(session_state, subaction_path) ||
+             (controller && controller->gesture_action && controller->gesture_action != action)))
         {
           if (modal && (action->active_modal_path == subaction_path)) {
             action->active_modal_path = nullptr;
             wm_xr_session_modal_action_remove(active_modal_actions, action);
           }
           continue;
+        }
+        if (controller && modal) {
+          if (val == KM_PRESS && !controller->gesture_action) {
+            controller->gesture_action = action;
+          }
+          else if (val == KM_RELEASE && controller->gesture_action == action) {
+            controller->gesture_action = nullptr;
+          }
         }
 
         const bool is_active_modal_action = wm_xr_session_modal_action_test(
