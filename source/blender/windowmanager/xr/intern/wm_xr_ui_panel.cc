@@ -1992,7 +1992,8 @@ static void wm_xr_ui_panel_mouse_button(const wmWindowManager *wm,
   wmXrUiPanelState &ui = state->ui_panel;
 
   if (val == KM_PRESS) {
-    /* Modal XR actions send press events every update while held, only use the first one. */
+    /* Repeated presses of a held button are filtered out already, see
+     * #wm_xr_ui_panel_action_handle(). */
     if (wm_xr_ui_panel_controller_is_busy(ui, controller) || controller.gesture_action) {
       return;
     }
@@ -2183,7 +2184,8 @@ bool wm_xr_ui_panel_action_handle(const wmWindowManager *wm,
                                   wmXrSessionState *state,
                                   const wmXrAction *action,
                                   const char *subaction_path,
-                                  const short val)
+                                  const short val,
+                                  const bool is_repeat)
 {
   if (!action->ot) {
     return false;
@@ -2204,6 +2206,12 @@ bool wm_xr_ui_panel_action_handle(const wmWindowManager *wm,
   }
   if (is_radial) {
     wm_xr_ui_radial_button(state, *controller, val);
+    return true;
+  }
+  if (is_repeat && (is_click || is_context || is_grab)) {
+    /* Only the first press of a held button clicks or grabs. Otherwise e.g. a click that closed
+     * the radial menu would click on the window behind it on the next update, or holding the
+     * trigger while moving the ray onto a window would press there. */
     return true;
   }
 

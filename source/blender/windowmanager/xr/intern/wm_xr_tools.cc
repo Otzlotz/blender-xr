@@ -1065,7 +1065,7 @@ static void wm_xr_tools_add_object(bContext *C,
 {
   wm_xr_tools_operator_call(C, idname, [&](PointerRNA &ptr) {
     RNA_float_set_array(&ptr, "location", location);
-    RNA_enum_set(&ptr, "align", 0 /* WORLD */);
+    RNA_enum_set_identifier(C, &ptr, "align", "WORLD");
     if (set_props) {
       set_props(ptr);
     }
@@ -1101,12 +1101,12 @@ static void wm_xr_tools_command_exec(bContext *C,
       if (obedit && obedit->type == OB_MESH) {
         const short selectmode = CTX_data_scene(C)->toolsettings->selectmode;
         wm_xr_tools_operator_call(C, "MESH_OT_delete", [&](PointerRNA &ptr) {
-          /* VERT, EDGE, FACE. */
-          RNA_enum_set(&ptr,
-                       "type",
-                       (selectmode & SCE_SELECT_VERTEX) ? 0 :
-                       (selectmode & SCE_SELECT_EDGE)   ? 1 :
-                                                          2);
+          RNA_enum_set_identifier(C,
+                                  &ptr,
+                                  "type",
+                                  (selectmode & SCE_SELECT_VERTEX) ? "VERT" :
+                                  (selectmode & SCE_SELECT_EDGE)   ? "EDGE" :
+                                                                     "FACE");
         });
       }
       else if (!obedit) {
@@ -1166,12 +1166,11 @@ static void wm_xr_tools_command_exec(bContext *C,
     case XR_UI_COMMAND_ADD_LIGHT_AREA:
     case XR_UI_COMMAND_ADD_LIGHT_SUN:
       if (!obedit) {
-        /* POINT, SUN, SPOT, AREA. */
-        const int type = (command == XR_UI_COMMAND_ADD_LIGHT_POINT) ? 0 :
-                         (command == XR_UI_COMMAND_ADD_LIGHT_SUN)   ? 1 :
-                                                                      3;
+        const char *type = (command == XR_UI_COMMAND_ADD_LIGHT_POINT) ? "POINT" :
+                           (command == XR_UI_COMMAND_ADD_LIGHT_SUN)   ? "SUN" :
+                                                                        "AREA";
         wm_xr_tools_add_object(C, "OBJECT_OT_light_add", location, [&](PointerRNA &ptr) {
-          RNA_enum_set(&ptr, "type", type);
+          RNA_enum_set_identifier(C, &ptr, "type", type);
         });
       }
       break;

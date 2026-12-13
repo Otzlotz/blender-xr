@@ -1149,6 +1149,31 @@ BLI_INLINE bool test_vec2f_state(const float state[2], float threshold, eXrAxisF
   return (len_v2(state) > threshold);
 }
 
+/**
+ * Whether the action was pressed (above its threshold) at the previous update. Must be called
+ * before #wm_xr_session_action_states_interpret(), which updates the previous state.
+ */
+static bool wm_xr_session_action_state_prev_test(const wmXrAction *action, uint subaction_idx)
+{
+  switch (action->type) {
+    case XR_BOOLEAN_INPUT:
+      return (static_cast<const bool *>(action->states_prev))[subaction_idx];
+    case XR_FLOAT_INPUT:
+      return test_float_state(&(static_cast<const float *>(action->states_prev))[subaction_idx],
+                              action->float_thresholds[subaction_idx],
+                              action->axis_flags[subaction_idx]);
+    case XR_VECTOR2F_INPUT:
+      return test_vec2f_state(
+          (static_cast<const float (*)[2]>(action->states_prev))[subaction_idx],
+          action->float_thresholds[subaction_idx],
+          action->axis_flags[subaction_idx]);
+    case XR_POSE_INPUT:
+    case XR_VIBRATION_OUTPUT:
+      break;
+  }
+  return false;
+}
+
 static bool wm_xr_session_modal_action_test(const ListBaseT<LinkData> *active_modal_actions,
                                             const wmXrAction *action,
                                             bool *r_found)
@@ -1586,6 +1611,9 @@ static void wm_xr_session_events_dispatch(const wmWindowManager *wm,
         /* Whether a modal operator of this action was already running for this controller. */
         const bool was_active_modal_subaction = modal &&
                                                 (action->active_modal_path == subaction_path);
+        /* Modal actions report #KM_PRESS on every update while held, this tells the first one
+         * apart from the repeated ones. */
+        const bool was_pressed = wm_xr_session_action_state_prev_test(action, subaction_idx);
         short val = KM_NOTHING;
 
         /* Interpret action states (update modal/haptic action lists, apply haptics, etc). */
@@ -1601,7 +1629,10 @@ static void wm_xr_session_events_dispatch(const wmWindowManager *wm,
                                               &val);
 
         /* VR UI panels: their own actions are handled here directly. */
-        if (wm_xr_ui_panel_action_handle(wm, session_state, action, subaction_path, val)) {
+        const bool is_repeat = (val == KM_PRESS) && was_pressed;
+        if (wm_xr_ui_panel_action_handle(
+                wm, session_state, action, subaction_path, val, is_repeat))
+        {
           continue;
         }
 
@@ -1613,8 +1644,13 @@ static void wm_xr_session_events_dispatch(const wmWindowManager *wm,
             BLI_findstring(&session_state->controllers,
                            subaction_path,
                            offsetof(wmXrController, subaction_path)));
+        /* A press that was not accepted (e.g. the trigger clicked a VR UI button) doesn't start
+         * the action later while still held, e.g. when the ray leaves the button. */
+        const bool is_unaccepted_repeat = is_repeat && !was_active_modal_subaction &&
+                                          !(controller && controller->gesture_action == action);
         if ((val == KM_PRESS) && !was_active_modal_subaction &&
-            (wm_xr_ui_panel_controller_is_captured(session_state, subaction_path) ||
+            (is_unaccepted_repeat ||
+             wm_xr_ui_panel_controller_is_captured(session_state, subaction_path) ||
              (controller && controller->gesture_action && controller->gesture_action != action) ||
              !wm_xr_tools_action_is_allowed(session_state, action, controller)))
         {

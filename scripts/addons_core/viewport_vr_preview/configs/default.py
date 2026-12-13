@@ -1276,9 +1276,7 @@ actionconfig_data = [
                         "haptic_mode": "PRESS",
                     },
                     {
-                        "op_properties": [
-                            ("lock_rotation", True),
-                        ],
+                        "op_properties": [],
                     },
                     {
                         "bindings": [
