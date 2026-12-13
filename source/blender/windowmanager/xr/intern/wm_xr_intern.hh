@@ -238,6 +238,13 @@ struct wmXrUiPanelState {
   /** All panels are hidden (toggled with the wrist menu), widgets of the hands stay. */
   bool panels_hidden;
 
+  /**
+   * Temporary windows (preferences, render result, file browser, ...) that were already checked
+   * for showing in VR automatically. Only compared, never dereferenced (may be closed).
+   */
+  const wmWindow *auto_seen[16];
+  int auto_seen_len;
+
   /** Radial menu (#eXrUiRadialMenu), opened at the controller #radial_path. */
   wmXrUiSurface radial;
   int radial_menu;

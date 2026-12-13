@@ -21,12 +21,13 @@ bl_info = {
 if "bpy" in locals():
     import importlib
     importlib.reload(action_map)
+    importlib.reload(actionmap_editor)
     importlib.reload(gui)
     importlib.reload(operators)
     importlib.reload(properties)
     importlib.reload(preferences)
 else:
-    from . import action_map, gui, operators, properties, preferences
+    from . import action_map, actionmap_editor, gui, operators, properties, preferences
 
 import bpy
 
@@ -38,6 +39,7 @@ def register():
 
     action_map.register()
     gui.register()
+    actionmap_editor.register()
     operators.register()
     properties.register()
     preferences.register()
@@ -49,6 +51,7 @@ def unregister():
         return
 
     action_map.unregister()
+    actionmap_editor.unregister()
     gui.unregister()
     operators.unregister()
     properties.unregister()

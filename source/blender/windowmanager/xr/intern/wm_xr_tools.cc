@@ -180,6 +180,22 @@ static float wm_xr_tools_object_ray_bounds(const Object *ob,
 /** \name Per Update: Tool Targets
  * \{ */
 
+/**
+ * The VR tools work in object mode and mesh edit mode. In other modes (pose, sculpt, paint, ...)
+ * they do nothing, so the grip navigates and the mirrored windows are used instead.
+ */
+static bool wm_xr_tools_mode_supported(bContext *C)
+{
+  const Object *obact = CTX_data_active_object(C);
+  if (!obact) {
+    return true;
+  }
+  if (obact->mode == OB_MODE_OBJECT) {
+    return true;
+  }
+  return (obact->mode == OB_MODE_EDIT) && (obact->type == OB_MESH);
+}
+
 void wm_xr_tools_update(bContext *C, wmXrSessionState *state)
 {
   for (wmXrController &controller : state->controllers) {
@@ -190,6 +206,9 @@ void wm_xr_tools_update(bContext *C, wmXrSessionState *state)
   Scene *scene = CTX_data_scene(C);
   ViewLayer *view_layer = CTX_data_view_layer(C);
   if (!bmain || !scene || !view_layer) {
+    return;
+  }
+  if (!wm_xr_tools_mode_supported(C)) {
     return;
   }
   Object *obedit = CTX_data_edit_object(C);
@@ -510,6 +529,10 @@ static wmOperatorStatus wm_xr_select_raycast_invoke(bContext *C,
   }
   const bool deselect_all = RNA_boolean_get(op->ptr, "deselect_all");
 
+  if (!wm_xr_tools_mode_supported(C)) {
+    /* TODO: pose mode (bones), other edit modes. */
+    return OPERATOR_CANCELLED | OPERATOR_PASS_THROUGH;
+  }
   Object *obedit = CTX_data_edit_object(C);
   bool changed;
   if (obedit && obedit->type == OB_MESH) {
@@ -735,6 +758,9 @@ static void wm_xr_transform_constrain(const XrTransformSettings &settings,
 
 static bool wm_xr_transform_data_init(bContext *C, XrTransformData *data)
 {
+  if (!wm_xr_tools_mode_supported(C)) {
+    return false;
+  }
   Object *obedit = CTX_data_edit_object(C);
   if (obedit) {
     if (obedit->type != OB_MESH) {

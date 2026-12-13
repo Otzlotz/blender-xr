@@ -2732,6 +2732,12 @@ def vr_get_default_config_path():
     return os.path.join(filepath, "default.py")
 
 
+def vr_get_user_config_path(create=False):
+    """Action maps saved with the action map editor, used instead of the defaults."""
+    dirpath = bpy.utils.user_resource('CONFIG', create=create)
+    return os.path.join(dirpath, "vr_actionmaps.py")
+
+
 def vr_ensure_default_actionmaps(session_state):
     loaded = True
 
@@ -2742,6 +2748,13 @@ def vr_ensure_default_actionmaps(session_state):
 
     if loaded:
         return loaded
+
+    # Action maps saved by the user (action map editor) replace the defaults.
+    filepath = vr_get_user_config_path()
+    if os.path.exists(filepath):
+        if action_map.vr_load_actionmaps(session_state, filepath):
+            return True
+        print("Failed to load saved XR actionmaps, using defaults: " + filepath)
 
     # Load default action maps.
     filepath = vr_get_default_config_path()

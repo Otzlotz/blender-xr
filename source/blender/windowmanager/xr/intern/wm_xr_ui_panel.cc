@@ -34,15 +34,19 @@
  * pop-ups, tooltips, add-on panels, any editor type.
  */
 
+#include "BLI_fileops.hh"
 #include "BLI_listbase.hh"
 #include "BLI_math_constants.hh"
 #include "BLI_math_matrix_c.hh"
 #include "BLI_math_rotation_c.hh"
 #include "BLI_math_vector_c.hh"
+#include "BLI_path_utils.hh"
 #include "BLI_rect.hh"
 #include "BLI_string.hh"
 #include "BLI_time.hh"
+#include "BLI_vector.hh"
 
+#include "BKE_appdir.hh"
 #include "BKE_context.hh"
 #include "BKE_global.hh"
 #include "BKE_idprop.hh"
@@ -53,6 +57,7 @@
 
 #include "DNA_screen_types.h"
 #include "DNA_windowmanager_types.h"
+#include "DNA_workspace_types.h"
 
 #include "GPU_context.hh"
 #include "GPU_framebuffer.hh"
@@ -77,6 +82,7 @@
 #include "wm_draw.hh"
 #include "wm_event_system.hh"
 #include "wm_event_types.hh"
+#include "wm_window.hh"
 #include "wm_xr.hh"
 #include "wm_xr_intern.hh"
 
@@ -1615,6 +1621,8 @@ static void wm_xr_ui_wrist_activate(wmXrSessionState *state, const int button_in
 
 /** \} */
 
+static int wm_xr_ui_panel_add(wmXrSessionState *state, wmWindow *win, float ui_scale);
+
 /** Hit test of one controller against all panels and widgets, the closest hit wins. */
 static void wm_xr_ui_panel_controller_hit_test(wmXrSessionState *state,
                                                wmXrController &controller,
@@ -1764,6 +1772,44 @@ static void wm_xr_ui_panel_controller_hit_test(wmXrSessionState *state,
   mul_v3_m4v3(controller.ui_panel_hit_loc, nav_mat, best_hit);
 }
 
+/**
+ * Windows opened from a window shown in VR (preferences, render result, file browser, ...) would
+ * otherwise only appear on the desktop. Show them in VR too, once: closing the panel keeps the
+ * window on the desktop only.
+ */
+static void wm_xr_ui_panel_child_windows_show(const wmWindowManager *wm, wmXrSessionState *state)
+{
+  wmXrUiPanelState &ui = state->ui_panel;
+  if (wm_xr_ui_panel_count(ui) == 0) {
+    ui.auto_seen_len = 0;
+    return;
+  }
+  for (const wmWindow &win : wm->windows) {
+    if (!win.parent || wm_xr_ui_panel_index_of_window(ui, &win) != -1 ||
+        wm_xr_ui_panel_index_of_window(ui, win.parent) == -1)
+    {
+      continue;
+    }
+    bool seen = false;
+    for (int i = 0; i < ui.auto_seen_len; i++) {
+      seen |= (ui.auto_seen[i] == &win);
+    }
+    if (seen) {
+      continue;
+    }
+    if (ui.auto_seen_len == int(ARRAY_SIZE(ui.auto_seen))) {
+      /* Forget the oldest. */
+      memmove(ui.auto_seen, ui.auto_seen + 1, sizeof(ui.auto_seen[0]) * (ui.auto_seen_len - 1));
+      ui.auto_seen_len--;
+    }
+    ui.auto_seen[ui.auto_seen_len++] = &win;
+
+    const int parent_index = wm_xr_ui_panel_index_of_window(ui, win.parent);
+    const float ui_scale = ui.panels[parent_index].win->runtime->xr_ui_scale;
+    wm_xr_ui_panel_add(state, const_cast<wmWindow *>(&win), ui_scale > 0.0f ? ui_scale : 1.5f);
+  }
+}
+
 void wm_xr_ui_panel_actions_update(const wmWindowManager *wm, wmXrSessionState *state)
 {
   wmXrUiPanelState &ui = state->ui_panel;
@@ -1775,6 +1821,8 @@ void wm_xr_ui_panel_actions_update(const wmWindowManager *wm, wmXrSessionState *
       wm_xr_ui_panel_remove(wm, state, i);
     }
   }
+
+  wm_xr_ui_panel_child_windows_show(wm, state);
 
   /* Panels may be closed at any time, the radial and wrist menus work without them. */
   if (wm_xr_ui_panel_count(ui) == 0) {
@@ -2334,6 +2382,38 @@ void wm_xr_ui_panel_draw(const wmXrSessionState *state)
 /** \name Operators
  * \{ */
 
+/** Show \a win as a new panel, placed in front of the viewer. \return The index or -1 if full. */
+static int wm_xr_ui_panel_add(wmXrSessionState *state, wmWindow *win, const float ui_scale)
+{
+  wmXrUiPanelState &ui = state->ui_panel;
+  const int index = wm_xr_ui_panel_index_of_window(ui, nullptr);
+  if (index == -1) {
+    return -1;
+  }
+  if (wm_xr_ui_panel_count(ui) == 0) {
+    /* First panel: start with a clean state. */
+    ui.keyboard_panel = -1;
+    ui.info_panel = -1;
+    ui.keyboard_forced = false;
+  }
+  /* A new window should be visible right away. */
+  ui.panels_hidden = false;
+
+  wmXrUiPanel &panel = ui.panels[index];
+  panel.win = win;
+  panel.win_size[0] = panel.win_size[1] = 0;
+  panel.scale = 1.0f;
+  panel.anchor = XR_UI_PANEL_ANCHOR_ROOM;
+  /* Placed in front of the viewer on the next actions update. */
+  panel.is_placed = false;
+  panel.toolbar.hover_button = panel.toolbar.press_button = -1;
+
+  wm_xr_ui_panel_window_ui_scale_set(win, ui_scale);
+  /* Make sure the window is redrawn, so its contents are captured. */
+  wm_xr_ui_panel_window_tag_redraw(win);
+  return index;
+}
+
 static bool wm_xr_ui_panel_toggle_poll(bContext *C)
 {
   return CTX_wm_window(C) != nullptr;
@@ -2358,33 +2438,11 @@ static wmOperatorStatus wm_xr_ui_panel_toggle_exec(bContext *C, wmOperator *op)
     return OPERATOR_FINISHED;
   }
 
-  const int index = wm_xr_ui_panel_index_of_window(ui, nullptr);
+  const int index = wm_xr_ui_panel_add(state, win, RNA_float_get(op->ptr, "ui_scale"));
   if (index == -1) {
     BKE_reportf(op->reports, RPT_ERROR, "At most %d windows can be shown in VR", XR_UI_PANELS_MAX);
     return OPERATOR_CANCELLED;
   }
-  if (wm_xr_ui_panel_count(ui) == 0) {
-    /* First panel: start with a clean state. */
-    ui.keyboard_panel = -1;
-    ui.info_panel = -1;
-    ui.keyboard_forced = false;
-  }
-
-  /* A new window should be visible right away. */
-  ui.panels_hidden = false;
-
-  wmXrUiPanel &panel = ui.panels[index];
-  panel.win = win;
-  panel.win_size[0] = panel.win_size[1] = 0;
-  panel.scale = 1.0f;
-  panel.anchor = XR_UI_PANEL_ANCHOR_ROOM;
-  /* Placed in front of the viewer on the next actions update. */
-  panel.is_placed = false;
-  panel.toolbar.hover_button = panel.toolbar.press_button = -1;
-
-  wm_xr_ui_panel_window_ui_scale_set(win, RNA_float_get(op->ptr, "ui_scale"));
-  /* Make sure the window is redrawn, so its contents are captured. */
-  wm_xr_ui_panel_window_tag_redraw(win);
 
   return OPERATOR_FINISHED;
 }
@@ -2490,6 +2548,303 @@ static void WM_OT_xr_ui_scroll(wmOperatorType *ot)
       .default_value(XR_UI_SCROLL_UP);
 }
 
+/* -------------------------------------------------------------------- */
+/** \name VR Window Layouts
+ *
+ * Save and load which windows are shown in VR and where (a "VR workspace"). A layout is a text
+ * file in the user configuration (`vr_layouts/<name>.txt`), one line per window:
+ * workspace name, size, UI scale, pin mode and transforms. Windows are matched by the name of
+ * their workspace; missing windows are opened.
+ * \{ */
+
+static constexpr const char *ui_layout_header = "# Blender VR window layout 1";
+
+static std::optional<std::string> wm_xr_ui_layout_filepath(const char *name, const bool create)
+{
+  std::optional<std::string> dir = create ?
+                                       BKE_appdir_folder_id_create(BLENDER_USER_CONFIG,
+                                                                   "vr_layouts") :
+                                       BKE_appdir_folder_id(BLENDER_USER_CONFIG, "vr_layouts");
+  if (!dir) {
+    return std::nullopt;
+  }
+  char filename[FILE_MAXFILE];
+  SNPRINTF(filename, "%s.txt", (name && name[0]) ? name : "Default");
+  BLI_path_make_safe_filename(filename);
+  char filepath[FILE_MAX];
+  BLI_path_join(filepath, dir->c_str(), filename);
+  return std::string(filepath);
+}
+
+static void wm_xr_ui_layout_write_mat(FILE *fp, const float mat[4][4])
+{
+  for (int i = 0; i < 4; i++) {
+    for (int j = 0; j < 4; j++) {
+      fprintf(fp, " %.6f", mat[i][j]);
+    }
+  }
+}
+
+static bool wm_xr_ui_layout_read_mat(const char **str, float r_mat[4][4])
+{
+  for (int i = 0; i < 4; i++) {
+    for (int j = 0; j < 4; j++) {
+      char *end;
+      r_mat[i][j] = strtof(*str, &end);
+      if (end == *str) {
+        return false;
+      }
+      *str = end;
+    }
+  }
+  return true;
+}
+
+static wmOperatorStatus wm_xr_ui_layout_save_exec(bContext *C, wmOperator *op)
+{
+  wmWindowManager *wm = CTX_wm_manager(C);
+  if (!WM_xr_session_is_ready(&wm->xr)) {
+    BKE_report(op->reports, RPT_ERROR, "Start a VR session first");
+    return OPERATOR_CANCELLED;
+  }
+  wmXrSessionState *state = &wm->xr.runtime->session_state;
+  wmXrUiPanelState &ui = state->ui_panel;
+
+  char name[MAX_NAME];
+  RNA_string_get(op->ptr, "name", name);
+  const std::optional<std::string> filepath = wm_xr_ui_layout_filepath(name, true);
+  if (!filepath) {
+    BKE_report(op->reports, RPT_ERROR, "No user configuration folder");
+    return OPERATOR_CANCELLED;
+  }
+  FILE *fp = BLI_fopen(filepath->c_str(), "w");
+  if (!fp) {
+    BKE_reportf(op->reports, RPT_ERROR, "Cannot write \"%s\"", filepath->c_str());
+    return OPERATOR_CANCELLED;
+  }
+
+  /* Keep the world transform of world-pinned panels up to date. */
+  float nav_mat[4][4];
+  wm_xr_pose_scale_to_mat(&state->nav_pose, state->viewer_scale, nav_mat);
+
+  fprintf(fp, "%s\n", ui_layout_header);
+  int count = 0;
+  for (wmXrUiPanel &panel : ui.panels) {
+    if (!panel.win || !panel.is_placed) {
+      continue;
+    }
+    const WorkSpace *workspace = WM_window_get_active_workspace(panel.win);
+    if (!workspace) {
+      continue;
+    }
+    wm_xr_ui_panel_anchor_store(state, panel, nav_mat);
+    /* Tab separated: the workspace name may contain spaces. */
+    fprintf(fp,
+            "panel\t%s\t%.4f\t%.4f\t%d\t%s\t",
+            workspace->id.name + 2,
+            panel.scale,
+            panel.win->runtime->xr_ui_scale,
+            panel.anchor,
+            panel.anchor_path[0] ? panel.anchor_path : "-");
+    wm_xr_ui_layout_write_mat(fp, panel.mat_base);
+    wm_xr_ui_layout_write_mat(fp, panel.anchor_offset);
+    wm_xr_ui_layout_write_mat(fp, panel.anchor_mat_world);
+    fprintf(fp, "\n");
+    count++;
+  }
+  fclose(fp);
+
+  BKE_reportf(op->reports, RPT_INFO, "Saved VR layout \"%s\" with %d window(s)", name, count);
+  return OPERATOR_FINISHED;
+}
+
+struct XrUiLayoutEntry {
+  char workspace[MAX_ID_NAME];
+  float scale;
+  float ui_scale;
+  int anchor;
+  char anchor_path[64];
+  float mat_base[4][4];
+  float anchor_offset[4][4];
+  float anchor_mat_world[4][4];
+};
+
+static bool wm_xr_ui_layout_parse_line(const char *line, XrUiLayoutEntry &r_entry)
+{
+  /* panel \t workspace \t scale \t ui_scale \t anchor \t anchor_path \t matrices. */
+  if (!STRPREFIX(line, "panel\t")) {
+    return false;
+  }
+  const char *fields[6];
+  int fields_len = 0;
+  const char *str = line;
+  fields[fields_len++] = str;
+  while (fields_len < 6 && (str = strchr(str, '\t'))) {
+    str++;
+    fields[fields_len++] = str;
+  }
+  if (fields_len < 6) {
+    return false;
+  }
+  auto field_copy = [&](const int index, char *dst, const size_t dst_maxncpy) {
+    const char *start = fields[index];
+    const char *end = strchr(start, '\t');
+    const size_t len = end ? size_t(end - start) : strlen(start);
+    BLI_strncpy(dst, start, std::min(len + 1, dst_maxncpy));
+  };
+  field_copy(1, r_entry.workspace, sizeof(r_entry.workspace));
+  char number[32];
+  field_copy(2, number, sizeof(number));
+  r_entry.scale = clamp_f(float(atof(number)), ui_panel_scale_min, ui_panel_scale_max);
+  field_copy(3, number, sizeof(number));
+  r_entry.ui_scale = clamp_f(float(atof(number)), 0.5f, 4.0f);
+  field_copy(4, number, sizeof(number));
+  r_entry.anchor = clamp_i(atoi(number), XR_UI_PANEL_ANCHOR_ROOM, XR_UI_PANEL_ANCHOR_HAND);
+  field_copy(5, r_entry.anchor_path, sizeof(r_entry.anchor_path));
+  if (STREQ(r_entry.anchor_path, "-")) {
+    r_entry.anchor_path[0] = '\0';
+  }
+  const char *mats = strchr(fields[5], '\t');
+  if (!mats) {
+    return false;
+  }
+  mats++;
+  return wm_xr_ui_layout_read_mat(&mats, r_entry.mat_base) &&
+         wm_xr_ui_layout_read_mat(&mats, r_entry.anchor_offset) &&
+         wm_xr_ui_layout_read_mat(&mats, r_entry.anchor_mat_world);
+}
+
+static wmOperatorStatus wm_xr_ui_layout_load_exec(bContext *C, wmOperator *op)
+{
+  Main *bmain = CTX_data_main(C);
+  wmWindowManager *wm = CTX_wm_manager(C);
+  wmWindow *win_ctx = CTX_wm_window(C);
+  if (!WM_xr_session_is_ready(&wm->xr)) {
+    BKE_report(op->reports, RPT_ERROR, "Start a VR session first");
+    return OPERATOR_CANCELLED;
+  }
+  wmXrSessionState *state = &wm->xr.runtime->session_state;
+  wmXrUiPanelState &ui = state->ui_panel;
+
+  char name[MAX_NAME];
+  RNA_string_get(op->ptr, "name", name);
+  const std::optional<std::string> filepath = wm_xr_ui_layout_filepath(name, false);
+  FILE *fp = filepath ? BLI_fopen(filepath->c_str(), "r") : nullptr;
+  if (!fp) {
+    BKE_reportf(op->reports, RPT_ERROR, "VR layout \"%s\" not found", name);
+    return OPERATOR_CANCELLED;
+  }
+
+  Vector<XrUiLayoutEntry> entries;
+  char line[2048];
+  while (fgets(line, sizeof(line), fp)) {
+    line[strcspn(line, "\r\n")] = '\0';
+    XrUiLayoutEntry entry = {};
+    if (wm_xr_ui_layout_parse_line(line, entry) && entries.size() < XR_UI_PANELS_MAX) {
+      entries.append(entry);
+    }
+  }
+  fclose(fp);
+
+  wm_xr_ui_panel_remove_all(wm, state);
+
+  int loaded = 0, skipped = 0;
+  for (const XrUiLayoutEntry &entry : entries) {
+    WorkSpace *workspace = static_cast<WorkSpace *>(
+        BLI_findstring(&bmain->workspaces, entry.workspace, offsetof(ID, name) + 2));
+    if (!workspace) {
+      skipped++;
+      continue;
+    }
+    /* A window with this workspace that is not shown yet, or a new one. */
+    wmWindow *win = nullptr;
+    for (wmWindow &other : wm->windows) {
+      if (WM_window_get_active_workspace(&other) == workspace &&
+          wm_xr_ui_panel_index_of_window(ui, &other) == -1 && !other.parent)
+      {
+        win = &other;
+        break;
+      }
+    }
+    if (!win && win_ctx) {
+      win = wm_window_copy_test(C, win_ctx, true, false);
+      if (win) {
+        WM_window_set_active_workspace(C, win, workspace);
+      }
+    }
+    if (!win) {
+      skipped++;
+      continue;
+    }
+    const int index = wm_xr_ui_panel_add(state, win, entry.ui_scale);
+    if (index == -1) {
+      skipped++;
+      continue;
+    }
+    wmXrUiPanel &panel = ui.panels[index];
+    panel.scale = entry.scale;
+    panel.anchor = entry.anchor;
+    STRNCPY(panel.anchor_path, entry.anchor_path);
+    copy_m4_m4(panel.mat_base, entry.mat_base);
+    copy_m4_m4(panel.anchor_offset, entry.anchor_offset);
+    copy_m4_m4(panel.anchor_mat_world, entry.anchor_mat_world);
+    if (panel.anchor == XR_UI_PANEL_ANCHOR_HAND && panel.anchor_path[0] == '\0') {
+      panel.anchor = XR_UI_PANEL_ANCHOR_ROOM;
+    }
+    panel.is_placed = true;
+    loaded++;
+  }
+
+  if (skipped) {
+    BKE_reportf(op->reports,
+                RPT_WARNING,
+                "Loaded VR layout \"%s\": %d window(s), %d skipped (workspace missing)",
+                name,
+                loaded,
+                skipped);
+  }
+  else {
+    BKE_reportf(op->reports, RPT_INFO, "Loaded VR layout \"%s\": %d window(s)", name, loaded);
+  }
+  return OPERATOR_FINISHED;
+}
+
+static void wm_xr_ui_layout_name_prop(wmOperatorType *ot)
+{
+  rna::StructBuilder srna = ot->srna;
+  srna.add_string("name")
+      .maxlength(MAX_NAME)
+      .label("Name")
+      .description("Name of the VR window layout")
+      .default_value("Default");
+}
+
+static void WM_OT_xr_ui_layout_save(wmOperatorType *ot)
+{
+  ot->name = "Save VR Window Layout";
+  ot->idname = "WM_OT_xr_ui_layout_save";
+  ot->description =
+      "Save which windows are shown in VR, where and how large, under a name in the user "
+      "configuration";
+  ot->exec = wm_xr_ui_layout_save_exec;
+  ot->poll = wm_xr_ui_panel_toggle_poll;
+  wm_xr_ui_layout_name_prop(ot);
+}
+
+static void WM_OT_xr_ui_layout_load(wmOperatorType *ot)
+{
+  ot->name = "Load VR Window Layout";
+  ot->idname = "WM_OT_xr_ui_layout_load";
+  ot->description =
+      "Show the windows of a saved VR layout at their saved places (windows are matched by "
+      "workspace name, missing ones are opened)";
+  ot->exec = wm_xr_ui_layout_load_exec;
+  ot->poll = wm_xr_ui_panel_toggle_poll;
+  wm_xr_ui_layout_name_prop(ot);
+}
+
+/** \} */
+
 static void WM_OT_xr_ui_radial(wmOperatorType *ot)
 {
   ot->name = "VR Radial Menu";
@@ -2508,6 +2863,8 @@ void wm_xr_ui_panel_operatortypes_register()
   WM_operatortype_append(WM_OT_xr_ui_grab);
   WM_operatortype_append(WM_OT_xr_ui_scroll);
   WM_operatortype_append(WM_OT_xr_ui_radial);
+  WM_operatortype_append(WM_OT_xr_ui_layout_save);
+  WM_operatortype_append(WM_OT_xr_ui_layout_load);
 }
 
 /** \} */
