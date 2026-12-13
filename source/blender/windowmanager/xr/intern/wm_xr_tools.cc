@@ -219,9 +219,11 @@ void wm_xr_tools_update(bContext *C, wmXrSessionState *state)
     objects.append(obedit);
   }
   else {
+    /* The 3D view of the XR context (object type visibility of the VR session). */
+    const View3D *v3d = CTX_wm_view3d(C);
     BKE_view_layer_synced_ensure(*bmain, scene, view_layer);
     for (Base &base : *BKE_view_layer_object_bases_get(view_layer)) {
-      if ((base.flag & BASE_SELECTED) && BKE_object_is_visible_in_viewport(nullptr, base.object)) {
+      if ((base.flag & BASE_SELECTED) && BKE_base_is_visible(v3d, &base)) {
         objects.append(base.object);
       }
     }

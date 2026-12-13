@@ -2546,7 +2546,6 @@ static void WM_OT_xr_ui_scroll(wmOperatorType *ot)
   static const EnumPropertyItem directions[] = {
       {XR_UI_SCROLL_UP, "UP", 0, "Up", "Scroll up (mouse wheel up)"},
       {XR_UI_SCROLL_DOWN, "DOWN", 0, "Down", "Scroll down (mouse wheel down)"},
-      {0, nullptr, 0, nullptr, nullptr},
   };
   rna::StructBuilder srna = ot->srna;
   srna.add_enum("direction")
