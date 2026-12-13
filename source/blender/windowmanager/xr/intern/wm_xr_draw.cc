@@ -384,7 +384,13 @@ static void wm_xr_controller_aim_draw(const XrSessionSettings *settings, wmXrSes
       immBegin(GPU_PRIM_LINES, 2);
 
       const float (*mat)[4] = controller.aim_mat;
-      madd_v3_v3v3fl(ray, mat[3], mat[2], -scale);
+      if (controller.ui_panel_hit) {
+        /* End the ray at the VR UI panel. */
+        copy_v3_v3(ray, controller.ui_panel_hit_loc);
+      }
+      else {
+        madd_v3_v3v3fl(ray, mat[3], mat[2], -scale);
+      }
 
       immAttrSkip(col);
       immVertex3fv(pos, mat[3]);
@@ -445,6 +451,7 @@ void wm_xr_draw_controllers(const bContext *C, ARegion * /*region*/, void *custo
   GHOST_IXrContext *xr_context = xr->runtime->ghost_context;
   wmXrSessionState *state = &xr->runtime->session_state;
 
+  wm_xr_ui_panel_draw(state);
   wm_xr_controller_model_draw(settings, xr_context, state);
   wm_xr_controller_aim_draw(settings, state);
   wm_xr_viewfinder_draw(C, settings, state);

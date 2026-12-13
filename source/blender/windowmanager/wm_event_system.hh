@@ -166,6 +166,11 @@ void wm_event_add_ghostevent(wmWindowManager *wm,
                              const uint64_t event_time_ms);
 #ifdef WITH_XR_OPENXR
 void wm_event_add_xrevent(wmWindow *win, wmXrActionData *actiondata, short val);
+/**
+ * Add a mouse event (#MOUSEMOVE, mouse buttons or wheel) at window coordinates \a xy, as if it
+ * came from the OS. Used to operate a window's UI from VR controllers.
+ */
+void wm_event_add_xr_ui_mouse(wmWindow *win, wmEventType type, short val, const int xy[2]);
 #endif
 
 void wm_event_do_depsgraph(bContext *C, bool is_after_open_file);

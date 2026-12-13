@@ -34,6 +34,7 @@
 #include "BLI_math_vector_c.hh"
 #include "BLI_string.hh"
 #include "BLI_string_utf8.hh"
+#include "BLI_time.hh"
 #include "BLI_timer.hh"
 
 #include "BKE_context.hh"
@@ -6613,6 +6614,47 @@ void wm_event_add_xrevent(wmWindow *win, wmXrActionData *actiondata, short val)
   event.customdata_free = true;
 
   WM_event_add(win, &event);
+}
+
+void wm_event_add_xr_ui_mouse(wmWindow *win,
+                              const wmEventType type,
+                              const short val,
+                              const int xy[2])
+{
+  /* Inject a mouse event into a window as if it came from the OS, used to operate a window's UI
+   * that is displayed inside the VR session (see `wm_xr_ui_panel.cc`). This mirrors the logic of
+   * #wm_event_add_ghostevent (and #WM_event_add_simulate), without requiring GHOST data. */
+  wmEvent *event_state = win->runtime->eventstate;
+
+  wmEvent event = *event_state;
+  event.flag = eWM_EventFlag(0);
+  event.prev_type = event.type;
+  event.prev_val = event.val;
+  copy_v2_v2_int(event.xy, xy);
+  event.type = type;
+  event.val = val;
+
+  if (type == MOUSEMOVE) {
+    BLI_assert(val == KM_NOTHING);
+    wmEvent *event_new = wm_event_add_mousemove(win, &event);
+    copy_v2_v2_int(event_state->xy, event_new->xy);
+    return;
+  }
+
+  copy_v2_v2_int(event_state->xy, event.xy);
+
+  if (ISMOUSE_BUTTON(type)) {
+    BLI_assert(ELEM(val, KM_PRESS, KM_RELEASE));
+    const uint64_t event_time_ms = uint64_t(BLI_time_now_seconds() * 1000.0);
+    wm_event_state_update_and_click_set_ex(&event,
+                                           event_time_ms,
+                                           event_state,
+                                           &win->runtime->eventstate_prev_press_time_ms,
+                                           false,
+                                           true);
+  }
+
+  wm_event_add_intern(win, &event);
 }
 #endif /* WITH_XR_OPENXR */
 

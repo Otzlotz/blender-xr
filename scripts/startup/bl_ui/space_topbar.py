@@ -704,6 +704,11 @@ class TOPBAR_MT_window(Menu):
             layout.separator()
             layout.operator("wm.set_stereo_3d")
 
+        if bpy.app.build_options.xr_openxr:
+            # Experimental: show this window as a panel inside the running VR session.
+            layout.separator()
+            layout.operator("wm.xr_ui_panel_toggle", text="Toggle Window in VR")
+
 
 class TOPBAR_MT_help(Menu):
     bl_label = "Help"

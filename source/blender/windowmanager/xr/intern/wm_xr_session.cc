@@ -126,6 +126,7 @@ void wm_xr_session_data_free(wmXrSessionState *state)
 {
   wm_xr_session_controller_data_free(state);
   wm_xr_session_viewfinder_data_free(state);
+  wm_xr_ui_panel_free(state);
 }
 
 static void wm_xr_session_exit_cb(void *customdata)
@@ -1522,7 +1523,8 @@ static wmXrActionData *wm_xr_session_event_create(const char *action_set_name,
 }
 
 /* Dispatch events to window queues. */
-static void wm_xr_session_events_dispatch(wmXrData *xr,
+static void wm_xr_session_events_dispatch(const wmWindowManager *wm,
+                                          wmXrData *xr,
                                           GHOST_IXrContext *xr_context,
                                           wmXrActionSet *action_set,
                                           wmXrSessionState *session_state,
@@ -1557,6 +1559,10 @@ static void wm_xr_session_events_dispatch(wmXrData *xr,
 
       for (uint subaction_idx = 0; subaction_idx < action->count_subaction_paths; ++subaction_idx)
       {
+        const char *subaction_path = action->subaction_paths[subaction_idx];
+        /* Whether a modal operator of this action was already running for this controller. */
+        const bool was_active_modal_subaction = modal &&
+                                                (action->active_modal_path == subaction_path);
         short val = KM_NOTHING;
 
         /* Interpret action states (update modal/haptic action lists, apply haptics, etc). */
@@ -1570,6 +1576,24 @@ static void wm_xr_session_events_dispatch(wmXrData *xr,
                                               modal,
                                               haptic,
                                               &val);
+
+        /* VR UI panel: its click action is handled here directly, and while a controller points
+         * at the panel no other action of that controller is started. */
+        if (wm_xr_ui_panel_is_click_action(action)) {
+          if (val != KM_NOTHING) {
+            wm_xr_ui_panel_click(wm, session_state, subaction_path, val);
+          }
+          continue;
+        }
+        if ((val == KM_PRESS) && !was_active_modal_subaction &&
+            wm_xr_ui_panel_controller_is_captured(session_state, subaction_path))
+        {
+          if (modal && (action->active_modal_path == subaction_path)) {
+            action->active_modal_path = nullptr;
+            wm_xr_session_modal_action_remove(active_modal_actions, action);
+          }
+          continue;
+        }
 
         const bool is_active_modal_action = wm_xr_session_modal_action_test(
             active_modal_actions, action, nullptr);
@@ -1663,7 +1687,10 @@ void wm_xr_session_actions_update(wmWindowManager *wm)
     v3d->object_type_exclude_select = settings->object_type_exclude_select;
 
     wmWindow *xr_win = wm_xr_session_root_window_or_fallback_get(wm, xr->runtime);
-    wm_xr_session_events_dispatch(xr, ghost_xr_context, active_action_set, state, xr_win);
+    /* Let the VR UI panel know where the controllers point, before dispatching events. */
+    wm_xr_ui_panel_actions_update(wm, state);
+
+    wm_xr_session_events_dispatch(wm, xr, ghost_xr_context, active_action_set, state, xr_win);
   }
 }
 

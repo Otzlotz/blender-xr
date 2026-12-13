@@ -80,6 +80,36 @@ struct wmXrViewfinderState {
   static constexpr float xr_ui_unit_fac = 0.05f;
 };
 
+/**
+ * Experimental: a regular Blender window shown as a floating panel inside VR, operated with the
+ * controllers (see `wm_xr_ui_panel.cc`).
+ */
+struct wmXrUiPanelState {
+  bool is_enabled;
+  /** Whether #mat_base is set, the panel is placed lazily once the viewer pose is known. */
+  bool is_placed;
+
+  /** The mirrored window. May be closed at any time, validate before use. */
+  wmWindow *win;
+  /** Copy of the window contents, updated whenever the window is redrawn. */
+  GPUOffScreen *offscreen;
+  /** Size of #offscreen (window size in pixels) when it was last updated. */
+  int win_size[2];
+
+  /** Panel transform in base space (without navigation), origin at the panel center. */
+  float mat_base[4][4];
+  /** Panel size in base space units. */
+  float size[2];
+
+  /** Controller (OpenXR user path) that is pressing on the panel, empty if none. */
+  char press_path[64]; /* #XR_MAX_USER_PATH_LENGTH. */
+  /** Controller (OpenXR user path) that last moved the cursor. */
+  char pointer_path[64]; /* #XR_MAX_USER_PATH_LENGTH. */
+  /** Last cursor position sent to the window (window pixel coordinates). */
+  int cursor_xy[2];
+  bool has_cursor;
+};
+
 struct wmXrSessionState {
   bool is_started;
 
@@ -92,6 +122,7 @@ struct wmXrSessionState {
   float focal_len;
 
   wmXrViewfinderState viewfinder;
+  wmXrUiPanelState ui_panel;
 
   /**
    * Copy of XrSessionSettings.base_pose_ data to detect changes that need
@@ -219,6 +250,13 @@ struct wmXrController {
 
   /** Controller model. */
   gpu::Batch *model;
+
+  /** Whether the aim ray points at (or is pressing on) the VR UI panel. */
+  bool ui_panel_hit;
+  /** Hit location on the panel (0..1 from the bottom left corner). */
+  float ui_panel_uv[2];
+  /** Hit location in world space. */
+  float ui_panel_hit_loc[3];
 };
 
 struct wmXrAction {
@@ -338,6 +376,27 @@ bool wm_xr_passthrough_enabled(void *customdata);
  * It's assigned to Ghost-XR as a callback (see GHOST_XrDisablePassthroughFunc()).
  */
 void wm_xr_disable_passthrough(void *customdata);
+
+/* `wm_xr_ui_panel.cc` */
+
+void wm_xr_ui_panel_operatortypes_register();
+void wm_xr_ui_panel_free(wmXrSessionState *state);
+/** Update which controllers point at the panel and move the window's cursor accordingly. */
+void wm_xr_ui_panel_actions_update(const wmWindowManager *wm, wmXrSessionState *state);
+/** Whether \a action is the dedicated action to click on the panel (#WM_OT_xr_ui_click). */
+bool wm_xr_ui_panel_is_click_action(const wmXrAction *action);
+/** Handle the press or release of the panel click action. */
+void wm_xr_ui_panel_click(const wmWindowManager *wm,
+                          wmXrSessionState *state,
+                          const char *subaction_path,
+                          short val);
+/**
+ * Whether the controller is currently used for the panel. Other actions of this controller are
+ * not started then, so e.g. the trigger does not teleport while clicking a button.
+ */
+bool wm_xr_ui_panel_controller_is_captured(const wmXrSessionState *state,
+                                           const char *subaction_path);
+void wm_xr_ui_panel_draw(const wmXrSessionState *state);
 
 /* `wm_xr_location_scouting.cc` */
 

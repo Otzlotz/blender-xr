@@ -382,6 +382,135 @@ actionconfig_data = [
                     },
                 ),
                 (
+                    "ui_click",
+                    {
+                        "type": "FLOAT",
+                        "user_paths": ["/user/hand/left", "/user/hand/right"],
+                        "op": "wm.xr_ui_click",
+                        "op_mode": "MODAL",
+                        "bimanual": "False",
+                        "haptic_name": "",
+                        "haptic_match_user_paths": "False",
+                        "haptic_duration": "0.0",
+                        "haptic_frequency": "0.0",
+                        "haptic_amplitude": "0.0",
+                        "haptic_mode": "PRESS",
+                    },
+                    None,
+                    {
+                        "bindings": [
+                            (
+                                "huawei",
+                                {
+                                    "profile": "/interaction_profiles/huawei/controller",
+                                    "component_paths": [
+                                        "/input/trigger/value",
+                                        "/input/trigger/value",
+                                    ],
+                                    "threshold": "0.5",
+                                    "axis_region": "ANY",
+                                },
+                            ),
+                            (
+                                "index",
+                                {
+                                    "profile": "/interaction_profiles/valve/index_controller",
+                                    "component_paths": [
+                                        "/input/trigger/value",
+                                        "/input/trigger/value",
+                                    ],
+                                    "threshold": "0.5",
+                                    "axis_region": "ANY",
+                                },
+                            ),
+                            (
+                                "oculus",
+                                {
+                                    "profile": "/interaction_profiles/oculus/touch_controller",
+                                    "component_paths": [
+                                        "/input/trigger/value",
+                                        "/input/trigger/value",
+                                    ],
+                                    "threshold": "0.5",
+                                    "axis_region": "ANY",
+                                },
+                            ),
+                            (
+                                "reverb_g2",
+                                {
+                                    "profile": "/interaction_profiles/hp/mixed_reality_controller",
+                                    "component_paths": [
+                                        "/input/trigger/value",
+                                        "/input/trigger/value",
+                                    ],
+                                    "threshold": "0.5",
+                                    "axis_region": "ANY",
+                                },
+                            ),
+                            (
+                                "simple",
+                                {
+                                    "profile": "/interaction_profiles/khr/simple_controller",
+                                    "component_paths": [
+                                        "/input/select/click",
+                                        "/input/select/click",
+                                    ],
+                                    "threshold": "0.5",
+                                    "axis_region": "ANY",
+                                },
+                            ),
+                            (
+                                "vive",
+                                {
+                                    "profile": "/interaction_profiles/htc/vive_controller",
+                                    "component_paths": [
+                                        "/input/trigger/value",
+                                        "/input/trigger/value",
+                                    ],
+                                    "threshold": "0.5",
+                                    "axis_region": "ANY",
+                                },
+                            ),
+                            (
+                                "vive_cosmos",
+                                {
+                                    "profile": "/interaction_profiles/htc/vive_cosmos_controller",
+                                    "component_paths": [
+                                        "/input/trigger/value",
+                                        "/input/trigger/value",
+                                    ],
+                                    "threshold": "0.5",
+                                    "axis_region": "ANY",
+                                },
+                            ),
+                            (
+                                "vive_focus",
+                                {
+                                    "profile": "/interaction_profiles/htc/vive_focus3_controller",
+                                    "component_paths": [
+                                        "/input/trigger/value",
+                                        "/input/trigger/value",
+                                    ],
+                                    "threshold": "0.5",
+                                    "axis_region": "ANY",
+                                },
+                            ),
+                            (
+                                "wmr",
+                                {
+                                    "profile": "/interaction_profiles/microsoft/motion_controller",
+                                    "component_paths": [
+                                        "/input/trigger/value",
+                                        "/input/trigger/value",
+                                    ],
+                                    "threshold": "0.5",
+                                    "axis_region": "ANY",
+                                },
+                            ),
+                        ],
+                    },
+                ),
+                (
                     "nav_grab",
                     {
                         "type": "FLOAT",

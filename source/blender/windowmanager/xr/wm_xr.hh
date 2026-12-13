@@ -10,6 +10,7 @@
 
 namespace blender {
 
+struct bContext;
 struct wmWindow;
 struct wmWindowManager;
 struct wmXrData;
@@ -26,6 +27,14 @@ bool wm_xr_events_handle(wmWindowManager *wm);
 /* `wm_xr_operators.cc` */
 
 void wm_xr_operatortypes_register();
+
+/* `wm_xr_ui_panel.cc` */
+
+/**
+ * Called after a window was drawn (with its GPU context active), to update the copy of the window
+ * that is shown inside VR if \a win is the window mirrored into the VR session.
+ */
+void wm_xr_ui_panel_window_draw_post(bContext *C, wmWindowManager *wm, wmWindow *win);
 
 /* `wm_xr_location_scouting.cc` */
 

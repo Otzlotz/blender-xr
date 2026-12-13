@@ -72,6 +72,10 @@
 #include "wm_window.hh"
 #include "wm_window_private.hh"
 
+#ifdef WITH_XR_OPENXR
+#  include "wm_xr.hh"
+#endif
+
 #include "UI_resources.hh"
 
 #include "IMB_colormanagement.hh"
@@ -1515,6 +1519,46 @@ void WM_window_pixels_read_sample_from_frontbuffer(const wmWindowManager *wm,
   }
 }
 
+#ifdef WITH_XR_OPENXR
+void wm_draw_window_to_offscreen(bContext *C, wmWindow *win, GPUOffScreen **offscreen_p)
+{
+  /* Composite the (already drawn) region buffers of the window into an off-screen buffer that
+   * stays alive, so the result can be used as texture elsewhere (e.g. shown inside VR). Unlike
+   * #WM_window_pixels_read_from_offscreen nothing is read back to the CPU. */
+  const int2 win_size = WM_window_native_pixel_size(win);
+  if (win_size[0] < 1 || win_size[1] < 1) {
+    return;
+  }
+
+  GPUOffScreen *offscreen = *offscreen_p;
+  if (offscreen && (GPU_offscreen_width(offscreen) != win_size[0] ||
+                    GPU_offscreen_height(offscreen) != win_size[1]))
+  {
+    GPU_offscreen_free(offscreen);
+    offscreen = nullptr;
+  }
+  if (offscreen == nullptr) {
+    offscreen = GPU_offscreen_create(win_size[0],
+                                     win_size[1],
+                                     false,
+                                     gpu::TextureFormat::UNORM_8_8_8_8,
+                                     GPU_TEXTURE_USAGE_SHADER_READ,
+                                     true,
+                                     nullptr);
+    if (offscreen == nullptr) [[unlikely]] {
+      *offscreen_p = nullptr;
+      return;
+    }
+  }
+
+  GPU_offscreen_bind(offscreen, false);
+  wm_draw_window_onscreen(C, win, -1, false);
+  GPU_offscreen_unbind(offscreen, false);
+
+  *offscreen_p = offscreen;
+}
+#endif
+
 uint8_t *WM_window_pixels_read_from_offscreen(bContext *C, wmWindow *win, int r_size[2])
 {
   /* NOTE(@ideasman42): There is a problem reading the windows front-buffer after redrawing
@@ -1802,6 +1846,10 @@ void wm_draw_update(bContext *C)
       ED_screen_ensure_updated(C, wm, &win);
 
       wm_draw_window(C, &win);
+#ifdef WITH_XR_OPENXR
+      /* Update the copy of this window that is shown inside VR, if any. */
+      wm_xr_ui_panel_window_draw_post(C, wm, &win);
+#endif
       wm_draw_update_clear_window(C, &win);
 
       wm_window_swap_buffer_release(&win);
