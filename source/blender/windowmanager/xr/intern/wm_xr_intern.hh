@@ -128,6 +128,13 @@ struct wmXrUiSurface {
   /** Transform in base space (without navigation), origin at the center. */
   float mat_base[4][4];
   bool is_visible;
+  /**
+   * Radial (pie) menu: the buttons are drawn as ring sectors around the center, in order and
+   * clockwise starting at the top, their rectangles are ignored.
+   */
+  bool is_radial;
+  /** Text in the center of a radial menu. */
+  char title[32];
   /** The buttons changed, #offscreen needs to be redrawn. */
   bool is_dirty;
 
@@ -228,6 +235,25 @@ struct wmXrUiPanelState {
   bool keyboard_forced;
   bool keyboard_shift;
 
+  /** All panels are hidden (toggled with the wrist menu), widgets of the hands stay. */
+  bool panels_hidden;
+
+  /** Radial menu (#eXrUiRadialMenu), opened at the controller #radial_path. */
+  wmXrUiSurface radial;
+  int radial_menu;
+  int radial_page;
+  /** Controller that opened the radial menu, its ray selects while the button is held. */
+  char radial_path[64];
+  /** The menu was opened by holding the radial button: releasing it selects the hovered item. */
+  bool radial_held;
+  /** The radial button is down (modal actions repeat the press every update). */
+  bool radial_button_down;
+  /** Time (seconds) the radial menu was opened, a short tap keeps it open for trigger clicks. */
+  double radial_open_time;
+
+  /** Wrist menu on the left hand (undo, redo, save, hide windows). */
+  wmXrUiSurface wrist;
+
   /** Diagnostics (runtime and controller types), shown above the panel #info_panel. */
   wmXrUiSurface info;
   int info_panel;
@@ -243,6 +269,61 @@ struct wmXrUiPanelState {
   static constexpr float widget_color[4] = {0.95f, 0.95f, 0.95f, 1.0f};
   /** Ray color while pointing at a handle (resize corner) or moving a panel. */
   static constexpr float handle_color[4] = {1.0f, 0.86f, 0.3f, 1.0f};
+};
+
+/** Commands of VR-only buttons that are run with a context (see #WM_OT_xr_ui_command). */
+enum eXrUiCommand {
+  XR_UI_COMMAND_NONE = 0,
+  XR_UI_COMMAND_UNDO,
+  XR_UI_COMMAND_REDO,
+  XR_UI_COMMAND_SAVE,
+  XR_UI_COMMAND_DELETE,
+  XR_UI_COMMAND_DUPLICATE,
+  XR_UI_COMMAND_ADD_CUBE,
+  XR_UI_COMMAND_ADD_SPHERE,
+  XR_UI_COMMAND_ADD_CYLINDER,
+  XR_UI_COMMAND_ADD_PLANE,
+  XR_UI_COMMAND_ADD_CONE,
+  XR_UI_COMMAND_ADD_TORUS,
+  XR_UI_COMMAND_ADD_MONKEY,
+  XR_UI_COMMAND_ADD_LIGHT_POINT,
+  XR_UI_COMMAND_ADD_LIGHT_AREA,
+  XR_UI_COMMAND_ADD_LIGHT_SUN,
+  XR_UI_COMMAND_ADD_CAMERA,
+  XR_UI_COMMAND_ADD_EMPTY,
+};
+
+/** Maximum number of queued commands of the VR UI, see #wmXrToolsState. */
+#define XR_UI_COMMANDS_MAX 16
+
+enum eXrToolMode {
+  /** Trigger selects objects (or mesh elements in edit mode). */
+  XR_TOOL_MODE_SELECT = 0,
+  /** Trigger teleports. */
+  XR_TOOL_MODE_TELEPORT = 1,
+};
+
+/** Settings of the VR tools (selection, transform), changed with the radial menu. */
+struct wmXrToolsState {
+  /** #eXrToolMode. */
+  int mode;
+  /** Axes the transform tool is constrained to (bit 0: X, bit 1: Y, bit 2: Z), 0 for none. */
+  int constraint_axes;
+  /** Constraint axes are the object's local axes instead of global ones. */
+  bool constraint_local;
+  /** Snap transforms to increments (the virtual Ctrl key inverts this). */
+  bool snap;
+
+  /**
+   * Commands from VR-only buttons (radial and wrist menu) that need a context, e.g. undo or adding
+   * objects. They are queued while handling XR actions and run by #WM_OT_xr_ui_command.
+   */
+  int commands[XR_UI_COMMANDS_MAX];
+  /** World space location for each command (e.g. where to add an object). */
+  float command_locations[XR_UI_COMMANDS_MAX][3];
+  int commands_len;
+  /** An event that runs the queued commands was added already. */
+  bool command_event_added;
 };
 
 /** What a controller's aim ray points at, for the ray color and input handling. */
@@ -262,6 +343,8 @@ enum eXrUiRayTarget {
 
 struct wmXrSessionState {
   bool is_started;
+
+  wmXrToolsState tools;
 
   /** Last known viewer pose (centroid of eyes, in world space) stored for queries. */
   GHOST_XrPose viewer_pose;
@@ -429,6 +512,9 @@ struct wmXrController {
    * runs, no other action of this controller starts, see #wm_xr_session_events_dispatch().
    */
   const wmXrAction *gesture_action;
+
+  /** The aim ray hits a selected object (or the edited object), grabbing transforms it. */
+  bool tool_grab_hit;
 };
 
 struct wmXrAction {
@@ -575,6 +661,8 @@ bool wm_xr_ui_surface_ray_hit(const wmXrUiSurface &surface,
                               float r_hit_base[3],
                               float *r_dist);
 /** Index of the pressable button at \a xy (surface pixels), -1 if none. */
+/** Place the labels of a radial surface (call after adding all buttons). */
+void wm_xr_ui_surface_radial_layout(wmXrUiSurface &surface);
 int wm_xr_ui_surface_button_at(const wmXrUiSurface &surface, const float xy[2]);
 /** Redraw the off-screen texture if needed. Needs an active GPU context (not the XR one). */
 void wm_xr_ui_surface_render(wmXrUiSurface &surface);
@@ -591,6 +679,24 @@ void wm_xr_ui_draw_ring_sector(float center_x,
                                float angle_start,
                                float angle_sweep,
                                const float color[4]);
+
+/* `wm_xr_tools.cc` */
+
+void wm_xr_tools_operatortypes_register();
+/** Per update, before dispatching actions: find out what each controller's ray points at. */
+void wm_xr_tools_update(bContext *C, wmXrSessionState *state);
+/**
+ * Whether an action may start for this controller with the current tool settings, e.g. the
+ * trigger either selects or teleports, and the grip either transforms the object the ray points
+ * at or navigates.
+ */
+bool wm_xr_tools_action_is_allowed(const wmXrSessionState *state,
+                                   const wmXrAction *action,
+                                   const wmXrController *controller);
+/** Queue a command of a VR-only button, \a location is in world space (may be null). */
+void wm_xr_tools_command_add(wmXrSessionState *state, int command, const float location[3]);
+/** Add an event to \a win that runs the queued commands (with a context), if needed. */
+void wm_xr_tools_command_event_ensure(wmXrSessionState *state, wmWindow *win);
 
 /* `wm_xr_ui_panel.cc` */
 

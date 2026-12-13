@@ -1903,6 +1903,7 @@ void wm_xr_operatortypes_register()
   WM_operatortype_append(WM_OT_xr_navigation_reset);
   WM_operatortype_append(WM_OT_xr_navigation_swap_hands);
   wm_xr_ui_panel_operatortypes_register();
+  wm_xr_tools_operatortypes_register();
 }
 
 /** \} */

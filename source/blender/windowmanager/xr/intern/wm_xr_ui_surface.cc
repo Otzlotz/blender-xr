@@ -17,8 +17,11 @@
  * #wm_xr_ui_draw_ring_sector().
  */
 
+#include <cmath>
 #include <cstring>
 
+#include "BLI_math_base.hh"
+#include "BLI_math_constants.hh"
 #include "BLI_math_matrix_c.hh"
 #include "BLI_math_vector_c.hh"
 #include "BLI_rect.hh"
@@ -45,6 +48,12 @@ namespace blender {
 
 /** Text height of button labels, in surface pixels. */
 static constexpr float ui_surface_text_size = 20.0f;
+
+/** Radial menus: radii as factor of half the surface size. */
+static constexpr float ui_radial_inner_factor = 0.34f;
+static constexpr float ui_radial_outer_factor = 0.98f;
+/** Radial menus: degrees the hovered item stays selected past its sector border. */
+static constexpr float ui_radial_hysteresis = 6.0f;
 
 /* -------------------------------------------------------------------- */
 /** \name Buttons
@@ -176,8 +185,74 @@ bool wm_xr_ui_surface_ray_hit(const wmXrUiSurface &surface,
   return true;
 }
 
+static void wm_xr_ui_surface_radial_geometry(const wmXrUiSurface &surface,
+                                             float r_center[2],
+                                             float *r_inner,
+                                             float *r_outer)
+{
+  r_center[0] = float(surface.size_px[0]) * 0.5f;
+  r_center[1] = float(surface.size_px[1]) * 0.5f;
+  const float half = std::min(r_center[0], r_center[1]);
+  *r_inner = half * ui_radial_inner_factor;
+  *r_outer = half * ui_radial_outer_factor;
+}
+
+/** Angle (degrees) clockwise from the top of the center of radial item \a index. */
+static float wm_xr_ui_surface_radial_item_angle(const wmXrUiSurface &surface, const int index)
+{
+  return 360.0f * float(index) / float(std::max(surface.buttons_len, 1));
+}
+
+void wm_xr_ui_surface_radial_layout(wmXrUiSurface &surface)
+{
+  float center[2], inner, outer;
+  wm_xr_ui_surface_radial_geometry(surface, center, &inner, &outer);
+  const float label_radius = (inner + outer) * 0.5f;
+  const int half_w = int(outer - inner) / 2 + 10;
+  const int half_h = int(ui_surface_text_size);
+  for (int i = 0; i < surface.buttons_len; i++) {
+    const float angle = DEG2RADF(wm_xr_ui_surface_radial_item_angle(surface, i));
+    const int x = int(center[0] + sinf(angle) * label_radius);
+    const int y = int(center[1] + cosf(angle) * label_radius);
+    surface.buttons[i].rect = {x - half_w, x + half_w, y - half_h, y + half_h};
+  }
+  surface.is_dirty = true;
+}
+
 int wm_xr_ui_surface_button_at(const wmXrUiSurface &surface, const float xy[2])
 {
+  if (surface.is_radial) {
+    if (surface.buttons_len == 0) {
+      return -1;
+    }
+    float center[2], inner, outer;
+    wm_xr_ui_surface_radial_geometry(surface, center, &inner, &outer);
+    const float dx = xy[0] - center[0];
+    const float dy = xy[1] - center[1];
+    const float dist = sqrtf(dx * dx + dy * dy);
+    /* The center is a dead zone (nothing selected), outside of the ring still selects so the
+     * sectors are easy to hit with a shaky ray. */
+    if (dist < inner) {
+      return -1;
+    }
+    float angle = RAD2DEGF(atan2f(dx, dy)); /* Clockwise from the top. */
+    const float sweep = 360.0f / float(surface.buttons_len);
+    /* Hysteresis: stay on the hovered item a little past the sector border, so the selection
+     * doesn't flicker between two items with a shaky hand. */
+    if (surface.hover_button >= 0 && surface.hover_button < surface.buttons_len) {
+      const float center_angle = wm_xr_ui_surface_radial_item_angle(surface, surface.hover_button);
+      const float diff = fabsf(fmodf(angle - center_angle + 540.0f, 360.0f) - 180.0f);
+      if (diff < sweep * 0.5f + ui_radial_hysteresis) {
+        return surface.hover_button;
+      }
+    }
+    angle = fmodf(angle + sweep * 0.5f + 360.0f, 360.0f);
+    const int index = std::min(int(angle / sweep), surface.buttons_len - 1);
+    if (surface.buttons[index].flag & XR_UI_BUTTON_LABEL) {
+      return -1;
+    }
+    return index;
+  }
   for (int i = 0; i < surface.buttons_len; i++) {
     const wmXrUiButton &button = surface.buttons[i];
     if (button.flag & XR_UI_BUTTON_LABEL) {
@@ -213,6 +288,52 @@ void wm_xr_ui_draw_ring_sector(const float center_x,
   immUnbindProgram();
 }
 
+static void wm_xr_ui_surface_draw_radial(const wmXrUiSurface &surface)
+{
+  const float ring_color[4] = {0.15f, 0.15f, 0.15f, 0.92f};
+  const float button_color[4] = {0.24f, 0.24f, 0.24f, 0.95f};
+  const float center_color[4] = {0.11f, 0.11f, 0.11f, 0.95f};
+
+  float center[2], inner, outer;
+  wm_xr_ui_surface_radial_geometry(surface, center, &inner, &outer);
+
+  wm_xr_ui_draw_ring_sector(center[0], center[1], inner, outer, 0.0f, 360.0f, ring_color);
+  const float sweep = 360.0f / float(std::max(surface.buttons_len, 1));
+  const float gap = 1.5f;
+  for (int i = 0; i < surface.buttons_len; i++) {
+    const wmXrUiButton &button = surface.buttons[i];
+    if (button.flag & XR_UI_BUTTON_LABEL) {
+      continue;
+    }
+    const bool is_on = (button.flag & (XR_UI_BUTTON_ACTIVE | XR_UI_BUTTON_LOCKED)) != 0;
+    const float *color = button_color;
+    if (i == surface.press_button || i == surface.hover_button) {
+      color = wmXrUiPanelState::hover_color;
+    }
+    else if (is_on) {
+      color = wmXrUiPanelState::accent_color;
+    }
+    const float start = wm_xr_ui_surface_radial_item_angle(surface, i) - sweep * 0.5f + gap;
+    wm_xr_ui_draw_ring_sector(
+        center[0], center[1], inner + 4.0f, outer, start, sweep - 2.0f * gap, color);
+  }
+  wm_xr_ui_draw_ring_sector(center[0], center[1], 0.0f, inner - 4.0f, 0.0f, 360.0f, center_color);
+
+  /* Title in the center. */
+  if (surface.title[0]) {
+    BLFStyle style = BLF_default_style();
+    style.size = ui_surface_text_size;
+    const float width = BLF_width(style, surface.title);
+    BLFDrawParams params;
+    params.position = float3(
+        center[0] - width * 0.5f, center[1] - ui_surface_text_size * 0.35f, 0.0f);
+    params.color = float4(wmXrUiPanelState::hover_color);
+    BLF_batch_draw_begin();
+    BLF_draw(style, params, surface.title);
+    BLF_batch_draw_end();
+  }
+}
+
 static void wm_xr_ui_surface_draw_buttons(const wmXrUiSurface &surface)
 {
   const float bg_color[4] = {0.11f, 0.11f, 0.11f, 1.0f};
@@ -224,10 +345,12 @@ static void wm_xr_ui_surface_draw_buttons(const wmXrUiSurface &surface)
   uint pos = GPU_vertformat_attr_add(immVertexFormat(), "pos", gpu::VertAttrType::SFLOAT_32_32);
   immBindBuiltinProgram(GPU_SHADER_3D_UNIFORM_COLOR);
 
-  immUniformColor4fv(bg_color);
-  immRectf(pos, 0.0f, 0.0f, float(surface.size_px[0]), float(surface.size_px[1]));
+  if (!surface.is_radial) {
+    immUniformColor4fv(bg_color);
+    immRectf(pos, 0.0f, 0.0f, float(surface.size_px[0]), float(surface.size_px[1]));
+  }
 
-  for (int i = 0; i < surface.buttons_len; i++) {
+  for (int i = 0; !surface.is_radial && i < surface.buttons_len; i++) {
     const wmXrUiButton &button = surface.buttons[i];
     if (button.flag & XR_UI_BUTTON_LABEL) {
       continue;
@@ -274,8 +397,11 @@ static void wm_xr_ui_surface_draw_buttons(const wmXrUiSurface &surface)
       continue;
     }
     const bool is_label = (button.flag & XR_UI_BUTTON_LABEL) != 0;
-    const bool is_on = (button.flag & (XR_UI_BUTTON_ACTIVE | XR_UI_BUTTON_LOCKED)) != 0 ||
-                       (i == surface.press_button);
+    bool is_on = (button.flag & (XR_UI_BUTTON_ACTIVE | XR_UI_BUTTON_LOCKED)) != 0 ||
+                 (i == surface.press_button);
+    if (surface.is_radial) {
+      is_on = is_on || (i == surface.hover_button);
+    }
     const float width = BLF_width(style, button.label);
     BLFDrawParams params;
     if (is_label) {
@@ -329,6 +455,11 @@ void wm_xr_ui_surface_render(wmXrUiSurface &surface)
   GPU_depth_test(GPU_DEPTH_NONE);
   GPU_blend(GPU_BLEND_ALPHA);
 
+  if (surface.is_radial) {
+    /* Round menu: transparent outside of the ring. */
+    GPU_clear_color(0.0f, 0.0f, 0.0f, 0.0f);
+    wm_xr_ui_surface_draw_radial(surface);
+  }
   wm_xr_ui_surface_draw_buttons(surface);
 
   GPU_blend(GPU_BLEND_NONE);
@@ -353,8 +484,8 @@ void wm_xr_ui_surface_draw(const wmXrUiSurface &surface, const float nav_mat[4][
   GPU_matrix_push();
   GPU_matrix_mul(mat);
   GPU_depth_test(GPU_DEPTH_LESS_EQUAL);
-  /* The surface background is opaque. */
-  GPU_blend(GPU_BLEND_NONE);
+  /* The surface background is opaque, except for radial menus (premultiplied alpha). */
+  GPU_blend(surface.is_radial ? GPU_BLEND_ALPHA_PREMULT : GPU_BLEND_NONE);
 
   GPUVertFormat *format = immVertexFormat();
   uint pos = GPU_vertformat_attr_add(format, "pos", gpu::VertAttrType::SFLOAT_32_32);
@@ -371,6 +502,7 @@ void wm_xr_ui_surface_draw(const wmXrUiSurface &surface, const float nav_mat[4][
   immRectf_with_texco(pos, texco, rect, uv);
   immUnbindProgram();
 
+  GPU_blend(GPU_BLEND_NONE);
   GPU_matrix_pop();
 }
 

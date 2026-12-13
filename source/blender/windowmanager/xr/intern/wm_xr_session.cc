@@ -1615,7 +1615,8 @@ static void wm_xr_session_events_dispatch(const wmWindowManager *wm,
                            offsetof(wmXrController, subaction_path)));
         if ((val == KM_PRESS) && !was_active_modal_subaction &&
             (wm_xr_ui_panel_controller_is_captured(session_state, subaction_path) ||
-             (controller && controller->gesture_action && controller->gesture_action != action)))
+             (controller && controller->gesture_action && controller->gesture_action != action) ||
+             !wm_xr_tools_action_is_allowed(session_state, action, controller)))
         {
           if (modal && (action->active_modal_path == subaction_path)) {
             action->active_modal_path = nullptr;
@@ -1726,8 +1727,13 @@ void wm_xr_session_actions_update(wmWindowManager *wm)
     wmWindow *xr_win = wm_xr_session_root_window_or_fallback_get(wm, xr->runtime);
     /* Let the VR UI panel know where the controllers point, before dispatching events. */
     wm_xr_ui_panel_actions_update(wm, state);
+    /* VR tools: which controller points at something grabbable (grip = transform vs. navigate). */
+    wm_xr_tools_update(xr_context, state);
 
     wm_xr_session_events_dispatch(wm, xr, ghost_xr_context, active_action_set, state, xr_win);
+
+    /* Commands from the VR UI (radial/wrist menu) run as XR event with full context. */
+    wm_xr_tools_command_event_ensure(state, xr_win);
   }
 }
 
