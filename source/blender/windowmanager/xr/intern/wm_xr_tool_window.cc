@@ -660,8 +660,13 @@ void wm_xr_tool_window_draw(const bContext *C, const wmXrSessionState *state)
     return;
   }
 
-  /* Draw with the context of the tool window, the matrices of the VR view are set already. */
-  bContext *C_tool = CTX_copy(C);
+  /* Draw with the context of the tool window, the matrices of the VR view are set already.
+   * Not with a copy of the context: Python draw callbacks keep the context they ran with as the
+   * Python context, a freed copy would be used later. */
+  bContext *C_tool = const_cast<bContext *>(C);
+  wmWindow *win_prev = CTX_wm_window(C_tool);
+  ScrArea *area_prev = CTX_wm_area(C_tool);
+  ARegion *region_prev = CTX_wm_region(C_tool);
   CTX_wm_window_set(C_tool, tw.win);
   CTX_wm_area_set(C_tool, area);
   CTX_wm_region_set(C_tool, region);
@@ -675,7 +680,9 @@ void wm_xr_tool_window_draw(const bContext *C, const wmXrSessionState *state)
     WM_gizmomap_draw(region->runtime->gizmo_map, C_tool, WM_GIZMOMAP_DRAWSTEP_3D);
   }
 
-  CTX_free(C_tool);
+  CTX_wm_window_set(C_tool, win_prev);
+  CTX_wm_area_set(C_tool, area_prev);
+  CTX_wm_region_set(C_tool, region_prev);
 }
 
 /** \} */
