@@ -837,8 +837,9 @@ void wm_xr_ui_panel_surfaces_render(wmWindowManager *wm)
 }
 
 /** Send a key press and release of the virtual keyboard to the window of its panel. */
-static void wm_xr_ui_panel_keyboard_key_send(wmXrUiPanelState &ui, const int button_index)
+static void wm_xr_ui_panel_keyboard_key_send(wmXrSessionState *state, const int button_index)
 {
+  wmXrUiPanelState &ui = state->ui_panel;
   if (ui.keyboard_panel == -1) {
     return;
   }
@@ -891,7 +892,13 @@ static void wm_xr_ui_panel_keyboard_key_send(wmXrUiPanelState &ui, const int but
   }
   /* Typing with the cursor outside of the window would send key presses nowhere (e.g. for
    * shortcuts), use the last location inside the window. */
-  const int *xy = panel.last_inside_xy;
+  int xy[2];
+  copy_v2_v2_int(xy, panel.last_inside_xy);
+  /* Keys typed for the VR Tool View go to where the ray points in the scene (shortcuts like G or
+   * E, numbers while transforming). */
+  if (!wm_xr_ui_panel_window_is_text_editing(panel.win)) {
+    wm_xr_tool_window_cursor_get(state, panel.win, xy);
+  }
   wm_event_add_xr_ui(panel.win, type, KM_PRESS, xy, modifier, utf8);
   wm_event_add_xr_ui(panel.win, type, KM_RELEASE, xy, modifier, nullptr);
 
@@ -1237,6 +1244,7 @@ enum eXrUiRadialMenu {
   XR_UI_RADIAL_MENU_ROOT = 0,
   XR_UI_RADIAL_MENU_ADD,
   XR_UI_RADIAL_MENU_CONSTRAINT,
+  XR_UI_RADIAL_MENU_KEYS,
 };
 
 /** Button IDs of the radial and wrist menus that are not an #eXrUiCommand. */
@@ -1249,9 +1257,68 @@ enum eXrUiMenuItem {
   XR_UI_MENU_ITEM_SNAP,
   XR_UI_MENU_ITEM_CONSTRAINT_SPACE,
   XR_UI_MENU_ITEM_WINDOWS,
+  XR_UI_MENU_ITEM_SUBMENU_KEYS,
+  XR_UI_MENU_ITEM_TOOL_WINDOW,
   /** Constraint axes: the bit mask is added to this. */
   XR_UI_MENU_ITEM_AXES = 200,
+  /** Shortcut sent to the VR Tool View: the index into #radial_shortcuts is added to this. */
+  XR_UI_MENU_ITEM_KEY = 300,
 };
+
+/**
+ * Shortcuts of the "Keys" radial menu, sent to the VR Tool View at the location the ray points
+ * at, so they act like on the desktop (the default key-map is assumed). Pages of 8.
+ */
+struct XrUiShortcut {
+  const char *label;
+  int type;
+  int modifier;
+};
+static const XrUiShortcut radial_shortcuts[] = {
+    /* Modeling. */
+    {"Move G", EVT_GKEY, 0},
+    {"Rotate R", EVT_RKEY, 0},
+    {"Scale S", EVT_SKEY, 0},
+    {"Extrude E", EVT_EKEY, 0},
+    {"Inset I", EVT_IKEY, 0},
+    {"Bevel Ctrl B", EVT_BKEY, KM_CTRL},
+    {"Loop Cut Ctrl R", EVT_RKEY, KM_CTRL},
+    {"Knife K", EVT_KKEY, 0},
+    /* Modes and objects. */
+    {"Edit Mode Tab", EVT_TABKEY, 0},
+    {"Add Shift A", EVT_AKEY, KM_SHIFT},
+    {"Search F3", EVT_F3KEY, 0},
+    {"Delete X", EVT_XKEY, 0},
+    {"Duplicate Shift D", EVT_DKEY, KM_SHIFT},
+    {"Subdivide Ctrl 2", EVT_TWOKEY, KM_CTRL},
+    {"Proportional O", EVT_OKEY, 0},
+    {"Merge M", EVT_MKEY, 0},
+    /* Selection. */
+    {"Vertex 1", EVT_ONEKEY, 0},
+    {"Edge 2", EVT_TWOKEY, 0},
+    {"Face 3", EVT_THREEKEY, 0},
+    {"Select All A", EVT_AKEY, 0},
+    {"Linked L", EVT_LKEY, 0},
+    {"Hide H", EVT_HKEY, 0},
+    {"Reveal Alt H", EVT_HKEY, KM_ALT},
+    {"Fill F", EVT_FKEY, 0},
+};
+static constexpr int radial_shortcuts_per_page = 8;
+static constexpr int radial_shortcuts_pages = int(ARRAY_SIZE(radial_shortcuts)) /
+                                              radial_shortcuts_per_page;
+
+static const char *wm_xr_ui_tool_mode_label(const int mode)
+{
+  switch (eXrToolMode(mode)) {
+    case XR_TOOL_MODE_BLENDER:
+      return "Tool: Blender";
+    case XR_TOOL_MODE_SELECT:
+      return "Tool: Select";
+    case XR_TOOL_MODE_TELEPORT:
+      return "Tool: Teleport";
+  }
+  return "Tool";
+}
 
 /** Distance of the radial menu in front of the controller and its size. */
 static constexpr float ui_radial_distance = 0.25f;
@@ -1312,8 +1379,12 @@ static void wm_xr_ui_radial_build(wmXrSessionState *state)
     case XR_UI_RADIAL_MENU_ROOT:
       STRNCPY(radial.title, "VR Tools");
       add(XR_UI_MENU_ITEM_SUBMENU_ADD, "Add...");
-      add(XR_UI_MENU_ITEM_TOOL_MODE,
-          (tools.mode == XR_TOOL_MODE_TELEPORT) ? "Tool: Teleport" : "Tool: Select");
+      add(XR_UI_MENU_ITEM_TOOL_MODE, wm_xr_ui_tool_mode_label(tools.mode));
+      add(XR_UI_MENU_ITEM_SUBMENU_KEYS, "Keys...");
+      add(XR_UI_MENU_ITEM_TOOL_WINDOW,
+          "Tool Window",
+          state->tool_window.win &&
+              wm_xr_ui_panel_index_of_window(ui, state->tool_window.win) != -1);
       add(XR_UI_MENU_ITEM_SUBMENU_CONSTRAINT, "Axes...", tools.constraint_axes != 0);
       add(XR_UI_MENU_ITEM_SNAP, "Snap", tools.snap);
       add(XR_UI_COMMAND_DUPLICATE, "Duplicate");
@@ -1353,6 +1424,17 @@ static void wm_xr_ui_radial_build(wmXrSessionState *state)
         add(XR_UI_MENU_ITEM_AXES + item.axes, item.label, tools.constraint_axes == item.axes);
       }
       add(XR_UI_MENU_ITEM_CONSTRAINT_SPACE, tools.constraint_local ? "Local" : "Global");
+      add(XR_UI_MENU_ITEM_BACK, "Back");
+      break;
+    }
+    case XR_UI_RADIAL_MENU_KEYS: {
+      STRNCPY(radial.title, "Keys");
+      const int page = ui.radial_page % radial_shortcuts_pages;
+      for (int i = 0; i < radial_shortcuts_per_page; i++) {
+        const int index = page * radial_shortcuts_per_page + i;
+        add(XR_UI_MENU_ITEM_KEY + index, radial_shortcuts[index].label);
+      }
+      add(XR_UI_MENU_ITEM_MORE, "More...");
       add(XR_UI_MENU_ITEM_BACK, "Back");
       break;
     }
@@ -1416,6 +1498,20 @@ static bool wm_xr_ui_menu_item_exec(wmXrSessionState *state,
     wm_xr_tools_command_add(state, id, location_base ? location : nullptr);
     return false;
   }
+  if (id >= XR_UI_MENU_ITEM_KEY) {
+    const int index = id - XR_UI_MENU_ITEM_KEY;
+    if (index < int(ARRAY_SIZE(radial_shortcuts))) {
+      if (tools.mode != XR_TOOL_MODE_BLENDER) {
+        /* Shortcuts need the VR Tool View, it opens on the next update. */
+        tools.mode = XR_TOOL_MODE_BLENDER;
+      }
+      else {
+        wm_xr_tool_window_key_send(
+            state, radial_shortcuts[index].type, radial_shortcuts[index].modifier);
+      }
+    }
+    return false;
+  }
   if (id >= XR_UI_MENU_ITEM_AXES) {
     tools.constraint_axes = id - XR_UI_MENU_ITEM_AXES;
     return true;
@@ -1433,12 +1529,36 @@ static bool wm_xr_ui_menu_item_exec(wmXrSessionState *state,
       ui.radial_page = 0;
       return true;
     case XR_UI_MENU_ITEM_MORE:
-      ui.radial_page = (ui.radial_page + 1) % 2;
+      ui.radial_page = (ui.radial_page + 1) %
+                       ((ui.radial_menu == XR_UI_RADIAL_MENU_KEYS) ? radial_shortcuts_pages : 2);
+      return true;
+    case XR_UI_MENU_ITEM_SUBMENU_KEYS:
+      ui.radial_menu = XR_UI_RADIAL_MENU_KEYS;
+      ui.radial_page = 0;
       return true;
     case XR_UI_MENU_ITEM_TOOL_MODE:
-      tools.mode = (tools.mode == XR_TOOL_MODE_SELECT) ? XR_TOOL_MODE_TELEPORT :
-                                                         XR_TOOL_MODE_SELECT;
+      /* Blender tools, select, teleport. */
+      tools.mode = (tools.mode == XR_TOOL_MODE_BLENDER) ? XR_TOOL_MODE_SELECT :
+                   (tools.mode == XR_TOOL_MODE_SELECT)  ? XR_TOOL_MODE_TELEPORT :
+                                                          XR_TOOL_MODE_BLENDER;
       return false;
+    case XR_UI_MENU_ITEM_TOOL_WINDOW: {
+      wmWindow *win = state->tool_window.win;
+      const int index = win ? wm_xr_ui_panel_index_of_window(ui, win) : -1;
+      if (index != -1) {
+        if (const wmWindowManager *wm = G_MAIN ? G_MAIN->wm.first() : nullptr) {
+          wm_xr_ui_panel_remove(wm, state, index);
+        }
+      }
+      else if (win) {
+        wm_xr_ui_panel_window_show(state, win, 1.5f);
+      }
+      else {
+        /* Opens (and is shown) on the next update. */
+        tools.mode = XR_TOOL_MODE_BLENDER;
+      }
+      return false;
+    }
     case XR_UI_MENU_ITEM_SNAP:
       tools.snap = !tools.snap;
       return true;
@@ -1542,8 +1662,7 @@ static void wm_xr_ui_wrist_build(wmXrSessionState *state)
       {XR_UI_COMMAND_UNDO, "Undo"},
       {XR_UI_COMMAND_REDO, "Redo"},
       {XR_UI_COMMAND_SAVE, "Save"},
-      {XR_UI_MENU_ITEM_TOOL_MODE,
-       (tools.mode == XR_TOOL_MODE_TELEPORT) ? "Tool: Teleport" : "Tool: Select"},
+      {XR_UI_MENU_ITEM_TOOL_MODE, wm_xr_ui_tool_mode_label(tools.mode)},
       {XR_UI_MENU_ITEM_WINDOWS, ui.panels_hidden ? "Show Windows" : "Hide Windows"},
   };
   const int items_len = int(ARRAY_SIZE(items));
@@ -1960,7 +2079,8 @@ void wm_xr_ui_panel_actions_update(const wmWindowManager *wm, wmXrSessionState *
       STRNCPY(panel.pointer_path, pointer->subaction_path);
 
       /* Repeated scrolling while the thumbstick is held. */
-      if (pointer->ui_panel_scroll_dir != 0) {
+      /* (+-2 is a single wheel step for the VR Tool View, see #wm_xr_ui_panel_scroll().) */
+      if (ELEM(pointer->ui_panel_scroll_dir, 1, -1)) {
         const double time = BLI_time_now_seconds();
         if (time >= pointer->ui_panel_scroll_next_time) {
           wm_event_add_xr_ui(panel.win,
@@ -2040,7 +2160,7 @@ static void wm_xr_ui_panel_mouse_button(const wmWindowManager *wm,
         controller.ui_press_surface = &surface;
         if (&surface == &ui.keyboard) {
           /* Keys act on press, for faster typing. */
-          wm_xr_ui_panel_keyboard_key_send(ui, controller.ui_surface_button);
+          wm_xr_ui_panel_keyboard_key_send(state, controller.ui_surface_button);
         }
         break;
       }
@@ -2061,6 +2181,10 @@ static void wm_xr_ui_panel_mouse_button(const wmWindowManager *wm,
         STRNCPY(panel.resize_path, controller.subaction_path);
         break;
       }
+      case XR_UI_RAY_TARGET_NONE:
+        /* Pointing into the scene: mouse button of the VR Tool View (Blender tools). */
+        wm_xr_tool_window_mouse_button(state, controller, type, val);
+        break;
       default:
         break;
     }
@@ -2070,6 +2194,8 @@ static void wm_xr_ui_panel_mouse_button(const wmWindowManager *wm,
   if (val != KM_RELEASE) {
     return;
   }
+
+  wm_xr_tool_window_mouse_button(state, controller, type, val);
 
   for (int i = 0; i < XR_UI_PANELS_MAX; i++) {
     wmXrUiPanel &panel = ui.panels[i];
@@ -2151,7 +2277,8 @@ static void wm_xr_ui_panel_grab(wmXrSessionState *state,
   }
 }
 
-static void wm_xr_ui_panel_scroll(wmXrController &controller,
+static void wm_xr_ui_panel_scroll(wmXrSessionState *state,
+                                  wmXrController &controller,
                                   const wmXrAction *action,
                                   const short val)
 {
@@ -2165,6 +2292,21 @@ static void wm_xr_ui_panel_scroll(wmXrController &controller,
     }
   }
   const int dir = (direction == XR_UI_SCROLL_DOWN) ? -1 : 1;
+
+  if (val == KM_PRESS && controller.ui_ray_target == XR_UI_RAY_TARGET_NONE &&
+      controller.ui_panel_scroll_dir == 0)
+  {
+    /* While a Blender tool runs in the scene: mouse wheel (loop cut count, bevel segments,
+     * proportional size). One step per push of the thumbstick. */
+    if (wm_xr_tool_window_wheel(state, dir)) {
+      controller.ui_panel_scroll_dir = dir * 2;
+      return;
+    }
+  }
+  if (val == KM_RELEASE && controller.ui_panel_scroll_dir == dir * 2) {
+    controller.ui_panel_scroll_dir = 0;
+    return;
+  }
 
   if (val == KM_PRESS) {
     if (controller.ui_panel_scroll_dir == 0 && !controller.gesture_action &&
@@ -2201,6 +2343,15 @@ bool wm_xr_ui_panel_action_handle(const wmWindowManager *wm,
   }
 
   wmXrController *controller = wm_xr_ui_panel_controller_find(state, subaction_path);
+  if (controller && is_click && action->type == XR_FLOAT_INPUT && action->states) {
+    /* Trigger value, used as pen pressure by the VR Tool View. */
+    for (uint i = 0; i < action->count_subaction_paths; i++) {
+      if (STREQ(action->subaction_paths[i], subaction_path)) {
+        controller->trigger_value = static_cast<const float *>(action->states)[i];
+        break;
+      }
+    }
+  }
   if (val == KM_NOTHING || !controller) {
     return true;
   }
@@ -2225,7 +2376,7 @@ bool wm_xr_ui_panel_action_handle(const wmWindowManager *wm,
     wm_xr_ui_panel_grab(state, *controller, val);
   }
   else {
-    wm_xr_ui_panel_scroll(*controller, action, val);
+    wm_xr_ui_panel_scroll(state, *controller, action, val);
   }
   return true;
 }
@@ -2391,6 +2542,15 @@ void wm_xr_ui_panel_draw(const wmXrSessionState *state)
  * \{ */
 
 /** Show \a win as a new panel, placed in front of the viewer. \return The index or -1 if full. */
+int wm_xr_ui_panel_window_show(wmXrSessionState *state, wmWindow *win, const float ui_scale)
+{
+  const int index = wm_xr_ui_panel_index_of_window(state->ui_panel, win);
+  if (index != -1) {
+    return index;
+  }
+  return wm_xr_ui_panel_add(state, win, ui_scale);
+}
+
 static int wm_xr_ui_panel_add(wmXrSessionState *state, wmWindow *win, const float ui_scale)
 {
   wmXrUiPanelState &ui = state->ui_panel;
