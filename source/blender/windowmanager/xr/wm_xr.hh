@@ -10,6 +10,7 @@
 
 namespace blender {
 
+struct bContext;
 struct wmWindow;
 struct wmWindowManager;
 struct wmXrData;
@@ -26,6 +27,24 @@ bool wm_xr_events_handle(wmWindowManager *wm);
 /* `wm_xr_operators.cc` */
 
 void wm_xr_operatortypes_register();
+
+/* `wm_xr_ui_panel.cc` */
+
+/**
+ * Called after a window was drawn (with its GPU context active), to update the copy of the window
+ * that is shown inside VR if \a win is the window mirrored into the VR session.
+ */
+void wm_xr_ui_panel_window_draw_post(bContext *C, wmWindowManager *wm, wmWindow *win);
+/**
+ * Redraw the textures of VR-only widgets (panel toolbars, virtual keyboard) that changed. Called
+ * after the windows are drawn, with a window's GPU context active.
+ */
+void wm_xr_ui_panel_surfaces_render(wmWindowManager *wm);
+
+/* `wm_xr_tool_window.cc` */
+
+/** Close the VR Tool View window of the session, if open. */
+void wm_xr_tool_window_close(bContext *C, wmWindowManager *wm);
 
 /* `wm_xr_location_scouting.cc` */
 

@@ -30,6 +30,13 @@ struct wmDrawBuffer {
 /* `wm_draw.cc` */
 
 void wm_draw_update(bContext *C);
+#ifdef WITH_XR_OPENXR
+/**
+ * Composite the region buffers of \a win into \a *offscreen_p, (re)creating it with the window
+ * size when needed. Must be called with the window's GPU context active, after it was drawn.
+ */
+void wm_draw_window_to_offscreen(bContext *C, wmWindow *win, GPUOffScreen **offscreen_p);
+#endif
 void wm_draw_region_clear(wmWindow *win, ARegion *region);
 void wm_draw_region_blend(ARegion *region, int view, bool blend);
 void wm_draw_region_test(bContext *C, ScrArea *area, ARegion *region);

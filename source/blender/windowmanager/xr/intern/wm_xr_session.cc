@@ -126,6 +126,9 @@ void wm_xr_session_data_free(wmXrSessionState *state)
 {
   wm_xr_session_controller_data_free(state);
   wm_xr_session_viewfinder_data_free(state);
+  wm_xr_ui_panel_free(state);
+  /* The window itself is closed by #WM_OT_xr_session_toggle. */
+  state->tool_window = wmXrToolWindowState{};
 }
 
 static void wm_xr_session_exit_cb(void *customdata)
@@ -202,6 +205,19 @@ void WM_xr_session_runtime_name_get(const wmXrData *xr, char *r_runtime_name)
   }
 
   GHOST_XrSessionGetRuntimeName(xr->runtime->ghost_context, r_runtime_name);
+}
+
+void wm_xr_session_interaction_profile_get(const wmXrData *xr,
+                                           const char *subaction_path,
+                                           char *r_profile,
+                                           size_t r_profile_maxncpy)
+{
+  r_profile[0] = '\0';
+  if (!WM_xr_session_exists(xr)) {
+    return;
+  }
+  GHOST_XrSessionGetInteractionProfile(
+      xr->runtime->ghost_context, subaction_path, r_profile, r_profile_maxncpy);
 }
 
 static void wm_xr_session_base_pose_calc(const Scene *scene,
@@ -1135,6 +1151,31 @@ BLI_INLINE bool test_vec2f_state(const float state[2], float threshold, eXrAxisF
   return (len_v2(state) > threshold);
 }
 
+/**
+ * Whether the action was pressed (above its threshold) at the previous update. Must be called
+ * before #wm_xr_session_action_states_interpret(), which updates the previous state.
+ */
+static bool wm_xr_session_action_state_prev_test(const wmXrAction *action, uint subaction_idx)
+{
+  switch (action->type) {
+    case XR_BOOLEAN_INPUT:
+      return (static_cast<const bool *>(action->states_prev))[subaction_idx];
+    case XR_FLOAT_INPUT:
+      return test_float_state(&(static_cast<const float *>(action->states_prev))[subaction_idx],
+                              action->float_thresholds[subaction_idx],
+                              action->axis_flags[subaction_idx]);
+    case XR_VECTOR2F_INPUT:
+      return test_vec2f_state(
+          (static_cast<const float (*)[2]>(action->states_prev))[subaction_idx],
+          action->float_thresholds[subaction_idx],
+          action->axis_flags[subaction_idx]);
+    case XR_POSE_INPUT:
+    case XR_VIBRATION_OUTPUT:
+      break;
+  }
+  return false;
+}
+
 static bool wm_xr_session_modal_action_test(const ListBaseT<LinkData> *active_modal_actions,
                                             const wmXrAction *action,
                                             bool *r_found)
@@ -1522,7 +1563,8 @@ static wmXrActionData *wm_xr_session_event_create(const char *action_set_name,
 }
 
 /* Dispatch events to window queues. */
-static void wm_xr_session_events_dispatch(wmXrData *xr,
+static void wm_xr_session_events_dispatch(const wmWindowManager *wm,
+                                          wmXrData *xr,
                                           GHOST_IXrContext *xr_context,
                                           wmXrActionSet *action_set,
                                           wmXrSessionState *session_state,
@@ -1548,6 +1590,16 @@ static void wm_xr_session_events_dispatch(wmXrData *xr,
   /* Check haptic action timers. */
   wm_xr_session_haptic_timers_check(active_haptic_actions, time_now);
 
+  /* A gesture whose modal action is not running anymore (e.g. the action set changed before the
+   * release) must not block the controller. */
+  for (wmXrController &controller : session_state->controllers) {
+    if (controller.gesture_action &&
+        !wm_xr_session_modal_action_test(active_modal_actions, controller.gesture_action, nullptr))
+    {
+      controller.gesture_action = nullptr;
+    }
+  }
+
   for (uint action_idx = 0; action_idx < count; ++action_idx) {
     wmXrAction *action = actions[action_idx];
     if (action && action->ot) {
@@ -1557,6 +1609,13 @@ static void wm_xr_session_events_dispatch(wmXrData *xr,
 
       for (uint subaction_idx = 0; subaction_idx < action->count_subaction_paths; ++subaction_idx)
       {
+        const char *subaction_path = action->subaction_paths[subaction_idx];
+        /* Whether a modal operator of this action was already running for this controller. */
+        const bool was_active_modal_subaction = modal &&
+                                                (action->active_modal_path == subaction_path);
+        /* Modal actions report #KM_PRESS on every update while held, this tells the first one
+         * apart from the repeated ones. */
+        const bool was_pressed = wm_xr_session_action_state_prev_test(action, subaction_idx);
         short val = KM_NOTHING;
 
         /* Interpret action states (update modal/haptic action lists, apply haptics, etc). */
@@ -1570,6 +1629,47 @@ static void wm_xr_session_events_dispatch(wmXrData *xr,
                                               modal,
                                               haptic,
                                               &val);
+
+        /* VR UI panels: their own actions are handled here directly. */
+        const bool is_repeat = (val == KM_PRESS) && was_pressed;
+        if (wm_xr_ui_panel_action_handle(
+                wm, session_state, action, subaction_path, val, is_repeat))
+        {
+          continue;
+        }
+
+        /* One gesture at a time per controller: while a controller points at (or operates) the
+         * VR UI, or a modal action of it is running (e.g. navigation grab), no other action of
+         * that controller is started. So e.g. the trigger does not teleport while clicking a
+         * button, and the thumbstick does not fly while teleporting. */
+        wmXrController *controller = static_cast<wmXrController *>(
+            BLI_findstring(&session_state->controllers,
+                           subaction_path,
+                           offsetof(wmXrController, subaction_path)));
+        /* A press that was not accepted (e.g. the trigger clicked a VR UI button) doesn't start
+         * the action later while still held, e.g. when the ray leaves the button. */
+        const bool is_unaccepted_repeat = is_repeat && !was_active_modal_subaction &&
+                                          !(controller && controller->gesture_action == action);
+        if ((val == KM_PRESS) && !was_active_modal_subaction &&
+            (is_unaccepted_repeat ||
+             wm_xr_ui_panel_controller_is_captured(session_state, subaction_path) ||
+             (controller && controller->gesture_action && controller->gesture_action != action) ||
+             !wm_xr_tools_action_is_allowed(session_state, action, controller)))
+        {
+          if (modal && (action->active_modal_path == subaction_path)) {
+            action->active_modal_path = nullptr;
+            wm_xr_session_modal_action_remove(active_modal_actions, action);
+          }
+          continue;
+        }
+        if (controller && modal) {
+          if (val == KM_PRESS && !controller->gesture_action) {
+            controller->gesture_action = action;
+          }
+          else if (val == KM_RELEASE && controller->gesture_action == action) {
+            controller->gesture_action = nullptr;
+          }
+        }
 
         const bool is_active_modal_action = wm_xr_session_modal_action_test(
             active_modal_actions, action, nullptr);
@@ -1663,7 +1763,17 @@ void wm_xr_session_actions_update(wmWindowManager *wm)
     v3d->object_type_exclude_select = settings->object_type_exclude_select;
 
     wmWindow *xr_win = wm_xr_session_root_window_or_fallback_get(wm, xr->runtime);
-    wm_xr_session_events_dispatch(xr, ghost_xr_context, active_action_set, state, xr_win);
+    /* Let the VR UI panel know where the controllers point, before dispatching events. */
+    wm_xr_ui_panel_actions_update(wm, state);
+    /* VR tools: which controller points at something grabbable (grip = transform vs. navigate). */
+    wm_xr_tools_update(xr_context, state);
+    /* VR Tool View: its view and cursor follow the controller ray (Blender tools in VR). */
+    wm_xr_tool_window_update(xr_context, state);
+
+    wm_xr_session_events_dispatch(wm, xr, ghost_xr_context, active_action_set, state, xr_win);
+
+    /* Commands from the VR UI (radial/wrist menu) run as XR event with full context. */
+    wm_xr_tools_command_event_ensure(state, xr_win);
   }
 }
 

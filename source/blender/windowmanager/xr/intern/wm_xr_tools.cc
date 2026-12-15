@@ -1,0 +1,1244 @@
+/* SPDX-FileCopyrightText: 2026 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup wm
+ *
+ * \name Window-Manager XR Tools (experimental)
+ *
+ * VR tools for building a scene without leaving the headset:
+ * - #WM_OT_xr_select_raycast: select objects (or mesh elements in edit mode) with the controller
+ *   ray. Ported from the unmerged `xr-dev` branch (commit b4f3d7fdb1, Peter Kim), with edit mode
+ *   hit testing done on the edit-mesh triangles directly.
+ * - #WM_OT_xr_transform_grab: grab the selection with the controller and move/rotate it, with both
+ *   hands also scale it. Based on `xr-dev` (commit 5370da566e), extended with a precision mode
+ *   (virtual Shift, the movement is damped), axis constraints and snapping to increments
+ *   (virtual Ctrl or the snap toggle of the radial menu).
+ * - #WM_OT_xr_ui_command: runs commands of VR-only buttons that need a context (undo, save, add
+ *   objects, ...), queued by the radial and wrist menus (see `wm_xr_ui_panel.cc`).
+ *
+ * The trigger either selects or teleports (#wmXrToolsState::mode), the grip either transforms the
+ * selection (when the ray points at a selected object) or navigates, see
+ * #wm_xr_tools_action_is_allowed().
+ */
+
+#include "BLI_kdopbvh.hh"
+#include "BLI_listbase.hh"
+#include "BLI_math_base.hh"
+#include "BLI_math_constants.hh"
+#include "BLI_math_geom_c.hh"
+#include "BLI_math_matrix.hh"
+#include "BLI_math_matrix_c.hh"
+#include "BLI_math_rotation_c.hh"
+#include "BLI_math_vector_c.hh"
+#include "BLI_string.hh"
+#include "BLI_vector.hh"
+
+#include "BKE_context.hh"
+#include "BKE_editmesh.hh"
+#include "BKE_global.hh"
+#include "BKE_layer.hh"
+#include "BKE_main.hh"
+#include "BKE_object.hh"
+#include "BKE_report.hh"
+
+#include "DEG_depsgraph.hh"
+#include "DEG_depsgraph_query.hh"
+
+#include "DNA_mesh_types.h"
+#include "DNA_object_types.h"
+#include "DNA_scene_types.h"
+#include "DNA_screen_types.h"
+#include "DNA_space_types.h"
+#include "DNA_view3d_types.h"
+
+#include "ED_mesh.hh"
+#include "ED_object.hh"
+#include "ED_transform_snap_object_context.hh"
+#include "ED_undo.hh"
+
+#include "MEM_guardedalloc.h"
+
+#include "RNA_access.hh"
+#include "RNA_builder.hh"
+#include "RNA_define.hh"
+
+#include "WM_api.hh"
+#include "WM_types.hh"
+
+#include "bmesh.hh"
+
+#include "wm_event_system.hh"
+#include "wm_xr_intern.hh"
+
+namespace blender {
+
+static const char *ot_idname_teleport = "WM_OT_xr_navigation_teleport";
+static const char *ot_idname_nav_grab = "WM_OT_xr_navigation_grab";
+static const char *ot_idname_select = "WM_OT_xr_select_raycast";
+static const char *ot_idname_transform = "WM_OT_xr_transform_grab";
+static const char *ot_idname_command = "WM_OT_xr_ui_command";
+
+/** Objects thinner than this (in meters) are padded for the grab hit test. */
+static constexpr float tools_grab_min_size = 0.05f;
+/** Movement factor of the precision mode (virtual Shift). */
+static constexpr float tools_precision_factor = 0.2f;
+
+/* -------------------------------------------------------------------- */
+/** \name Utilities
+ * \{ */
+
+static bool wm_xr_tools_sessionactive_poll(bContext *C)
+{
+  wmWindowManager *wm = CTX_wm_manager(C);
+  return WM_xr_session_is_ready(&wm->xr);
+}
+
+static bool wm_xr_tools_test_event(const wmOperator *op, const wmEvent *event)
+{
+  if (event->type != EVT_XR_ACTION) {
+    return false;
+  }
+  const wmXrActionData *actiondata = static_cast<const wmXrActionData *>(event->customdata);
+  return actiondata && actiondata->ot == op->type;
+}
+
+static wmXrSessionState *wm_xr_tools_state_get(bContext *C)
+{
+  wmWindowManager *wm = CTX_wm_manager(C);
+  return wm->xr.runtime ? &wm->xr.runtime->session_state : nullptr;
+}
+
+/** Virtual modifier keys of the VR UI (see `wm_xr_ui_panel.cc`). */
+static int wm_xr_tools_modifier_get(const wmXrSessionState *state)
+{
+  return state->ui_panel.modifier_once | state->ui_panel.modifier_locked;
+}
+
+/** Controller aim ray in world space. */
+static void wm_xr_tools_ray_from_pose(const float loc[3],
+                                      const float rot[4],
+                                      float r_origin[3],
+                                      float r_dir[3])
+{
+  copy_v3_v3(r_origin, loc);
+  float mat[3][3];
+  quat_to_mat3(mat, rot);
+  /* The aim pose points along its negative Z axis. */
+  negate_v3_v3(r_dir, mat[2]);
+  normalize_v3(r_dir);
+}
+
+static void wm_xr_tools_pose_to_mat(const float loc[3], const float rot[4], float r_mat[4][4])
+{
+  quat_to_mat4(r_mat, rot);
+  copy_v3_v3(r_mat[3], loc);
+}
+
+/**
+ * Ray test against the (padded) local bounding box of an object.
+ * \return Distance along the ray, negative if missed.
+ */
+static float wm_xr_tools_object_ray_bounds(const Object *ob,
+                                           const float origin[3],
+                                           const float dir[3])
+{
+  const std::optional<Bounds<float3>> bounds = BKE_object_boundbox_eval_cached_get(ob);
+  if (!bounds) {
+    return -1.0f;
+  }
+  const float4x4 &imat = ob->world_to_object();
+  float local_origin[3], local_dir[3];
+  mul_v3_m4v3(local_origin, imat.ptr(), origin);
+  copy_v3_v3(local_dir, dir);
+  mul_mat3_m4_v3(imat.ptr(), local_dir);
+
+  /* Pad thin objects (in world units, converted with the object scale). */
+  float scale[3];
+  mat4_to_size(scale, ob->object_to_world().ptr());
+  float bb_min[3], bb_max[3];
+  for (int i = 0; i < 3; i++) {
+    const float size = (bounds->max[i] - bounds->min[i]) * scale[i];
+    const float pad = (size < tools_grab_min_size) ?
+                          (tools_grab_min_size - size) * 0.5f / max_ff(scale[i], 1e-6f) :
+                          0.0f;
+    bb_min[i] = bounds->min[i] - pad;
+    bb_max[i] = bounds->max[i] + pad;
+  }
+
+  float tmin, tmax;
+  if (!isect_ray_aabb_v3_simple(local_origin, local_dir, bb_min, bb_max, &tmin, &tmax)) {
+    return -1.0f;
+  }
+  return max_ff(tmin, 0.0f);
+}
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Per Update: Tool Targets
+ * \{ */
+
+/**
+ * The VR tools work in object mode and mesh edit mode. In other modes (pose, sculpt, paint, ...)
+ * they do nothing, so the grip navigates and the mirrored windows are used instead.
+ */
+static bool wm_xr_tools_mode_supported(bContext *C)
+{
+  const Object *obact = CTX_data_active_object(C);
+  if (!obact) {
+    return true;
+  }
+  if (obact->mode == OB_MODE_OBJECT) {
+    return true;
+  }
+  return (obact->mode == OB_MODE_EDIT) && (obact->type == OB_MESH);
+}
+
+void wm_xr_tools_update(bContext *C, wmXrSessionState *state)
+{
+  for (wmXrController &controller : state->controllers) {
+    controller.tool_grab_hit = false;
+  }
+
+  Main *bmain = CTX_data_main(C);
+  Scene *scene = CTX_data_scene(C);
+  ViewLayer *view_layer = CTX_data_view_layer(C);
+  if (!bmain || !scene || !view_layer) {
+    return;
+  }
+  if (!wm_xr_tools_mode_supported(C)) {
+    return;
+  }
+  Object *obedit = CTX_data_edit_object(C);
+
+  /* Candidate objects: the edited object, or the selected editable objects. */
+  Vector<Object *> objects;
+  if (obedit) {
+    objects.append(obedit);
+  }
+  else {
+    /* The 3D view of the XR context (object type visibility of the VR session). */
+    const View3D *v3d = CTX_wm_view3d(C);
+    BKE_view_layer_synced_ensure(*bmain, scene, view_layer);
+    for (Base &base : *BKE_view_layer_object_bases_get(view_layer)) {
+      if ((base.flag & BASE_SELECTED) && BKE_base_is_visible(v3d, &base)) {
+        objects.append(base.object);
+      }
+    }
+  }
+  if (objects.is_empty()) {
+    return;
+  }
+
+  for (wmXrController &controller : state->controllers) {
+    if (!controller.aim_active) {
+      continue;
+    }
+    float origin[3], dir[3];
+    copy_v3_v3(origin, controller.aim_mat[3]);
+    negate_v3_v3(dir, controller.aim_mat[2]);
+    normalize_v3(dir);
+    for (const Object *ob : objects) {
+      if (wm_xr_tools_object_ray_bounds(ob, origin, dir) >= 0.0f) {
+        controller.tool_grab_hit = true;
+        break;
+      }
+    }
+  }
+}
+
+bool wm_xr_tools_action_is_allowed(const wmXrSessionState *state,
+                                   const wmXrAction *action,
+                                   const wmXrController *controller)
+{
+  if (!action->ot || !controller) {
+    return true;
+  }
+  const char *idname = action->ot->idname;
+  const wmXrToolsState &tools = state->tools;
+
+  if (STREQ(idname, ot_idname_teleport)) {
+    return tools.mode == XR_TOOL_MODE_TELEPORT;
+  }
+  if (STREQ(idname, ot_idname_select)) {
+    return tools.mode == XR_TOOL_MODE_SELECT;
+  }
+
+  /* Is the other hand transforming already? Then this hand joins in (two-handed scaling). */
+  bool transform_running = false;
+  for (const wmXrController &other : state->controllers) {
+    if (other.gesture_action && other.gesture_action->ot &&
+        STREQ(other.gesture_action->ot->idname, ot_idname_transform))
+    {
+      transform_running = true;
+    }
+  }
+  if (STREQ(idname, ot_idname_transform)) {
+    return controller->tool_grab_hit || transform_running;
+  }
+  if (STREQ(idname, ot_idname_nav_grab)) {
+    return !controller->tool_grab_hit && !transform_running;
+  }
+  return true;
+}
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name XR Raycast Select
+ *
+ * Casts a ray from an XR controller's pose and selects the hit object (or mesh element).
+ * \{ */
+
+enum eXrSelectOp {
+  /** Select only the hit element. */
+  XR_SELECT_SET = 0,
+  /** Toggle the hit element, keep the rest of the selection. */
+  XR_SELECT_TOGGLE = 1,
+};
+
+static bool wm_xr_select_objects_deselect_all(ViewLayer *view_layer, const Base *except)
+{
+  bool changed = false;
+  for (Base &base : *BKE_view_layer_object_bases_get(view_layer)) {
+    if ((base.flag & BASE_SELECTED) && &base != except) {
+      ed::object::base_select(&base, ed::object::BA_DESELECT);
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+static bool wm_xr_select_object(bContext *C,
+                                const float origin[3],
+                                const float dir[3],
+                                const eXrSelectOp select_op,
+                                const bool deselect_all)
+{
+  Main *bmain = CTX_data_main(C);
+  Scene *scene = CTX_data_scene(C);
+  ViewLayer *view_layer = CTX_data_view_layer(C);
+  View3D *v3d = CTX_wm_view3d(C);
+  Depsgraph *depsgraph = CTX_data_ensure_evaluated_depsgraph(C);
+  BKE_view_layer_synced_ensure(*bmain, scene, view_layer);
+
+  /* Same ray-cast as the teleport operator and #Scene.ray_cast(). */
+  ed::transform::SnapObjectContext *sctx = ed::transform::snap_object_context_create();
+  ed::transform::SnapObjectParams params{};
+  params.snap_target_select = SCE_SNAP_TARGET_ONLY_SELECTABLE;
+  float ray_dist = BVH_RAYCAST_DIST_MAX;
+  float location[3], normal[3], obmat[4][4];
+  int index;
+  const Object *ob_eval = nullptr;
+  ed::transform::snap_object_project_ray_ex(sctx,
+                                            depsgraph,
+                                            nullptr,
+                                            &params,
+                                            origin,
+                                            dir,
+                                            &ray_dist,
+                                            location,
+                                            normal,
+                                            &index,
+                                            &ob_eval,
+                                            obmat);
+  ed::transform::snap_object_context_destroy(sctx);
+
+  Base *base = nullptr;
+  if (ob_eval) {
+    Object *ob = const_cast<Object *>(DEG_get_original(ob_eval));
+    base = BKE_view_layer_base_find(view_layer, ob);
+    if (base && !BASE_SELECTABLE(v3d, base)) {
+      base = nullptr;
+    }
+  }
+
+  bool changed = false;
+  if (!base) {
+    if (deselect_all && select_op == XR_SELECT_SET) {
+      changed = wm_xr_select_objects_deselect_all(view_layer, nullptr);
+    }
+  }
+  else if (select_op == XR_SELECT_TOGGLE) {
+    const bool selected = (base->flag & BASE_SELECTED) != 0;
+    ed::object::base_select(base, selected ? ed::object::BA_DESELECT : ed::object::BA_SELECT);
+    if (!selected) {
+      ed::object::base_activate(C, base);
+    }
+    changed = true;
+  }
+  else {
+    wm_xr_select_objects_deselect_all(view_layer, base);
+    ed::object::base_select(base, ed::object::BA_SELECT);
+    ed::object::base_activate(C, base);
+    changed = true;
+  }
+
+  if (changed) {
+    DEG_id_tag_update(&scene->id, ID_RECALC_SELECT);
+    WM_event_add_notifier(C, NC_SCENE | ND_OB_SELECT, scene);
+  }
+  return changed;
+}
+
+/**
+ * Edit mode: ray test against the edit-mesh triangles of the edited object, then pick the
+ * nearest vertex/edge of the hit face depending on the selection mode (as in `xr-dev`).
+ */
+static bool wm_xr_select_mesh_elem(bContext *C,
+                                   Object *obedit,
+                                   const float origin[3],
+                                   const float dir[3],
+                                   const eXrSelectOp select_op,
+                                   const bool deselect_all)
+{
+  EditMesh *em = BKE_editmesh_from_object(obedit);
+  if (!em) {
+    return false;
+  }
+  BMesh *bm = em->bm;
+  const Scene *scene = CTX_data_scene(C);
+  const short selectmode = scene->toolsettings->selectmode;
+  const float4x4 &obmat = obedit->object_to_world();
+
+  /* Ray in object space (the mesh may be scaled, so compare hits in world space). */
+  float imat[4][4], local_origin[3], local_dir[3];
+  invert_m4_m4(imat, obmat.ptr());
+  mul_v3_m4v3(local_origin, imat, origin);
+  copy_v3_v3(local_dir, dir);
+  mul_mat3_m4_v3(imat, local_dir);
+
+  BMFace *hit_face = nullptr;
+  float hit_local[3];
+  float best_lambda = FLT_MAX;
+  for (const std::array<BMLoop *, 3> &tri : em->looptris) {
+    BMFace *f = tri[0]->f;
+    if (BM_elem_flag_test(f, BM_ELEM_HIDDEN)) {
+      continue;
+    }
+    float lambda, uv[2];
+    if (isect_ray_tri_v3(
+            local_origin, local_dir, tri[0]->v->co, tri[1]->v->co, tri[2]->v->co, &lambda, uv) &&
+        lambda > 0.0f && lambda < best_lambda)
+    {
+      best_lambda = lambda;
+      hit_face = f;
+      madd_v3_v3v3fl(hit_local, local_origin, local_dir, lambda);
+    }
+  }
+
+  BMVert *v = nullptr;
+  BMEdge *e = nullptr;
+  BMFace *f = nullptr;
+  if (hit_face) {
+    float hit_world[3];
+    mul_v3_m4v3(hit_world, obmat.ptr(), hit_local);
+    BMLoop *l_iter = hit_face->l_first;
+    float best_v = FLT_MAX, best_e = FLT_MAX;
+    for (int i = 0; i < hit_face->len; i++, l_iter = l_iter->next) {
+      float co[3];
+      mul_v3_m4v3(co, obmat.ptr(), l_iter->v->co);
+      const float dist_v = len_v3v3(hit_world, co);
+      if (dist_v < best_v) {
+        best_v = dist_v;
+        v = l_iter->v;
+      }
+      float mid[3];
+      mid_v3_v3v3(mid, l_iter->e->v1->co, l_iter->e->v2->co);
+      mul_m4_v3(obmat.ptr(), mid);
+      const float dist_e = len_v3v3(hit_world, mid);
+      if (dist_e < best_e) {
+        best_e = dist_e;
+        e = l_iter->e;
+      }
+    }
+    if ((selectmode & SCE_SELECT_VERTEX) == 0) {
+      v = nullptr;
+    }
+    if ((selectmode & SCE_SELECT_EDGE) == 0) {
+      e = nullptr;
+    }
+    if (selectmode & SCE_SELECT_FACE) {
+      f = hit_face;
+    }
+  }
+
+  bool changed = false;
+  if (!v && !e && !f) {
+    if (deselect_all && select_op == XR_SELECT_SET) {
+      changed = EDBM_mesh_deselect_all_multi(C);
+    }
+  }
+  else {
+    /* Pick the element of the most precise active selection mode. */
+    BMHeader *elem = v ? &v->head : (e ? &e->head : &f->head);
+    const bool selected = (elem->hflag & BM_ELEM_SELECT) != 0;
+    if (select_op == XR_SELECT_SET) {
+      EDBM_mesh_deselect_all_multi(C);
+    }
+    const bool select = (select_op == XR_SELECT_SET) ? true : !selected;
+    if (v) {
+      BM_vert_select_set(bm, v, select);
+      if (select) {
+        BM_select_history_store(bm, v);
+      }
+    }
+    else if (e) {
+      BM_edge_select_set(bm, e, select);
+      if (select) {
+        BM_select_history_store(bm, e);
+      }
+    }
+    else {
+      BM_face_select_set(bm, f, select);
+      if (select) {
+        BM_mesh_active_face_set(bm, f);
+        BM_select_history_store(bm, f);
+      }
+    }
+    EDBM_selectmode_flush(bm, selectmode);
+    changed = true;
+  }
+
+  if (changed) {
+    DEG_id_tag_update(static_cast<ID *>(obedit->data), ID_RECALC_SELECT);
+    WM_event_add_notifier(C, NC_GEOM | ND_SELECT, obedit->data);
+  }
+  return changed;
+}
+
+static wmOperatorStatus wm_xr_select_raycast_invoke(bContext *C,
+                                                    wmOperator *op,
+                                                    const wmEvent *event)
+{
+  if (!wm_xr_tools_test_event(op, event)) {
+    return OPERATOR_PASS_THROUGH;
+  }
+  const wmXrActionData *actiondata = static_cast<const wmXrActionData *>(event->customdata);
+  wmXrSessionState *state = wm_xr_tools_state_get(C);
+
+  float origin[3], dir[3];
+  wm_xr_tools_ray_from_pose(actiondata->controller_loc, actiondata->controller_rot, origin, dir);
+
+  /* Like Shift+click: the virtual Shift key toggles instead of replacing the selection. */
+  eXrSelectOp select_op = XR_SELECT_SET;
+  if (RNA_boolean_get(op->ptr, "toggle") ||
+      (state && (wm_xr_tools_modifier_get(state) & KM_SHIFT)))
+  {
+    select_op = XR_SELECT_TOGGLE;
+  }
+  const bool deselect_all = RNA_boolean_get(op->ptr, "deselect_all");
+
+  if (!wm_xr_tools_mode_supported(C)) {
+    /* TODO: pose mode (bones), other edit modes. */
+    return OPERATOR_CANCELLED | OPERATOR_PASS_THROUGH;
+  }
+  Object *obedit = CTX_data_edit_object(C);
+  bool changed;
+  if (obedit && obedit->type == OB_MESH) {
+    changed = wm_xr_select_mesh_elem(C, obedit, origin, dir, select_op, deselect_all);
+  }
+  else if (obedit) {
+    /* TODO: other edit modes. */
+    changed = false;
+  }
+  else {
+    changed = wm_xr_select_object(C, origin, dir, select_op, deselect_all);
+  }
+
+  return changed ? OPERATOR_FINISHED : OPERATOR_CANCELLED;
+}
+
+static wmOperatorStatus wm_xr_select_raycast_exec(bContext * /*C*/, wmOperator * /*op*/)
+{
+  /* Needs the controller pose of an XR action event. */
+  return OPERATOR_CANCELLED;
+}
+
+static void WM_OT_xr_select_raycast(wmOperatorType *ot)
+{
+  ot->name = "XR Raycast Select";
+  ot->idname = ot_idname_select;
+  ot->description =
+      "Select the object (or mesh element in edit mode) the VR controller points at. The "
+      "virtual Shift key of the VR toolbar toggles the selection instead";
+
+  ot->invoke = wm_xr_select_raycast_invoke;
+  ot->exec = wm_xr_select_raycast_exec;
+  ot->poll = wm_xr_tools_sessionactive_poll;
+
+  ot->flag = OPTYPE_UNDO;
+
+  rna::StructBuilder srna = ot->srna;
+  srna.add_bool("toggle")
+      .label("Toggle")
+      .description("Toggle the selection of the hit element")
+      .default_value(false);
+  srna.add_bool("deselect_all")
+      .label("Deselect on Nothing")
+      .description("Deselect everything when the ray hits nothing")
+      .default_value(true);
+}
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name XR Transform Grab
+ *
+ * Transforms the selection relative to the XR controller's pose.
+ * \{ */
+
+struct XrTransformData {
+  /** Controller frame at the start (or since the last change between one and two hands). */
+  float frame_start[4][4];
+  bool bimanual_prev;
+
+  /* Object mode. */
+  Vector<Object *> objects;
+  Vector<float4x4> object_start;
+
+  /* Edit mode. */
+  Object *obedit = nullptr;
+  Vector<BMVert *> verts;
+  /** Vertex locations in world space. */
+  Vector<float3> vert_start;
+};
+
+/**
+ * Controller frame of the grab: the controller pose for one hand, for two hands a frame between
+ * both controllers, scaled by their distance (see #wm_xr_grab_compute_bimanual()).
+ */
+static void wm_xr_transform_frame_get(const wmXrActionData *actiondata, float r_frame[4][4])
+{
+  if (!actiondata->bimanual) {
+    wm_xr_tools_pose_to_mat(actiondata->controller_loc, actiondata->controller_rot, r_frame);
+    return;
+  }
+
+  float m0[3][3], m1[3][3];
+  quat_to_mat3(m0, actiondata->controller_rot);
+  quat_to_mat3(m1, actiondata->controller_rot_other);
+
+  float x_axis[3], y_axis[3], z_axis[3];
+  /* X-axis is the base line between the two controllers. */
+  sub_v3_v3v3(x_axis, actiondata->controller_loc, actiondata->controller_loc_other);
+  const float dist = len_v3(x_axis);
+  /* Y-axis is the average of the controllers' Y-axes. */
+  add_v3_v3v3(y_axis, m0[1], m1[1]);
+  cross_v3_v3v3(z_axis, x_axis, y_axis);
+  cross_v3_v3v3(y_axis, z_axis, x_axis);
+
+  unit_m4(r_frame);
+  normalize_v3_v3(r_frame[0], x_axis);
+  normalize_v3_v3(r_frame[1], y_axis);
+  normalize_v3_v3(r_frame[2], z_axis);
+  mul_v3_fl(r_frame[0], dist);
+  mul_v3_fl(r_frame[1], dist);
+  mul_v3_fl(r_frame[2], dist);
+  /* Pivot between the hands. */
+  mid_v3_v3v3(r_frame[3], actiondata->controller_loc, actiondata->controller_loc_other);
+}
+
+/** Store the current state of the selection as start of the grab. */
+static void wm_xr_transform_start_store(XrTransformData *data, const float frame[4][4])
+{
+  copy_m4_m4(data->frame_start, frame);
+  for (int i = 0; i < data->objects.size(); i++) {
+    data->object_start[i] = data->objects[i]->object_to_world();
+  }
+  if (data->obedit) {
+    const float4x4 &obmat = data->obedit->object_to_world();
+    for (int i = 0; i < data->verts.size(); i++) {
+      data->vert_start[i] = math::transform_point(obmat, float3(data->verts[i]->co));
+    }
+  }
+}
+
+/** Snap \a value to multiples of \a increment. */
+static float wm_xr_transform_snap(const float value, const float increment)
+{
+  return (increment > 0.0f) ? roundf(value / increment) * increment : value;
+}
+
+struct XrTransformSettings {
+  int axes;
+  bool local;
+  bool snap;
+  float snap_location;
+  float snap_rotation;
+  float snap_scale;
+};
+
+/**
+ * Constrain and snap the change of a transform from \a start to \a end (both world space, with
+ * \a basis giving the axes of local constraints), the result is written to \a r_end.
+ */
+static void wm_xr_transform_constrain(const XrTransformSettings &settings,
+                                      const float start[4][4],
+                                      const float end[4][4],
+                                      const float basis[3][3],
+                                      float r_end[4][4])
+{
+  float loc0[3], quat0[4], size0[3], loc1[3], quat1[4], size1[3];
+  mat4_decompose(loc0, quat0, size0, start);
+  mat4_decompose(loc1, quat1, size1, end);
+
+  /* Constraint axes (global or local). */
+  float axes[3][3];
+  if (settings.local) {
+    copy_m3_m3(axes, basis);
+    normalize_m3(axes);
+  }
+  else {
+    unit_m3(axes);
+  }
+  const int axis_mask = settings.axes;
+  const int axes_len = count_bits_i(uint(axis_mask));
+
+  /* Location. */
+  float dloc[3];
+  sub_v3_v3v3(dloc, loc1, loc0);
+  float dloc_axes[3];
+  for (int i = 0; i < 3; i++) {
+    dloc_axes[i] = dot_v3v3(dloc, axes[i]);
+    if (axis_mask && (axis_mask & (1 << i)) == 0) {
+      dloc_axes[i] = 0.0f;
+    }
+    if (settings.snap) {
+      dloc_axes[i] = wm_xr_transform_snap(dloc_axes[i], settings.snap_location);
+    }
+  }
+  copy_v3_v3(loc1, loc0);
+  for (int i = 0; i < 3; i++) {
+    madd_v3_v3fl(loc1, axes[i], dloc_axes[i]);
+  }
+
+  /* Rotation: the change as axis-angle. */
+  float quat0_inv[4], dquat[4];
+  invert_qt_qt_normalized(quat0_inv, quat0);
+  mul_qt_qtqt(dquat, quat1, quat0_inv);
+  normalize_qt(dquat);
+  float rot_axis[3], rot_angle;
+  quat_to_axis_angle(rot_axis, &rot_angle, dquat);
+  if (axis_mask && axes_len < 3) {
+    /* One axis: rotate around it. Two axes (a plane): rotate around the plane normal. */
+    int around = -1;
+    for (int i = 0; i < 3; i++) {
+      const bool in_mask = (axis_mask & (1 << i)) != 0;
+      if ((axes_len == 1 && in_mask) || (axes_len == 2 && !in_mask)) {
+        around = i;
+      }
+    }
+    /* Twist part of the rotation around that axis. */
+    const float proj = dot_v3v3(rot_axis, axes[around]) * sinf(rot_angle * 0.5f);
+    const float twist_angle = 2.0f * atan2f(proj, cosf(rot_angle * 0.5f));
+    copy_v3_v3(rot_axis, axes[around]);
+    rot_angle = twist_angle;
+  }
+  if (settings.snap) {
+    rot_angle = wm_xr_transform_snap(rot_angle, settings.snap_rotation);
+  }
+  axis_angle_to_quat(dquat, rot_axis, rot_angle);
+  mul_qt_qtqt(quat1, dquat, quat0);
+  normalize_qt(quat1);
+
+  /* Scale (uniform change from two-handed grabbing). */
+  float scale_fac = (size0[0] > 1e-8f) ? size1[0] / size0[0] : 1.0f;
+  if (settings.snap) {
+    scale_fac = max_ff(wm_xr_transform_snap(scale_fac, settings.snap_scale), settings.snap_scale);
+  }
+  for (int i = 0; i < 3; i++) {
+    /* With local constraints only the constrained axes scale. */
+    const bool scale_axis = !(axis_mask && settings.local) || (axis_mask & (1 << i));
+    size1[i] = size0[i] * (scale_axis ? scale_fac : 1.0f);
+  }
+
+  loc_quat_size_to_mat4(r_end, loc1, quat1, size1);
+}
+
+static bool wm_xr_transform_data_init(bContext *C, XrTransformData *data)
+{
+  if (!wm_xr_tools_mode_supported(C)) {
+    return false;
+  }
+  Object *obedit = CTX_data_edit_object(C);
+  if (obedit) {
+    if (obedit->type != OB_MESH) {
+      /* TODO: other edit modes. */
+      return false;
+    }
+    EditMesh *em = BKE_editmesh_from_object(obedit);
+    if (!em) {
+      return false;
+    }
+    BMIter iter;
+    BMVert *v;
+    BM_ITER_MESH (v, &iter, em->bm, BM_VERTS_OF_MESH) {
+      if (BM_elem_flag_test(v, BM_ELEM_SELECT) && !BM_elem_flag_test(v, BM_ELEM_HIDDEN)) {
+        data->verts.append(v);
+      }
+    }
+    if (data->verts.is_empty()) {
+      return false;
+    }
+    data->obedit = obedit;
+    data->vert_start.resize(data->verts.size());
+    return true;
+  }
+
+  Vector<PointerRNA> selected;
+  CTX_data_selected_editable_objects(C, &selected);
+  Set<Object *> selected_set;
+  for (PointerRNA &ptr : selected) {
+    selected_set.add(static_cast<Object *>(ptr.data));
+  }
+  for (Object *ob : selected_set) {
+    /* Children move with their parent already. */
+    bool parent_selected = false;
+    for (Object *parent = ob->parent; parent; parent = parent->parent) {
+      if (selected_set.contains(parent)) {
+        parent_selected = true;
+        break;
+      }
+    }
+    if (!parent_selected) {
+      data->objects.append(ob);
+    }
+  }
+  data->object_start.resize(data->objects.size());
+  return !data->objects.is_empty();
+}
+
+static void wm_xr_transform_apply(bContext *C,
+                                  wmOperator *op,
+                                  XrTransformData *data,
+                                  const wmXrActionData *actiondata)
+{
+  wmXrSessionState *state = wm_xr_tools_state_get(C);
+  const int modifier = state ? wm_xr_tools_modifier_get(state) : 0;
+
+  float frame[4][4];
+  wm_xr_transform_frame_get(actiondata, frame);
+
+  /* Switching between one and two hands starts a new grab from the current state, so nothing
+   * jumps. */
+  if (actiondata->bimanual != data->bimanual_prev) {
+    wm_xr_transform_start_store(data, frame);
+    data->bimanual_prev = actiondata->bimanual;
+  }
+
+  /* Precision mode (virtual Shift): damp the controller movement. */
+  if (modifier & KM_SHIFT) {
+    float damped[4][4];
+    interp_m4_m4m4(damped, data->frame_start, frame, tools_precision_factor);
+    copy_m4_m4(frame, damped);
+  }
+
+  float frame_start_inv[4][4], delta[4][4];
+  invert_m4_m4(frame_start_inv, data->frame_start);
+  mul_m4_m4m4(delta, frame, frame_start_inv);
+
+  XrTransformSettings settings;
+  settings.axes = state ? state->tools.constraint_axes : 0;
+  settings.local = state ? state->tools.constraint_local : false;
+  settings.snap = (state ? state->tools.snap : false) != ((modifier & KM_CTRL) != 0);
+  settings.snap_location = RNA_float_get(op->ptr, "snap_location");
+  settings.snap_rotation = RNA_float_get(op->ptr, "snap_rotation");
+  settings.snap_scale = RNA_float_get(op->ptr, "snap_scale");
+
+  if (data->obedit) {
+    /* Edit mode: transform the selection as one rigid piece around its center. */
+    float center[3] = {0.0f};
+    for (const float3 &co : data->vert_start) {
+      add_v3_v3(center, co);
+    }
+    mul_v3_fl(center, 1.0f / float(data->vert_start.size()));
+    float start[4][4], end[4][4], end_constrained[4][4];
+    unit_m4(start);
+    copy_v3_v3(start[3], center);
+    mul_m4_m4m4(end, delta, start);
+    float basis[3][3];
+    copy_m3_m4(basis, data->obedit->object_to_world().ptr());
+    wm_xr_transform_constrain(settings, start, end, basis, end_constrained);
+
+    float start_inv[4][4], vert_delta[4][4];
+    invert_m4_m4(start_inv, start);
+    mul_m4_m4m4(vert_delta, end_constrained, start_inv);
+
+    const float4x4 &imat = data->obedit->world_to_object();
+    for (int i = 0; i < data->verts.size(); i++) {
+      float co[3];
+      mul_v3_m4v3(co, vert_delta, data->vert_start[i]);
+      mul_v3_m4v3(data->verts[i]->co, imat.ptr(), co);
+    }
+    EditMesh *em = BKE_editmesh_from_object(data->obedit);
+    if (em) {
+      EDBM_mesh_normals_update(em->bm);
+    }
+    DEG_id_tag_update(static_cast<ID *>(data->obedit->data), ID_RECALC_GEOMETRY);
+    WM_event_add_notifier(C, NC_GEOM | ND_DATA, data->obedit->data);
+    return;
+  }
+
+  for (int i = 0; i < data->objects.size(); i++) {
+    Object *ob = data->objects[i];
+    const float4x4 &start = data->object_start[i];
+    float end[4][4], end_constrained[4][4], basis[3][3];
+    mul_m4_m4m4(end, delta, start.ptr());
+    copy_m3_m4(basis, start.ptr());
+    wm_xr_transform_constrain(settings, start.ptr(), end, basis, end_constrained);
+    BKE_object_apply_mat4(ob, end_constrained, true, true);
+    DEG_id_tag_update(&ob->id, ID_RECALC_TRANSFORM);
+    WM_event_add_notifier(C, NC_OBJECT | ND_TRANSFORM, ob);
+  }
+}
+
+static void wm_xr_transform_uninit(wmOperator *op)
+{
+  XrTransformData *data = static_cast<XrTransformData *>(op->customdata);
+  MEM_delete(data);
+  op->customdata = nullptr;
+}
+
+static wmOperatorStatus wm_xr_transform_grab_invoke(bContext *C,
+                                                    wmOperator *op,
+                                                    const wmEvent *event)
+{
+  if (!wm_xr_tools_test_event(op, event)) {
+    return OPERATOR_PASS_THROUGH;
+  }
+  const wmXrActionData *actiondata = static_cast<const wmXrActionData *>(event->customdata);
+
+  XrTransformData *data = MEM_new<XrTransformData>(__func__);
+  if (!wm_xr_transform_data_init(C, data)) {
+    MEM_delete(data);
+    return OPERATOR_PASS_THROUGH;
+  }
+  op->customdata = data;
+
+  float frame[4][4];
+  wm_xr_transform_frame_get(actiondata, frame);
+  wm_xr_transform_start_store(data, frame);
+  data->bimanual_prev = actiondata->bimanual;
+
+  WM_event_add_modal_handler(C, op);
+  return OPERATOR_RUNNING_MODAL;
+}
+
+static wmOperatorStatus wm_xr_transform_grab_exec(bContext * /*C*/, wmOperator * /*op*/)
+{
+  return OPERATOR_CANCELLED;
+}
+
+static void wm_xr_transform_grab_cancel(bContext * /*C*/, wmOperator *op)
+{
+  wm_xr_transform_uninit(op);
+}
+
+static wmOperatorStatus wm_xr_transform_grab_modal(bContext *C,
+                                                   wmOperator *op,
+                                                   const wmEvent *event)
+{
+  if (!wm_xr_tools_test_event(op, event)) {
+    return OPERATOR_PASS_THROUGH;
+  }
+  const wmXrActionData *actiondata = static_cast<const wmXrActionData *>(event->customdata);
+  XrTransformData *data = static_cast<XrTransformData *>(op->customdata);
+
+  switch (event->val) {
+    case KM_PRESS:
+      wm_xr_transform_apply(C, op, data, actiondata);
+      return OPERATOR_RUNNING_MODAL;
+    case KM_RELEASE: {
+      const bool edit_mode = data->obedit != nullptr;
+      wm_xr_transform_uninit(op);
+      ED_undo_push(C, edit_mode ? "XR Transform Mesh" : "XR Transform");
+      return OPERATOR_FINISHED;
+    }
+    default:
+      /* XR events currently only support press and release. */
+      BLI_assert_unreachable();
+      wm_xr_transform_uninit(op);
+      return OPERATOR_CANCELLED;
+  }
+}
+
+static void WM_OT_xr_transform_grab(wmOperatorType *ot)
+{
+  ot->name = "XR Transform Grab";
+  ot->idname = ot_idname_transform;
+  ot->description =
+      "Grab the selection with the VR controller and move and rotate it, with both hands also "
+      "scale it. The virtual Shift key of the VR toolbar damps the movement for precise "
+      "placement, the virtual Ctrl key toggles snapping";
+
+  ot->invoke = wm_xr_transform_grab_invoke;
+  ot->exec = wm_xr_transform_grab_exec;
+  ot->modal = wm_xr_transform_grab_modal;
+  ot->cancel = wm_xr_transform_grab_cancel;
+  ot->poll = wm_xr_tools_sessionactive_poll;
+
+  rna::StructBuilder srna = ot->srna;
+  srna.add_float("snap_location")
+      .label("Location Increment")
+      .description("Location snapping increment (meters)")
+      .default_value(0.1f)
+      .range(0.0f, 100.0f);
+  srna.add_float("snap_rotation")
+      .label("Rotation Increment")
+      .description("Rotation snapping increment (radians)")
+      .default_value(DEG2RADF(15.0f))
+      .range(0.0f, float(M_PI));
+  srna.add_float("snap_scale")
+      .label("Scale Increment")
+      .description("Scale snapping increment (factor)")
+      .default_value(0.1f)
+      .range(0.0f, 10.0f);
+}
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name VR UI Commands
+ *
+ * Buttons of the radial and wrist menus are handled while XR actions are processed, where no
+ * context is available. Commands that need one are queued and run by an internal operator, which
+ * is called through a regular XR event (so the context is the XR one, and undo is handled like
+ * for other XR operators).
+ * \{ */
+
+void wm_xr_tools_command_add(wmXrSessionState *state, const int command, const float location[3])
+{
+  wmXrToolsState &tools = state->tools;
+  if (tools.commands_len >= XR_UI_COMMANDS_MAX) {
+    return;
+  }
+  tools.commands[tools.commands_len] = command;
+  if (location) {
+    copy_v3_v3(tools.command_locations[tools.commands_len], location);
+  }
+  else {
+    zero_v3(tools.command_locations[tools.commands_len]);
+  }
+  tools.commands_len++;
+}
+
+void wm_xr_tools_command_event_ensure(wmXrSessionState *state, wmWindow *win)
+{
+  wmXrToolsState &tools = state->tools;
+  if (tools.commands_len == 0 || tools.command_event_added || !win) {
+    return;
+  }
+  wmOperatorType *ot = WM_operatortype_find(ot_idname_command, false);
+  if (!ot) {
+    return;
+  }
+  wmXrActionData *actiondata = MEM_new_zeroed<wmXrActionData>(__func__);
+  STRNCPY(actiondata->action, "ui_command");
+  actiondata->type = XR_BOOLEAN_INPUT;
+  actiondata->ot = ot;
+  wm_event_add_xrevent(win, actiondata, KM_PRESS);
+  tools.command_event_added = true;
+}
+
+/** Call an operator by name with properties set by \a set_props. */
+static void wm_xr_tools_operator_call(bContext *C,
+                                      const char *idname,
+                                      FunctionRef<void(PointerRNA &ptr)> set_props)
+{
+  wmOperatorType *ot = WM_operatortype_find(idname, false);
+  if (!ot) {
+    return;
+  }
+  PointerRNA ptr = WM_operator_properties_create_ptr(ot);
+  if (set_props) {
+    set_props(ptr);
+  }
+  WM_operator_name_call_ptr(C, ot, wm::OpCallContext::ExecDefault, &ptr, nullptr);
+  WM_operator_properties_free(&ptr);
+}
+
+static void wm_xr_tools_add_object(bContext *C,
+                                   const char *idname,
+                                   const float location[3],
+                                   FunctionRef<void(PointerRNA &ptr)> set_props)
+{
+  wm_xr_tools_operator_call(C, idname, [&](PointerRNA &ptr) {
+    RNA_float_set_array(&ptr, "location", location);
+    RNA_enum_set_identifier(C, &ptr, "align", "WORLD");
+    if (set_props) {
+      set_props(ptr);
+    }
+  });
+}
+
+static void wm_xr_tools_command_exec(bContext *C,
+                                     wmOperator *op,
+                                     const int command,
+                                     const float location[3])
+{
+  /* Sizes of new objects, suited to building a room at real scale. */
+  const float size = 0.5f;
+  Object *obedit = CTX_data_edit_object(C);
+
+  switch (command) {
+    case XR_UI_COMMAND_UNDO:
+      wm_xr_tools_operator_call(C, "ED_OT_undo", nullptr);
+      break;
+    case XR_UI_COMMAND_REDO:
+      wm_xr_tools_operator_call(C, "ED_OT_redo", nullptr);
+      break;
+    case XR_UI_COMMAND_SAVE: {
+      Main *bmain = CTX_data_main(C);
+      if (bmain->filepath[0] == '\0') {
+        BKE_report(op->reports, RPT_WARNING, "Save the file on the desktop first");
+        break;
+      }
+      wm_xr_tools_operator_call(C, "WM_OT_save_mainfile", nullptr);
+      break;
+    }
+    case XR_UI_COMMAND_DELETE:
+      if (obedit && obedit->type == OB_MESH) {
+        const short selectmode = CTX_data_scene(C)->toolsettings->selectmode;
+        wm_xr_tools_operator_call(C, "MESH_OT_delete", [&](PointerRNA &ptr) {
+          RNA_enum_set_identifier(C,
+                                  &ptr,
+                                  "type",
+                                  (selectmode & SCE_SELECT_VERTEX) ? "VERT" :
+                                  (selectmode & SCE_SELECT_EDGE)   ? "EDGE" :
+                                                                     "FACE");
+        });
+      }
+      else if (!obedit) {
+        wm_xr_tools_operator_call(C, "OBJECT_OT_delete", [](PointerRNA &ptr) {
+          RNA_boolean_set(&ptr, "confirm", false);
+        });
+      }
+      break;
+    case XR_UI_COMMAND_DUPLICATE:
+      /* The copy stays in place, it can be grabbed right away. */
+      if (obedit && obedit->type == OB_MESH) {
+        wm_xr_tools_operator_call(C, "MESH_OT_duplicate", nullptr);
+      }
+      else if (!obedit) {
+        wm_xr_tools_operator_call(C, "OBJECT_OT_duplicate", nullptr);
+      }
+      break;
+    case XR_UI_COMMAND_ADD_CUBE:
+      wm_xr_tools_add_object(C, "MESH_OT_primitive_cube_add", location, [&](PointerRNA &ptr) {
+        RNA_float_set(&ptr, "size", size);
+      });
+      break;
+    case XR_UI_COMMAND_ADD_SPHERE:
+      wm_xr_tools_add_object(C, "MESH_OT_primitive_uv_sphere_add", location, [&](PointerRNA &ptr) {
+        RNA_float_set(&ptr, "radius", size * 0.5f);
+      });
+      break;
+    case XR_UI_COMMAND_ADD_CYLINDER:
+      wm_xr_tools_add_object(C, "MESH_OT_primitive_cylinder_add", location, [&](PointerRNA &ptr) {
+        RNA_float_set(&ptr, "radius", size * 0.5f);
+        RNA_float_set(&ptr, "depth", size);
+      });
+      break;
+    case XR_UI_COMMAND_ADD_PLANE:
+      wm_xr_tools_add_object(C, "MESH_OT_primitive_plane_add", location, [&](PointerRNA &ptr) {
+        RNA_float_set(&ptr, "size", size * 2.0f);
+      });
+      break;
+    case XR_UI_COMMAND_ADD_CONE:
+      wm_xr_tools_add_object(C, "MESH_OT_primitive_cone_add", location, [&](PointerRNA &ptr) {
+        RNA_float_set(&ptr, "radius1", size * 0.5f);
+        RNA_float_set(&ptr, "depth", size);
+      });
+      break;
+    case XR_UI_COMMAND_ADD_TORUS:
+      wm_xr_tools_add_object(C, "MESH_OT_primitive_torus_add", location, [&](PointerRNA &ptr) {
+        RNA_float_set(&ptr, "major_radius", size * 0.5f);
+        RNA_float_set(&ptr, "minor_radius", size * 0.15f);
+      });
+      break;
+    case XR_UI_COMMAND_ADD_MONKEY:
+      wm_xr_tools_add_object(C, "MESH_OT_primitive_monkey_add", location, [&](PointerRNA &ptr) {
+        RNA_float_set(&ptr, "size", size);
+      });
+      break;
+    case XR_UI_COMMAND_ADD_LIGHT_POINT:
+    case XR_UI_COMMAND_ADD_LIGHT_AREA:
+    case XR_UI_COMMAND_ADD_LIGHT_SUN:
+      if (!obedit) {
+        const char *type = (command == XR_UI_COMMAND_ADD_LIGHT_POINT) ? "POINT" :
+                           (command == XR_UI_COMMAND_ADD_LIGHT_SUN)   ? "SUN" :
+                                                                        "AREA";
+        wm_xr_tools_add_object(C, "OBJECT_OT_light_add", location, [&](PointerRNA &ptr) {
+          RNA_enum_set_identifier(C, &ptr, "type", type);
+        });
+      }
+      break;
+    case XR_UI_COMMAND_ADD_CAMERA:
+      if (!obedit) {
+        wm_xr_tools_add_object(C, "OBJECT_OT_camera_add", location, nullptr);
+      }
+      break;
+    case XR_UI_COMMAND_TOOL_WINDOW_OPEN:
+      if (wmXrSessionState *state = wm_xr_tools_state_get(C)) {
+        wm_xr_tool_window_open(C, state);
+      }
+      break;
+    case XR_UI_COMMAND_ADD_EMPTY:
+      if (!obedit) {
+        wm_xr_tools_add_object(C, "OBJECT_OT_empty_add", location, [&](PointerRNA &ptr) {
+          RNA_float_set(&ptr, "radius", size * 0.5f);
+        });
+      }
+      break;
+    default:
+      break;
+  }
+}
+
+static wmOperatorStatus wm_xr_ui_command_exec(bContext *C, wmOperator *op)
+{
+  wmXrSessionState *state = wm_xr_tools_state_get(C);
+  if (!state) {
+    return OPERATOR_CANCELLED;
+  }
+  wmXrToolsState &tools = state->tools;
+
+  /* Copy first, commands may queue new ones (not currently, but keep it safe). */
+  const int len = tools.commands_len;
+  int commands[XR_UI_COMMANDS_MAX];
+  float locations[XR_UI_COMMANDS_MAX][3];
+  memcpy(commands, tools.commands, sizeof(int) * len);
+  memcpy(locations, tools.command_locations, sizeof(float[3]) * len);
+  tools.commands_len = 0;
+  tools.command_event_added = false;
+
+  for (int i = 0; i < len; i++) {
+    wm_xr_tools_command_exec(C, op, commands[i], locations[i]);
+  }
+  return OPERATOR_FINISHED;
+}
+
+static void WM_OT_xr_ui_command(wmOperatorType *ot)
+{
+  ot->name = "XR UI Command";
+  ot->idname = ot_idname_command;
+  ot->description = "Run the commands of VR-only buttons (radial and wrist menu)";
+
+  ot->exec = wm_xr_ui_command_exec;
+  ot->poll = wm_xr_tools_sessionactive_poll;
+  ot->flag = OPTYPE_INTERNAL;
+}
+
+/** \} */
+
+void wm_xr_tools_operatortypes_register()
+{
+  WM_operatortype_append(WM_OT_xr_select_raycast);
+  WM_operatortype_append(WM_OT_xr_transform_grab);
+  WM_operatortype_append(WM_OT_xr_ui_command);
+}
+
+}  // namespace blender

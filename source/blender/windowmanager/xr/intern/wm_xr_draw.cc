@@ -369,7 +369,22 @@ static void wm_xr_controller_aim_draw(const XrSessionSettings *settings, wmXrSes
   immUniform1f("lineWidth", 3.0f * U.pixelsize);
 
   if (draw_ray) {
-    const float color[4] = {0.33f, 0.33f, 1.0f, 0.5f};
+    /* Blender orange, the color shows what the ray points at (see #eXrUiRayTarget). */
+    const float color[4] = {UNPACK3(wmXrUiPanelState::accent_color), 0.5f};
+    auto ray_color = [&](const wmXrController &controller) -> const float * {
+      switch (controller.ui_ray_target) {
+        case XR_UI_RAY_TARGET_WINDOW:
+          return wmXrUiPanelState::accent_color;
+        case XR_UI_RAY_TARGET_WINDOW_BUTTON:
+          return wmXrUiPanelState::hover_color;
+        case XR_UI_RAY_TARGET_WIDGET:
+          return wmXrUiPanelState::widget_color;
+        case XR_UI_RAY_TARGET_HANDLE:
+          return wmXrUiPanelState::handle_color;
+        default:
+          return color;
+      }
+    };
     const float scale = settings->clip_end;
     float ray[3];
 
@@ -384,11 +399,17 @@ static void wm_xr_controller_aim_draw(const XrSessionSettings *settings, wmXrSes
       immBegin(GPU_PRIM_LINES, 2);
 
       const float (*mat)[4] = controller.aim_mat;
-      madd_v3_v3v3fl(ray, mat[3], mat[2], -scale);
+      if (controller.ui_panel_hit) {
+        /* End the ray at the VR UI panel. */
+        copy_v3_v3(ray, controller.ui_panel_hit_loc);
+      }
+      else {
+        madd_v3_v3v3fl(ray, mat[3], mat[2], -scale);
+      }
 
       immAttrSkip(col);
       immVertex3fv(pos, mat[3]);
-      immAttr4fv(col, color);
+      immAttr4fv(col, ray_color(controller));
       immVertex3fv(pos, ray);
 
       immEnd();
@@ -445,6 +466,8 @@ void wm_xr_draw_controllers(const bContext *C, ARegion * /*region*/, void *custo
   GHOST_IXrContext *xr_context = xr->runtime->ghost_context;
   wmXrSessionState *state = &xr->runtime->session_state;
 
+  wm_xr_tool_window_draw(C, state);
+  wm_xr_ui_panel_draw(state);
   wm_xr_controller_model_draw(settings, xr_context, state);
   wm_xr_controller_aim_draw(settings, state);
   wm_xr_viewfinder_draw(C, settings, state);

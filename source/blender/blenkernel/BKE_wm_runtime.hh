@@ -247,6 +247,12 @@ struct WindowRuntime {
    */
   uint64_t eventstate_prev_press_time_ms = 0;
 
+  /**
+   * Extra UI scale for this window only, applied on top of the user preference
+   * (see #WM_window_dpi_set_userdef). Used for windows shown inside VR.
+   */
+  float xr_ui_scale = 1.0f;
+
   /** Private runtime info to show text in the status bar. */
   void *cursor_keymap_status = nullptr;
 

@@ -143,6 +143,11 @@ static wmOperatorStatus wm_xr_session_toggle_exec(bContext *C, wmOperator * /*op
     return OPERATOR_CANCELLED;
   }
 
+  if (WM_xr_session_exists(&wm->xr)) {
+    /* Session ends: close the VR Tool View window (Blender tools in VR). */
+    wm_xr_tool_window_close(C, wm);
+  }
+
   v3d->runtime.flag |= V3D_RUNTIME_XR_SESSION_ROOT;
   wm_xr_session_toggle(wm, wm_xr_session_update_screen_on_exit_cb);
   wm_xr_session_update_screen(bmain, &wm->xr);
@@ -1902,6 +1907,8 @@ void wm_xr_operatortypes_register()
   WM_operatortype_append(WM_OT_xr_navigation_teleport);
   WM_operatortype_append(WM_OT_xr_navigation_reset);
   WM_operatortype_append(WM_OT_xr_navigation_swap_hands);
+  wm_xr_ui_panel_operatortypes_register();
+  wm_xr_tools_operatortypes_register();
 }
 
 /** \} */
