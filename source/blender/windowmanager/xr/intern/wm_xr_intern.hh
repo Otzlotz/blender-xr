@@ -257,6 +257,11 @@ struct wmXrUiPanelState {
   bool radial_button_down;
   /** Time (seconds) the radial menu was opened, a short tap keeps it open for trigger clicks. */
   double radial_open_time;
+  /**
+   * Item chosen with the thumbstick of the opening controller (-1 if none): pushing the stick
+   * towards an item selects it, letting the stick go back to the center activates it.
+   */
+  int radial_stick_button;
 
   /** Wrist menu on the left hand (undo, redo, save, hide windows). */
   wmXrUiSurface wrist;
@@ -300,6 +305,14 @@ enum eXrUiCommand {
   XR_UI_COMMAND_ADD_EMPTY,
   /** Open the VR Tool View window (see `wm_xr_tool_window.cc`). */
   XR_UI_COMMAND_TOOL_WINDOW_OPEN,
+  XR_UI_COMMAND_MODE_OBJECT,
+  XR_UI_COMMAND_MODE_EDIT,
+  XR_UI_COMMAND_MODE_SCULPT,
+  XR_UI_COMMAND_MODE_VERTEX_PAINT,
+  XR_UI_COMMAND_MODE_WEIGHT_PAINT,
+  XR_UI_COMMAND_MODE_TEXTURE_PAINT,
+  /** Activate a tool of the toolbar: the index into the VR tool list is added to this. */
+  XR_UI_COMMAND_TOOL_SET_FIRST = 1000,
 };
 
 /** Maximum number of queued commands of the VR UI, see #wmXrToolsState. */
@@ -327,6 +340,8 @@ struct wmXrToolsState {
   bool constraint_local;
   /** Snap transforms to increments (the virtual Ctrl key inverts this). */
   bool snap;
+  /** Object mode of the context (#eContextObjectMode) at the last update, for the tool menu. */
+  int ctx_mode;
 
   /**
    * Commands from VR-only buttons (radial and wrist menu) that need a context, e.g. undo or adding
@@ -569,6 +584,8 @@ struct wmXrController {
   bool tool_grab_hit;
   /** Last value of the trigger (VR UI click action), 0 if unknown. */
   float trigger_value;
+  /** Thumbstick (or trackpad) position, -1..1 (VR UI radial stick action). */
+  float stick[2];
 };
 
 struct wmXrAction {
@@ -779,6 +796,17 @@ bool wm_xr_ui_panel_controller_is_captured(const wmXrSessionState *state,
 void wm_xr_ui_panel_draw(const wmXrSessionState *state);
 /** Show a window as VR panel if not shown already. \return The panel index, -1 if all are used. */
 int wm_xr_ui_panel_window_show(wmXrSessionState *state, wmWindow *win, float ui_scale);
+
+/**
+ * Tools of the toolbar offered in the VR "Tools" radial menu for an object mode
+ * (#eContextObjectMode). \return The number of tools.
+ */
+int wm_xr_tools_toolbar_count(int ctx_mode);
+/**
+ * Tool \a index of the mode's list. \return Index into the list of all tools (used for the
+ * #XR_UI_COMMAND_TOOL_SET_FIRST command), -1 if out of range.
+ */
+int wm_xr_tools_toolbar_get(int ctx_mode, int index, const char **r_idname, const char **r_label);
 
 /* `wm_xr_tool_window.cc` */
 

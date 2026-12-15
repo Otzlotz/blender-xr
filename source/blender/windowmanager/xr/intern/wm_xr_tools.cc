@@ -42,6 +42,7 @@
 #include "BKE_main.hh"
 #include "BKE_object.hh"
 #include "BKE_report.hh"
+#include "BKE_screen.hh"
 
 #include "DEG_depsgraph.hh"
 #include "DEG_depsgraph_query.hh"
@@ -65,6 +66,7 @@
 #include "RNA_define.hh"
 
 #include "WM_api.hh"
+#include "WM_toolsystem.hh"
 #include "WM_types.hh"
 
 #include "bmesh.hh"
@@ -201,6 +203,7 @@ void wm_xr_tools_update(bContext *C, wmXrSessionState *state)
   for (wmXrController &controller : state->controllers) {
     controller.tool_grab_hit = false;
   }
+  state->tools.ctx_mode = CTX_data_mode_enum(C);
 
   Main *bmain = CTX_data_main(C);
   Scene *scene = CTX_data_scene(C);
@@ -1001,6 +1004,139 @@ static void WM_OT_xr_transform_grab(wmOperatorType *ot)
 /** \} */
 
 /* -------------------------------------------------------------------- */
+/** \name Toolbar Tools for the VR "Tools" Radial Menu
+ *
+ * The toolbar of the 3D viewport is defined in Python (`space_toolsystem_toolbar.py`), these are
+ * the tools of the most used modes, by their identifiers. All other tools are reachable through
+ * the toolbar of the VR Tool View window and the "Toolbar" shortcut (Shift Space).
+ * \{ */
+
+enum eXrToolGroup {
+  XR_TOOL_GROUP_OBJECT = 1 << 0,
+  XR_TOOL_GROUP_EDIT_MESH = 1 << 1,
+  XR_TOOL_GROUP_SCULPT = 1 << 2,
+  XR_TOOL_GROUP_PAINT = 1 << 3,
+  XR_TOOL_GROUP_OTHER = 1 << 4,
+};
+
+struct XrToolDef {
+  /** #eXrToolGroup flags: modes in which the tool is listed. */
+  int groups;
+  const char *idname;
+  const char *label;
+};
+
+static constexpr int G_OB = XR_TOOL_GROUP_OBJECT;
+static constexpr int G_EM = XR_TOOL_GROUP_EDIT_MESH;
+static constexpr int G_SC = XR_TOOL_GROUP_SCULPT;
+static constexpr int G_PT = XR_TOOL_GROUP_PAINT;
+static constexpr int G_OT = XR_TOOL_GROUP_OTHER;
+
+static const XrToolDef xr_toolbar_tools[] = {
+    /* Sculpt and paint: brushes first. */
+    {G_SC | G_PT, "builtin.brush", "Brush"},
+    {G_SC, "builtin_brush.mask", "Mask"},
+    {G_SC, "builtin_brush.draw_face_sets", "Face Sets"},
+    {G_SC, "builtin.box_mask", "Box Mask"},
+    {G_SC, "builtin.lasso_mask", "Lasso Mask"},
+    {G_SC, "builtin.box_hide", "Box Hide"},
+    {G_SC, "builtin.box_face_set", "Box Face Set"},
+    {G_SC, "builtin.box_trim", "Box Trim"},
+    {G_SC, "builtin.lasso_trim", "Lasso Trim"},
+    {G_SC, "builtin.line_project", "Line Project"},
+    {G_SC, "builtin.mesh_filter", "Mesh Filter"},
+    {G_SC, "builtin.face_set_edit", "Edit Face Set"},
+    /* Common tools. */
+    {G_OB | G_EM | G_OT, "builtin.select_box", "Select Box"},
+    {G_OB | G_EM | G_OT, "builtin.cursor", "Cursor"},
+    {G_OB | G_EM | G_SC | G_OT, "builtin.move", "Move"},
+    {G_OB | G_EM | G_SC | G_OT, "builtin.rotate", "Rotate"},
+    {G_OB | G_EM | G_SC | G_OT, "builtin.scale", "Scale"},
+    {G_OB | G_EM | G_OT, "builtin.transform", "Transform"},
+    /* Mesh editing. */
+    {G_EM, "builtin.extrude_region", "Extrude"},
+    {G_EM, "builtin.extrude_along_normals", "Extrude Normals"},
+    {G_EM, "builtin.inset_faces", "Inset"},
+    {G_EM, "builtin.bevel", "Bevel"},
+    {G_EM, "builtin.loop_cut", "Loop Cut"},
+    {G_EM, "builtin.offset_edge_loop_cut", "Offset Loop"},
+    {G_EM, "builtin.knife", "Knife"},
+    {G_EM, "builtin.bisect", "Bisect"},
+    {G_EM, "builtin.poly_build", "Poly Build"},
+    {G_EM, "builtin.spin", "Spin"},
+    {G_EM, "builtin.smooth", "Smooth"},
+    {G_EM, "builtin.randomize", "Randomize"},
+    {G_EM, "builtin.edge_slide", "Edge Slide"},
+    {G_EM, "builtin.vertex_slide", "Vertex Slide"},
+    {G_EM, "builtin.shrink_fatten", "Shrink/Fatten"},
+    {G_EM, "builtin.push_pull", "Push/Pull"},
+    {G_EM, "builtin.shear", "Shear"},
+    {G_EM, "builtin.to_sphere", "To Sphere"},
+    {G_EM, "builtin.rip_region", "Rip"},
+    {G_EM, "builtin.rip_edge", "Rip Edge"},
+    /* Interactive add. */
+    {G_OB | G_EM, "builtin.primitive_cube_add", "Add Cube"},
+    {G_OB | G_EM, "builtin.primitive_cylinder_add", "Add Cylinder"},
+    {G_OB | G_EM, "builtin.primitive_uv_sphere_add", "Add Sphere"},
+    /* Annotations and measuring. */
+    {G_OB | G_EM | G_SC | G_PT | G_OT, "builtin.annotate", "Annotate"},
+    {G_OB | G_EM | G_OT, "builtin.measure", "Measure"},
+};
+
+static int wm_xr_tools_group_from_mode(const int ctx_mode)
+{
+  switch (eContextObjectMode(ctx_mode)) {
+    case CTX_MODE_OBJECT:
+      return XR_TOOL_GROUP_OBJECT;
+    case CTX_MODE_EDIT_MESH:
+      return XR_TOOL_GROUP_EDIT_MESH;
+    case CTX_MODE_SCULPT:
+      return XR_TOOL_GROUP_SCULPT;
+    case CTX_MODE_PAINT_VERTEX:
+    case CTX_MODE_PAINT_WEIGHT:
+    case CTX_MODE_PAINT_TEXTURE:
+      return XR_TOOL_GROUP_PAINT;
+    default:
+      return XR_TOOL_GROUP_OTHER;
+  }
+}
+
+int wm_xr_tools_toolbar_count(const int ctx_mode)
+{
+  const int group = wm_xr_tools_group_from_mode(ctx_mode);
+  int count = 0;
+  for (const XrToolDef &tool : xr_toolbar_tools) {
+    if (tool.groups & group) {
+      count++;
+    }
+  }
+  return count;
+}
+
+int wm_xr_tools_toolbar_get(const int ctx_mode,
+                            const int index,
+                            const char **r_idname,
+                            const char **r_label)
+{
+  const int group = wm_xr_tools_group_from_mode(ctx_mode);
+  int count = 0;
+  for (int i = 0; i < int(ARRAY_SIZE(xr_toolbar_tools)); i++) {
+    if ((xr_toolbar_tools[i].groups & group) == 0) {
+      continue;
+    }
+    if (count == index) {
+      *r_idname = xr_toolbar_tools[i].idname;
+      *r_label = xr_toolbar_tools[i].label;
+      return i;
+    }
+    count++;
+  }
+  return -1;
+}
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
 /** \name VR UI Commands
  *
  * Buttons of the radial and wrist menus are handled while XR actions are processed, where no
@@ -1181,6 +1317,27 @@ static void wm_xr_tools_command_exec(bContext *C,
         wm_xr_tools_add_object(C, "OBJECT_OT_camera_add", location, nullptr);
       }
       break;
+    case XR_UI_COMMAND_MODE_OBJECT:
+    case XR_UI_COMMAND_MODE_EDIT:
+    case XR_UI_COMMAND_MODE_SCULPT:
+    case XR_UI_COMMAND_MODE_VERTEX_PAINT:
+    case XR_UI_COMMAND_MODE_WEIGHT_PAINT:
+    case XR_UI_COMMAND_MODE_TEXTURE_PAINT: {
+      if (!CTX_data_active_object(C)) {
+        BKE_report(op->reports, RPT_WARNING, "No active object to change the mode of");
+        break;
+      }
+      const char *mode = (command == XR_UI_COMMAND_MODE_OBJECT)       ? "OBJECT" :
+                         (command == XR_UI_COMMAND_MODE_EDIT)         ? "EDIT" :
+                         (command == XR_UI_COMMAND_MODE_SCULPT)       ? "SCULPT" :
+                         (command == XR_UI_COMMAND_MODE_VERTEX_PAINT) ? "VERTEX_PAINT" :
+                         (command == XR_UI_COMMAND_MODE_WEIGHT_PAINT) ? "WEIGHT_PAINT" :
+                                                                        "TEXTURE_PAINT";
+      wm_xr_tools_operator_call(C, "OBJECT_OT_mode_set", [&](PointerRNA &ptr) {
+        RNA_enum_set_identifier(C, &ptr, "mode", mode);
+      });
+      break;
+    }
     case XR_UI_COMMAND_TOOL_WINDOW_OPEN:
       if (wmXrSessionState *state = wm_xr_tools_state_get(C)) {
         wm_xr_tool_window_open(C, state);
@@ -1194,6 +1351,31 @@ static void wm_xr_tools_command_exec(bContext *C,
       }
       break;
     default:
+      if (command >= XR_UI_COMMAND_TOOL_SET_FIRST &&
+          command < XR_UI_COMMAND_TOOL_SET_FIRST + int(ARRAY_SIZE(xr_toolbar_tools)))
+      {
+        /* Same as clicking the tool in the toolbar of the VR Tool View. */
+        const char *idname = xr_toolbar_tools[command - XR_UI_COMMAND_TOOL_SET_FIRST].idname;
+        wmXrSessionState *state = wm_xr_tools_state_get(C);
+        wmWindow *tool_win = state ? wm_xr_tool_window_get(CTX_wm_manager(C), state) : nullptr;
+        bScreen *screen = tool_win ? WM_window_get_active_screen(tool_win) : nullptr;
+        ScrArea *area = screen ? screen->areabase.first() : nullptr;
+        if (area && area->spacetype == SPACE_VIEW3D) {
+          wmWindow *win_prev = CTX_wm_window(C);
+          ScrArea *area_prev = CTX_wm_area(C);
+          ARegion *region_prev = CTX_wm_region(C);
+          CTX_wm_window_set(C, tool_win);
+          CTX_wm_area_set(C, area);
+          CTX_wm_region_set(C, BKE_area_find_region_type(area, RGN_TYPE_WINDOW));
+          WM_toolsystem_ref_set_by_id(C, idname);
+          CTX_wm_window_set(C, win_prev);
+          CTX_wm_area_set(C, area_prev);
+          CTX_wm_region_set(C, region_prev);
+        }
+        else {
+          WM_toolsystem_ref_set_by_id(C, idname);
+        }
+      }
       break;
   }
 }

@@ -1509,6 +1509,131 @@ actionconfig_data = [
                     },
                 ),
                 (
+                    "ui_radial_stick",
+                    {
+                        "type": "VECTOR2D",
+                        "user_paths": ["/user/hand/left", "/user/hand/right"],
+                        "op": "wm.xr_ui_radial_stick",
+                        "op_mode": "MODAL",
+                        "bimanual": "False",
+                        "haptic_name": "",
+                        "haptic_match_user_paths": "False",
+                        "haptic_duration": "0.0",
+                        "haptic_frequency": "0.0",
+                        "haptic_amplitude": "0.0",
+                        "haptic_mode": "PRESS",
+                    },
+                    {"op_properties": []},
+                    {
+                        "bindings": [
+                            (
+                                "huawei",
+                                {
+                                    "profile": "/interaction_profiles/huawei/controller",
+                                    "component_paths": [
+                                        "/input/trackpad",
+                                        "/input/trackpad",
+                                    ],
+                                    "threshold": "0.1",
+                                    "axis0_region": "ANY",
+                                    "axis1_region": "ANY",
+                                },
+                            ),
+                            (
+                                "index",
+                                {
+                                    "profile": "/interaction_profiles/valve/index_controller",
+                                    "component_paths": [
+                                        "/input/thumbstick",
+                                        "/input/thumbstick",
+                                    ],
+                                    "threshold": "0.1",
+                                    "axis0_region": "ANY",
+                                    "axis1_region": "ANY",
+                                },
+                            ),
+                            (
+                                "oculus",
+                                {
+                                    "profile": "/interaction_profiles/oculus/touch_controller",
+                                    "component_paths": [
+                                        "/input/thumbstick",
+                                        "/input/thumbstick",
+                                    ],
+                                    "threshold": "0.1",
+                                    "axis0_region": "ANY",
+                                    "axis1_region": "ANY",
+                                },
+                            ),
+                            (
+                                "reverb_g2",
+                                {
+                                    "profile": "/interaction_profiles/hp/mixed_reality_controller",
+                                    "component_paths": [
+                                        "/input/thumbstick",
+                                        "/input/thumbstick",
+                                    ],
+                                    "threshold": "0.1",
+                                    "axis0_region": "ANY",
+                                    "axis1_region": "ANY",
+                                },
+                            ),
+                            (
+                                "vive",
+                                {
+                                    "profile": "/interaction_profiles/htc/vive_controller",
+                                    "component_paths": [
+                                        "/input/trackpad",
+                                        "/input/trackpad",
+                                    ],
+                                    "threshold": "0.1",
+                                    "axis0_region": "ANY",
+                                    "axis1_region": "ANY",
+                                },
+                            ),
+                            (
+                                "vive_cosmos",
+                                {
+                                    "profile": "/interaction_profiles/htc/vive_cosmos_controller",
+                                    "component_paths": [
+                                        "/input/thumbstick",
+                                        "/input/thumbstick",
+                                    ],
+                                    "threshold": "0.1",
+                                    "axis0_region": "ANY",
+                                    "axis1_region": "ANY",
+                                },
+                            ),
+                            (
+                                "vive_focus",
+                                {
+                                    "profile": "/interaction_profiles/htc/vive_focus3_controller",
+                                    "component_paths": [
+                                        "/input/thumbstick",
+                                        "/input/thumbstick",
+                                    ],
+                                    "threshold": "0.1",
+                                    "axis0_region": "ANY",
+                                    "axis1_region": "ANY",
+                                },
+                            ),
+                            (
+                                "wmr",
+                                {
+                                    "profile": "/interaction_profiles/microsoft/motion_controller",
+                                    "component_paths": [
+                                        "/input/thumbstick",
+                                        "/input/thumbstick",
+                                    ],
+                                    "threshold": "0.1",
+                                    "axis0_region": "ANY",
+                                    "axis1_region": "ANY",
+                                },
+                            ),
+                        ],
+                    },
+                ),
+                (
                     "fly_forward",
                     {
                         "type": "FLOAT",

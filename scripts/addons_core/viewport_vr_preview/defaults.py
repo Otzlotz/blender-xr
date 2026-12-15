@@ -35,6 +35,7 @@ class VRDefaultActions(Enum):
     SELECT = "select"
     TRANSFORM_GRAB = "transform_grab"
     UI_RADIAL = "ui_radial"
+    UI_RADIAL_STICK = "ui_radial_stick"
     FLY = "fly"
     FLY_FORWARD = "fly_forward"
     FLY_BACK = "fly_back"
@@ -1185,6 +1186,86 @@ def vr_defaults_create_default(session_state):
                                       ["/input/thumbstick/click",
                                        "/input/thumbstick/click"],
                                       0.3,
+                                      'ANY',
+                                      'ANY')
+
+    ami = vr_defaults_action_add(am,
+                                 VRDefaultActions.UI_RADIAL_STICK.value,
+                                 ["/user/hand/left",
+                                  "/user/hand/right"],
+                                 "wm.xr_ui_radial_stick",
+                                 'MODAL',
+                                 False,
+                                 "",
+                                 False,
+                                 0.0,
+                                 0.0,
+                                 0.0,
+                                 'PRESS')
+    if ami:
+        ami.type = 'VECTOR2D'
+        vr_defaults_actionbinding_add(ami,
+                                      VRDefaultActionbindings.HUAWEI.value,
+                                      VRDefaultActionprofiles.HUAWEI.value,
+                                      ["/input/trackpad",
+                                       "/input/trackpad"],
+                                      0.1,
+                                      'ANY',
+                                      'ANY')
+        vr_defaults_actionbinding_add(ami,
+                                      VRDefaultActionbindings.INDEX.value,
+                                      VRDefaultActionprofiles.INDEX.value,
+                                      ["/input/thumbstick",
+                                       "/input/thumbstick"],
+                                      0.1,
+                                      'ANY',
+                                      'ANY')
+        vr_defaults_actionbinding_add(ami,
+                                      VRDefaultActionbindings.OCULUS.value,
+                                      VRDefaultActionprofiles.OCULUS.value,
+                                      ["/input/thumbstick",
+                                       "/input/thumbstick"],
+                                      0.1,
+                                      'ANY',
+                                      'ANY')
+        vr_defaults_actionbinding_add(ami,
+                                      VRDefaultActionbindings.REVERB_G2.value,
+                                      VRDefaultActionprofiles.REVERB_G2.value,
+                                      ["/input/thumbstick",
+                                       "/input/thumbstick"],
+                                      0.1,
+                                      'ANY',
+                                      'ANY')
+        vr_defaults_actionbinding_add(ami,
+                                      VRDefaultActionbindings.VIVE.value,
+                                      VRDefaultActionprofiles.VIVE.value,
+                                      ["/input/trackpad",
+                                       "/input/trackpad"],
+                                      0.1,
+                                      'ANY',
+                                      'ANY')
+        vr_defaults_actionbinding_add(ami,
+                                      VRDefaultActionbindings.VIVE_COSMOS.value,
+                                      VRDefaultActionprofiles.VIVE_COSMOS.value,
+                                      ["/input/thumbstick",
+                                       "/input/thumbstick"],
+                                      0.1,
+                                      'ANY',
+                                      'ANY')
+        vr_defaults_actionbinding_add(ami,
+                                      VRDefaultActionbindings.VIVE_FOCUS.value,
+                                      VRDefaultActionprofiles.VIVE_FOCUS.value,
+                                      ["/input/thumbstick",
+                                       "/input/thumbstick"],
+                                      0.1,
+                                      'ANY',
+                                      'ANY')
+        vr_defaults_actionbinding_add(ami,
+                                      VRDefaultActionbindings.WMR.value,
+                                      VRDefaultActionprofiles.WMR.value,
+                                      ["/input/thumbstick",
+                                       "/input/thumbstick"],
+                                      0.1,
                                       'ANY',
                                       'ANY')
 
