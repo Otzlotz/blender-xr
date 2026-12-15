@@ -143,6 +143,11 @@ static wmOperatorStatus wm_xr_session_toggle_exec(bContext *C, wmOperator * /*op
     return OPERATOR_CANCELLED;
   }
 
+  if (WM_xr_session_exists(&wm->xr)) {
+    /* Session ends: close the VR Tool View window (Blender tools in VR). */
+    wm_xr_tool_window_close(C, wm);
+  }
+
   v3d->runtime.flag |= V3D_RUNTIME_XR_SESSION_ROOT;
   wm_xr_session_toggle(wm, wm_xr_session_update_screen_on_exit_cb);
   wm_xr_session_update_screen(bmain, &wm->xr);

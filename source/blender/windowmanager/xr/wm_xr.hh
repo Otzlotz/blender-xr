@@ -41,6 +41,11 @@ void wm_xr_ui_panel_window_draw_post(bContext *C, wmWindowManager *wm, wmWindow 
  */
 void wm_xr_ui_panel_surfaces_render(wmWindowManager *wm);
 
+/* `wm_xr_tool_window.cc` */
+
+/** Close the VR Tool View window of the session, if open. */
+void wm_xr_tool_window_close(bContext *C, wmWindowManager *wm);
+
 /* `wm_xr_location_scouting.cc` */
 
 /* NOTE: Keep in sync with the Python VR Scene Inspection add-on VRCapture class.

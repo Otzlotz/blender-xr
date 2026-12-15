@@ -466,6 +466,7 @@ void wm_xr_draw_controllers(const bContext *C, ARegion * /*region*/, void *custo
   GHOST_IXrContext *xr_context = xr->runtime->ghost_context;
   wmXrSessionState *state = &xr->runtime->session_state;
 
+  wm_xr_tool_window_draw(C, state);
   wm_xr_ui_panel_draw(state);
   wm_xr_controller_model_draw(settings, xr_context, state);
   wm_xr_controller_aim_draw(settings, state);

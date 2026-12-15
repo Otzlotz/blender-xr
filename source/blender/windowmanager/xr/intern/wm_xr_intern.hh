@@ -298,16 +298,23 @@ enum eXrUiCommand {
   XR_UI_COMMAND_ADD_LIGHT_SUN,
   XR_UI_COMMAND_ADD_CAMERA,
   XR_UI_COMMAND_ADD_EMPTY,
+  /** Open the VR Tool View window (see `wm_xr_tool_window.cc`). */
+  XR_UI_COMMAND_TOOL_WINDOW_OPEN,
 };
 
 /** Maximum number of queued commands of the VR UI, see #wmXrToolsState. */
 #define XR_UI_COMMANDS_MAX 16
 
 enum eXrToolMode {
+  /**
+   * Trigger and B/Y are the mouse buttons of a 3D viewport whose view follows the controller ray,
+   * so the active Blender tool and all shortcuts work in VR (see `wm_xr_tool_window.cc`).
+   */
+  XR_TOOL_MODE_BLENDER = 0,
   /** Trigger selects objects (or mesh elements in edit mode). */
-  XR_TOOL_MODE_SELECT = 0,
+  XR_TOOL_MODE_SELECT = 1,
   /** Trigger teleports. */
-  XR_TOOL_MODE_TELEPORT = 1,
+  XR_TOOL_MODE_TELEPORT = 2,
 };
 
 /** Settings of the VR tools (selection, transform), changed with the radial menu. */
@@ -333,6 +340,43 @@ struct wmXrToolsState {
   bool command_event_added;
 };
 
+/**
+ * The VR Tool View: a window with a 3D viewport whose view follows the controller ray, it receives
+ * the mouse and key events of the VR tool mode #XR_TOOL_MODE_BLENDER (see `wm_xr_tool_window.cc`).
+ */
+struct wmXrToolWindowState {
+  /** The window, null if not open. May be closed at any time. */
+  wmWindow *win;
+  /** An #XR_UI_COMMAND_TOOL_WINDOW_OPEN command is queued. */
+  bool open_requested;
+  /** Show the window as VR panel on the next update. */
+  bool panel_requested;
+
+  /** Controller that moves the cursor. */
+  char pointer_path[64];
+  /** Controller that holds a mouse button, empty if none. */
+  char press_path[64];
+  /** #LEFTMOUSE or #RIGHTMOUSE. */
+  int press_type;
+  /** Virtual modifier keys at the time of the press, used until the release. */
+  int press_modifier;
+
+  /** The view doesn't follow the controller (button held or modal operator running). */
+  bool is_frozen;
+  /** Updates to keep the view frozen after a click or key, until the started operator runs. */
+  int hold_updates;
+  /** Distance along the ray (world space) to what the ray pointed at when the view was set. */
+  float depth;
+  /** Aim pose (world space) of the current view. */
+  float view_mat[4][4];
+  /** Aim pose for which the last mouse move was sent. */
+  float view_mat_sent[4][4];
+
+  /** Last cursor position sent to the window (window pixel coordinates). */
+  int cursor_xy[2];
+  bool has_cursor;
+};
+
 /** What a controller's aim ray points at, for the ray color and input handling. */
 enum eXrUiRayTarget {
   XR_UI_RAY_TARGET_NONE = 0,
@@ -352,6 +396,7 @@ struct wmXrSessionState {
   bool is_started;
 
   wmXrToolsState tools;
+  wmXrToolWindowState tool_window;
 
   /** Last known viewer pose (centroid of eyes, in world space) stored for queries. */
   GHOST_XrPose viewer_pose;
@@ -522,6 +567,8 @@ struct wmXrController {
 
   /** The aim ray hits a selected object (or the edited object), grabbing transforms it. */
   bool tool_grab_hit;
+  /** Last value of the trigger (VR UI click action), 0 if unknown. */
+  float trigger_value;
 };
 
 struct wmXrAction {
@@ -730,6 +777,35 @@ bool wm_xr_ui_panel_action_handle(const wmWindowManager *wm,
 bool wm_xr_ui_panel_controller_is_captured(const wmXrSessionState *state,
                                            const char *subaction_path);
 void wm_xr_ui_panel_draw(const wmXrSessionState *state);
+/** Show a window as VR panel if not shown already. \return The panel index, -1 if all are used. */
+int wm_xr_ui_panel_window_show(wmXrSessionState *state, wmWindow *win, float ui_scale);
+
+/* `wm_xr_tool_window.cc` */
+
+wmWindow *wm_xr_tool_window_get(const wmWindowManager *wm, wmXrSessionState *state);
+void wm_xr_tool_window_open(bContext *C, wmXrSessionState *state);
+/** Per actions update: view and cursor of the tool window follow the pointing controller. */
+void wm_xr_tool_window_update(bContext *C, wmXrSessionState *state);
+/**
+ * Mouse button of a controller whose ray points into the scene (not at the VR UI).
+ * \return True if the tool window handled it.
+ */
+bool wm_xr_tool_window_mouse_button(wmXrSessionState *state,
+                                    wmXrController &controller,
+                                    int type,
+                                    short val);
+/** Send a key press and release (shortcut) to the tool window at the cursor. */
+bool wm_xr_tool_window_key_send(wmXrSessionState *state,
+                                int type,
+                                int modifier);
+/** Mouse wheel step for the operator running in the tool window. \return True if sent. */
+bool wm_xr_tool_window_wheel(wmXrSessionState *state, int direction);
+/** Cursor of the tool window if \a win is the tool window, for keys of the virtual keyboard. */
+bool wm_xr_tool_window_cursor_get(const wmXrSessionState *state,
+                                  const wmWindow *win,
+                                  int r_xy[2]);
+/** Draw 3D overlays (gizmos, operator drawing) of the tool window in VR. */
+void wm_xr_tool_window_draw(const bContext *C, const wmXrSessionState *state);
 
 /* `wm_xr_session.cc` */
 

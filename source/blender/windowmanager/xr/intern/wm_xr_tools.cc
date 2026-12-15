@@ -1181,6 +1181,11 @@ static void wm_xr_tools_command_exec(bContext *C,
         wm_xr_tools_add_object(C, "OBJECT_OT_camera_add", location, nullptr);
       }
       break;
+    case XR_UI_COMMAND_TOOL_WINDOW_OPEN:
+      if (wmXrSessionState *state = wm_xr_tools_state_get(C)) {
+        wm_xr_tool_window_open(C, state);
+      }
+      break;
     case XR_UI_COMMAND_ADD_EMPTY:
       if (!obedit) {
         wm_xr_tools_add_object(C, "OBJECT_OT_empty_add", location, [&](PointerRNA &ptr) {

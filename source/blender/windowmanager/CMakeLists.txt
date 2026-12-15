@@ -201,6 +201,7 @@ if(WITH_XR_OPENXR)
     xr/intern/wm_xr_operators.cc
     xr/intern/wm_xr_session.cc
     xr/intern/wm_xr_ui_panel.cc
+    xr/intern/wm_xr_tool_window.cc
     xr/intern/wm_xr_tools.cc
     xr/intern/wm_xr_ui_surface.cc
 
