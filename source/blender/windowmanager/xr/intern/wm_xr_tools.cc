@@ -81,6 +81,7 @@ static const char *ot_idname_nav_grab = "WM_OT_xr_navigation_grab";
 static const char *ot_idname_select = "WM_OT_xr_select_raycast";
 static const char *ot_idname_transform = "WM_OT_xr_transform_grab";
 static const char *ot_idname_command = "WM_OT_xr_ui_command";
+static const char *ot_idname_hand_tool = "WM_OT_xr_hand_tool";
 
 /** Objects thinner than this (in meters) are padded for the grab hit test. */
 static constexpr float tools_grab_min_size = 0.05f;
@@ -266,8 +267,16 @@ bool wm_xr_tools_action_is_allowed(const wmXrSessionState *state,
     return tools.mode == XR_TOOL_MODE_TELEPORT;
   }
   if (STREQ(idname, ot_idname_select)) {
-    return tools.mode == XR_TOOL_MODE_SELECT;
+    /* Replaced by the hand tools of the direct mode (the hand selects). */
+    return false;
   }
+  if (STREQ(idname, ot_idname_hand_tool)) {
+    return tools.mode == XR_TOOL_MODE_DIRECT;
+  }
+  /* Direct mode: the grip grabs what the controller points at or touches (selecting it first). */
+  const bool grab_hit = (tools.mode == XR_TOOL_MODE_DIRECT) ?
+                            (controller->hover.type != XR_HOVER_NONE) :
+                            controller->tool_grab_hit;
 
   /* Is the other hand transforming already? Then this hand joins in (two-handed scaling). */
   bool transform_running = false;
@@ -279,10 +288,10 @@ bool wm_xr_tools_action_is_allowed(const wmXrSessionState *state,
     }
   }
   if (STREQ(idname, ot_idname_transform)) {
-    return controller->tool_grab_hit || transform_running;
+    return grab_hit || transform_running;
   }
   if (STREQ(idname, ot_idname_nav_grab)) {
-    return !controller->tool_grab_hit && !transform_running;
+    return !grab_hit && !transform_running;
   }
   return true;
 }
@@ -607,6 +616,13 @@ struct XrTransformData {
   Vector<BMVert *> verts;
   /** Vertex locations in world space. */
   Vector<float3> vert_start;
+
+  /** Grabbed a handle (direct mode): `type * 3 + axis` (#eXrHandleType), -1 if none. */
+  int handle = -1;
+  float handle_center[3];
+  float handle_axis[3];
+  /** Controller location at the start of the handle grab. */
+  float handle_loc_start[3];
 };
 
 /**
@@ -814,6 +830,126 @@ static bool wm_xr_transform_data_init(bContext *C, XrTransformData *data)
   return !data->objects.is_empty();
 }
 
+/** Apply \a delta (world space) to the start state of the transformed objects or vertices. */
+static void wm_xr_transform_apply_delta(bContext *C,
+                                        XrTransformData *data,
+                                        const float delta[4][4])
+{
+  if (data->obedit) {
+    const float4x4 &imat = data->obedit->world_to_object();
+    for (int i = 0; i < data->verts.size(); i++) {
+      float co[3];
+      mul_v3_m4v3(co, delta, data->vert_start[i]);
+      mul_v3_m4v3(data->verts[i]->co, imat.ptr(), co);
+    }
+    EditMesh *em = BKE_editmesh_from_object(data->obedit);
+    if (em) {
+      EDBM_mesh_normals_update(em->bm);
+    }
+    DEG_id_tag_update(static_cast<ID *>(data->obedit->data), ID_RECALC_GEOMETRY);
+    WM_event_add_notifier(C, NC_GEOM | ND_DATA, data->obedit->data);
+    return;
+  }
+  for (int i = 0; i < data->objects.size(); i++) {
+    Object *ob = data->objects[i];
+    float end[4][4];
+    mul_m4_m4m4(end, delta, data->object_start[i].ptr());
+    BKE_object_apply_mat4(ob, end, true, true);
+    DEG_id_tag_update(&ob->id, ID_RECALC_TRANSFORM);
+    WM_event_add_notifier(C, NC_OBJECT | ND_TRANSFORM, ob);
+  }
+}
+
+/**
+ * Handle grab (direct mode): move along, rotate around or scale along one axis, following the
+ * controller location relative to the handle center.
+ */
+static void wm_xr_transform_apply_handle(bContext *C,
+                                         wmOperator *op,
+                                         XrTransformData *data,
+                                         const wmXrActionData *actiondata,
+                                         const bool snap,
+                                         const bool precision)
+{
+  const int type = data->handle / 3;
+  const float *axis = data->handle_axis;
+  const float *center = data->handle_center;
+  float loc[3];
+  copy_v3_v3(loc, actiondata->controller_loc);
+  if (precision) {
+    interp_v3_v3v3(loc, data->handle_loc_start, loc, tools_precision_factor);
+  }
+
+  float delta[4][4];
+  unit_m4(delta);
+  switch (eXrHandleType(type)) {
+    case XR_HANDLE_MOVE: {
+      float d[3];
+      sub_v3_v3v3(d, loc, data->handle_loc_start);
+      float dist = dot_v3v3(d, axis);
+      if (snap) {
+        dist = wm_xr_transform_snap(dist, RNA_float_get(op->ptr, "snap_location"));
+      }
+      mul_v3_v3fl(delta[3], axis, dist);
+      break;
+    }
+    case XR_HANDLE_ROTATE: {
+      float v0[3], v1[3];
+      sub_v3_v3v3(v0, data->handle_loc_start, center);
+      sub_v3_v3v3(v1, loc, center);
+      madd_v3_v3fl(v0, axis, -dot_v3v3(v0, axis));
+      madd_v3_v3fl(v1, axis, -dot_v3v3(v1, axis));
+      if (normalize_v3(v0) < 1e-6f || normalize_v3(v1) < 1e-6f) {
+        break;
+      }
+      float cross[3];
+      cross_v3_v3v3(cross, v0, v1);
+      float angle = atan2f(dot_v3v3(cross, axis), dot_v3v3(v0, v1));
+      if (snap) {
+        angle = wm_xr_transform_snap(angle, RNA_float_get(op->ptr, "snap_rotation"));
+      }
+      float rot[3][3], rot4[4][4], tmp[4][4], pivot[4][4], pivot_inv[4][4];
+      axis_angle_normalized_to_mat3(rot, axis, angle);
+      copy_m4_m3(rot4, rot);
+      unit_m4(pivot);
+      copy_v3_v3(pivot[3], center);
+      invert_m4_m4(pivot_inv, pivot);
+      mul_m4_m4m4(tmp, rot4, pivot_inv);
+      mul_m4_m4m4(delta, pivot, tmp);
+      break;
+    }
+    case XR_HANDLE_SCALE: {
+      float d0[3], d1[3];
+      sub_v3_v3v3(d0, data->handle_loc_start, center);
+      sub_v3_v3v3(d1, loc, center);
+      const float p0 = dot_v3v3(d0, axis);
+      const float p1 = dot_v3v3(d1, axis);
+      if (fabsf(p0) < 1e-6f) {
+        break;
+      }
+      float fac = p1 / p0;
+      if (snap) {
+        fac = wm_xr_transform_snap(fac, RNA_float_get(op->ptr, "snap_scale"));
+      }
+      /* Scale along the axis around the center: I + (fac - 1) * axis * axis^T. */
+      float scale[4][4], tmp[4][4], pivot[4][4], pivot_inv[4][4];
+      unit_m4(scale);
+      for (int i = 0; i < 3; i++) {
+        for (int j = 0; j < 3; j++) {
+          scale[i][j] += (fac - 1.0f) * axis[i] * axis[j];
+        }
+      }
+      unit_m4(pivot);
+      copy_v3_v3(pivot[3], center);
+      invert_m4_m4(pivot_inv, pivot);
+      mul_m4_m4m4(tmp, scale, pivot_inv);
+      mul_m4_m4m4(delta, pivot, tmp);
+      break;
+    }
+  }
+  wm_xr_transform_apply_delta(C, data, delta);
+}
+
 static void wm_xr_transform_apply(bContext *C,
                                   wmOperator *op,
                                   XrTransformData *data,
@@ -821,6 +957,12 @@ static void wm_xr_transform_apply(bContext *C,
 {
   wmXrSessionState *state = wm_xr_tools_state_get(C);
   const int modifier = state ? wm_xr_tools_modifier_get(state) : 0;
+
+  if (data->handle != -1) {
+    const bool snap = (state ? state->tools.snap : false) != ((modifier & KM_CTRL) != 0);
+    wm_xr_transform_apply_handle(C, op, data, actiondata, snap, (modifier & KM_SHIFT) != 0);
+    return;
+  }
 
   float frame[4][4];
   wm_xr_transform_frame_get(actiondata, frame);
@@ -913,8 +1055,31 @@ static wmOperatorStatus wm_xr_transform_grab_invoke(bContext *C,
     return OPERATOR_PASS_THROUGH;
   }
   const wmXrActionData *actiondata = static_cast<const wmXrActionData *>(event->customdata);
+  wmXrSessionState *state = wm_xr_tools_state_get(C);
+
+  /* Direct mode: grab what the controller points at or touches, select it first if needed. */
+  int handle = -1;
+  if (state && state->tools.mode == XR_TOOL_MODE_DIRECT) {
+    const bool toggle = (wm_xr_tools_modifier_get(state) & KM_SHIFT) != 0;
+    const int hover = wm_xr_direct_grab_select(C, state, actiondata->user_path, toggle);
+    if (hover == XR_HOVER_NONE) {
+      return OPERATOR_PASS_THROUGH;
+    }
+    if (hover == XR_HOVER_HANDLE) {
+      const wmXrController *controller = static_cast<const wmXrController *>(BLI_findstring(
+          &state->controllers, actiondata->user_path, offsetof(wmXrController, subaction_path)));
+      handle = controller ? controller->hover.handle : -1;
+    }
+  }
 
   XrTransformData *data = MEM_new<XrTransformData>(__func__);
+  if (handle != -1) {
+    const wmXrDirectHandles &handles = state->tools.handles;
+    data->handle = handle;
+    copy_v3_v3(data->handle_center, handles.center);
+    copy_v3_v3(data->handle_axis, handles.axes[handle % 3]);
+    copy_v3_v3(data->handle_loc_start, actiondata->controller_loc);
+  }
   if (!wm_xr_transform_data_init(C, data)) {
     MEM_delete(data);
     return OPERATOR_PASS_THROUGH;
@@ -1338,6 +1503,18 @@ static void wm_xr_tools_command_exec(bContext *C,
       });
       break;
     }
+    case XR_UI_COMMAND_SELECT_MODE_VERT:
+    case XR_UI_COMMAND_SELECT_MODE_EDGE:
+    case XR_UI_COMMAND_SELECT_MODE_FACE:
+      if (obedit && obedit->type == OB_MESH) {
+        const char *type = (command == XR_UI_COMMAND_SELECT_MODE_VERT) ? "VERT" :
+                           (command == XR_UI_COMMAND_SELECT_MODE_EDGE) ? "EDGE" :
+                                                                         "FACE";
+        wm_xr_tools_operator_call(C, "MESH_OT_select_mode", [&](PointerRNA &ptr) {
+          RNA_enum_set_identifier(C, &ptr, "type", type);
+        });
+      }
+      break;
     case XR_UI_COMMAND_TOOL_WINDOW_OPEN:
       if (wmXrSessionState *state = wm_xr_tools_state_get(C)) {
         wm_xr_tool_window_open(C, state);
@@ -1421,6 +1598,7 @@ void wm_xr_tools_operatortypes_register()
   WM_operatortype_append(WM_OT_xr_select_raycast);
   WM_operatortype_append(WM_OT_xr_transform_grab);
   WM_operatortype_append(WM_OT_xr_ui_command);
+  wm_xr_direct_operatortypes_register();
 }
 
 }  // namespace blender

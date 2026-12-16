@@ -1250,6 +1250,8 @@ enum eXrUiRadialMenu {
   /** Tools of the toolbar for the current mode (opened with the left hand). */
   XR_UI_RADIAL_MENU_TOOLS,
   XR_UI_RADIAL_MENU_MODES,
+  /** Tools for the other hand in the direct mode (opened with the left hand). */
+  XR_UI_RADIAL_MENU_HAND_TOOLS,
 };
 
 /** Button IDs of the radial and wrist menus that are not an #eXrUiCommand. */
@@ -1266,6 +1268,9 @@ enum eXrUiMenuItem {
   XR_UI_MENU_ITEM_TOOL_WINDOW,
   XR_UI_MENU_ITEM_SUBMENU_TOOLS,
   XR_UI_MENU_ITEM_SUBMENU_MODES,
+  XR_UI_MENU_ITEM_SUBMENU_HAND_TOOLS,
+  /** Hand tool (#eXrHandTool) for the other hand: the tool is added to this. */
+  XR_UI_MENU_ITEM_HAND_TOOL = 180,
   /** Constraint axes: the bit mask is added to this. */
   XR_UI_MENU_ITEM_AXES = 200,
   /** Shortcut sent to the VR Tool View: the index into #radial_shortcuts is added to this. */
@@ -1374,10 +1379,10 @@ static const char *wm_xr_ui_active_tool_idname(const wmXrSessionState *state)
 static const char *wm_xr_ui_tool_mode_label(const int mode)
 {
   switch (eXrToolMode(mode)) {
+    case XR_TOOL_MODE_DIRECT:
+      return "Tool: Direct";
     case XR_TOOL_MODE_BLENDER:
       return "Tool: Blender";
-    case XR_TOOL_MODE_SELECT:
-      return "Tool: Select";
     case XR_TOOL_MODE_TELEPORT:
       return "Tool: Teleport";
   }
@@ -1443,7 +1448,12 @@ static void wm_xr_ui_radial_build(wmXrSessionState *state)
     case XR_UI_RADIAL_MENU_ROOT:
       STRNCPY(radial.title, "VR Tools");
       add(XR_UI_MENU_ITEM_SUBMENU_ADD, "Add...");
-      add(XR_UI_MENU_ITEM_SUBMENU_TOOLS, "Tools...");
+      if (tools.mode == XR_TOOL_MODE_DIRECT) {
+        add(XR_UI_MENU_ITEM_SUBMENU_HAND_TOOLS, "Hand Tools...");
+      }
+      else {
+        add(XR_UI_MENU_ITEM_SUBMENU_TOOLS, "Tools...");
+      }
       add(XR_UI_MENU_ITEM_TOOL_MODE, wm_xr_ui_tool_mode_label(tools.mode));
       add(XR_UI_MENU_ITEM_SUBMENU_KEYS, "Keys...");
       add(XR_UI_MENU_ITEM_TOOL_WINDOW,
@@ -1535,6 +1545,24 @@ static void wm_xr_ui_radial_build(wmXrSessionState *state)
       }
       add(XR_UI_MENU_ITEM_BACK, "Back");
       break;
+    case XR_UI_RADIAL_MENU_HAND_TOOLS: {
+      /* The tool goes to the other hand: the left hand chooses, the right hand works. */
+      const int hand = 1 - wm_xr_direct_hand_index(ui.radial_path);
+      STRNCPY(radial.title, hand == 1 ? "Right Hand" : "Left Hand");
+      for (int tool = 0; tool < XR_HAND_TOOL_COUNT; tool++) {
+        add(XR_UI_MENU_ITEM_HAND_TOOL + tool,
+            wm_xr_direct_hand_tool_label(tool),
+            tools.hand_tool[hand] == tool);
+      }
+      if (tools.ctx_mode == CTX_MODE_EDIT_MESH) {
+        add(XR_UI_COMMAND_SELECT_MODE_VERT, "Vertex");
+        add(XR_UI_COMMAND_SELECT_MODE_EDGE, "Edge");
+        add(XR_UI_COMMAND_SELECT_MODE_FACE, "Face");
+      }
+      add(XR_UI_MENU_ITEM_SUBMENU_MODES, "Mode...");
+      add(XR_UI_MENU_ITEM_SUBMENU_TOOLS, "Blender Tools...");
+      break;
+    }
   }
   wm_xr_ui_surface_radial_layout(radial);
 }
@@ -1559,8 +1587,9 @@ static void wm_xr_ui_radial_open(wmXrSessionState *state, const wmXrController &
 {
   wmXrUiPanelState &ui = state->ui_panel;
   /* Left hand: tools of the toolbar, right hand: everything else (both reach all menus). */
-  ui.radial_menu = STREQ(controller.subaction_path, "/user/hand/left") ? XR_UI_RADIAL_MENU_TOOLS :
-                                                                          XR_UI_RADIAL_MENU_ROOT;
+  ui.radial_menu = !STREQ(controller.subaction_path, "/user/hand/left") ? XR_UI_RADIAL_MENU_ROOT :
+                   (state->tools.mode == XR_TOOL_MODE_DIRECT) ? XR_UI_RADIAL_MENU_HAND_TOOLS :
+                                                                XR_UI_RADIAL_MENU_TOOLS;
   ui.radial_page = 0;
   ui.radial_stick_button = -1;
   wm_xr_ui_radial_build(state);
@@ -1630,6 +1659,13 @@ static bool wm_xr_ui_menu_item_exec(wmXrSessionState *state,
     tools.constraint_axes = id - XR_UI_MENU_ITEM_AXES;
     return true;
   }
+  if (id >= XR_UI_MENU_ITEM_HAND_TOOL) {
+    const int tool = id - XR_UI_MENU_ITEM_HAND_TOOL;
+    if (tool < XR_HAND_TOOL_COUNT) {
+      tools.hand_tool[1 - wm_xr_direct_hand_index(ui.radial_path)] = tool;
+    }
+    return false;
+  }
   switch (eXrUiMenuItem(id)) {
     case XR_UI_MENU_ITEM_SUBMENU_ADD:
       ui.radial_menu = XR_UI_RADIAL_MENU_ADD;
@@ -1639,8 +1675,9 @@ static bool wm_xr_ui_menu_item_exec(wmXrSessionState *state,
       ui.radial_menu = XR_UI_RADIAL_MENU_CONSTRAINT;
       return true;
     case XR_UI_MENU_ITEM_BACK:
-      ui.radial_menu = (ui.radial_menu == XR_UI_RADIAL_MENU_MODES) ? XR_UI_RADIAL_MENU_TOOLS :
-                                                                      XR_UI_RADIAL_MENU_ROOT;
+      ui.radial_menu = (ui.radial_menu != XR_UI_RADIAL_MENU_MODES) ? XR_UI_RADIAL_MENU_ROOT :
+                       (tools.mode == XR_TOOL_MODE_DIRECT)         ? XR_UI_RADIAL_MENU_HAND_TOOLS :
+                                                                     XR_UI_RADIAL_MENU_TOOLS;
       ui.radial_page = 0;
       return true;
     case XR_UI_MENU_ITEM_MORE:
@@ -1658,15 +1695,19 @@ static bool wm_xr_ui_menu_item_exec(wmXrSessionState *state,
       ui.radial_menu = XR_UI_RADIAL_MENU_MODES;
       ui.radial_page = 0;
       return true;
+    case XR_UI_MENU_ITEM_SUBMENU_HAND_TOOLS:
+      ui.radial_menu = XR_UI_RADIAL_MENU_HAND_TOOLS;
+      ui.radial_page = 0;
+      return true;
     case XR_UI_MENU_ITEM_SUBMENU_KEYS:
       ui.radial_menu = XR_UI_RADIAL_MENU_KEYS;
       ui.radial_page = 0;
       return true;
     case XR_UI_MENU_ITEM_TOOL_MODE:
-      /* Blender tools, select, teleport. */
-      tools.mode = (tools.mode == XR_TOOL_MODE_BLENDER) ? XR_TOOL_MODE_SELECT :
-                   (tools.mode == XR_TOOL_MODE_SELECT)  ? XR_TOOL_MODE_TELEPORT :
-                                                          XR_TOOL_MODE_BLENDER;
+      /* Direct, Blender tools (fallback), teleport. */
+      tools.mode = (tools.mode == XR_TOOL_MODE_DIRECT)  ? XR_TOOL_MODE_BLENDER :
+                   (tools.mode == XR_TOOL_MODE_BLENDER) ? XR_TOOL_MODE_TELEPORT :
+                                                          XR_TOOL_MODE_DIRECT;
       return false;
     case XR_UI_MENU_ITEM_TOOL_WINDOW: {
       wmWindow *win = state->tool_window.win;
@@ -1697,6 +1738,7 @@ static bool wm_xr_ui_menu_item_exec(wmXrSessionState *state,
     case XR_UI_MENU_ITEM_AXES:
     case XR_UI_MENU_ITEM_KEY:
     case XR_UI_MENU_ITEM_TOOL:
+    case XR_UI_MENU_ITEM_HAND_TOOL:
       /* Handled above. */
       break;
   }

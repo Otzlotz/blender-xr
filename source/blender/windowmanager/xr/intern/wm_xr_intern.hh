@@ -311,6 +311,9 @@ enum eXrUiCommand {
   XR_UI_COMMAND_MODE_VERTEX_PAINT,
   XR_UI_COMMAND_MODE_WEIGHT_PAINT,
   XR_UI_COMMAND_MODE_TEXTURE_PAINT,
+  XR_UI_COMMAND_SELECT_MODE_VERT,
+  XR_UI_COMMAND_SELECT_MODE_EDGE,
+  XR_UI_COMMAND_SELECT_MODE_FACE,
   /** Activate a tool of the toolbar: the index into the VR tool list is added to this. */
   XR_UI_COMMAND_TOOL_SET_FIRST = 1000,
 };
@@ -320,14 +323,85 @@ enum eXrUiCommand {
 
 enum eXrToolMode {
   /**
-   * Trigger and B/Y are the mouse buttons of a 3D viewport whose view follows the controller ray,
-   * so the active Blender tool and all shortcuts work in VR (see `wm_xr_tool_window.cc`).
+   * Direct editing in the scene (default): the controllers point at or touch objects (mesh
+   * elements in edit mode), the trigger uses the tool in the hand (#eXrHandTool), the grip grabs,
+   * handles at the selection move, rotate and scale it (see `wm_xr_direct.cc`).
    */
-  XR_TOOL_MODE_BLENDER = 0,
-  /** Trigger selects objects (or mesh elements in edit mode). */
-  XR_TOOL_MODE_SELECT = 1,
+  XR_TOOL_MODE_DIRECT = 0,
+  /**
+   * Fallback for everything else: trigger and B/Y are the mouse buttons of a 3D viewport whose
+   * view follows the controller ray, so the active Blender tool and all shortcuts work in VR (see
+   * `wm_xr_tool_window.cc`).
+   */
+  XR_TOOL_MODE_BLENDER = 1,
   /** Trigger teleports. */
   XR_TOOL_MODE_TELEPORT = 2,
+};
+
+/** Tool held in a hand in #XR_TOOL_MODE_DIRECT, used with the trigger. */
+enum eXrHandTool {
+  /** Select by pointing or touching (tap), grab with the grip. */
+  XR_HAND_TOOL_HAND = 0,
+  /** Select everything inside a sphere at the tip while the trigger is held. */
+  XR_HAND_TOOL_BRUSH,
+  /** Chisel: loop cut at the edge it touches, the stick sets the number of cuts. */
+  XR_HAND_TOOL_CHISEL,
+  /** Puller: extrude the face it touches by pulling it out. */
+  XR_HAND_TOOL_PULL,
+  /** Plane: bevel the edge it touches, the distance moved sets the width. */
+  XR_HAND_TOOL_PLANE,
+  /** Stamp: inset the face it touches, the distance moved sets the thickness. */
+  XR_HAND_TOOL_STAMP,
+};
+#define XR_HAND_TOOL_COUNT 6
+
+/** What a controller points at or touches in #XR_TOOL_MODE_DIRECT. */
+enum eXrHoverType {
+  XR_HOVER_NONE = 0,
+  XR_HOVER_OBJECT,
+  XR_HOVER_VERT,
+  XR_HOVER_EDGE,
+  XR_HOVER_FACE,
+  /** A transform handle of the selection, see #wmXrDirectHandles. */
+  XR_HOVER_HANDLE,
+};
+
+/** Handles at the selection: for each axis an arrow (move), a ring (rotate) and a cube (scale). */
+enum eXrHandleType {
+  XR_HANDLE_MOVE = 0,
+  XR_HANDLE_ROTATE = 1,
+  XR_HANDLE_SCALE = 2,
+};
+
+#define XR_HOVER_POINTS_MAX 32
+
+/** Hover state of a controller, recomputed on every update (only locations, no pointers). */
+struct wmXrHover {
+  /** #eXrHoverType. */
+  int type;
+  /** Found by touching with the tip of the controller (otherwise with the ray). */
+  bool by_touch;
+  /** Element is selected already. */
+  bool is_selected;
+  /** Handle: `type * 3 + axis` (#eXrHandleType). */
+  int handle;
+  /** Hit location (world space). */
+  float location[3];
+  /** Outline for drawing (world space): a loop for faces and objects, a segment for edges. */
+  float points[XR_HOVER_POINTS_MAX][3];
+  int points_len;
+  /** Draw the outline as separate segments (pairs of points) instead of a loop. */
+  bool points_are_segments;
+};
+
+/** Transform handles at the selection in #XR_TOOL_MODE_DIRECT. */
+struct wmXrDirectHandles {
+  bool visible;
+  float center[3];
+  /** Unit axes (global or local, see #wmXrToolsState::constraint_local). */
+  float axes[3][3];
+  /** Size in world units. */
+  float size;
 };
 
 /** Settings of the VR tools (selection, transform), changed with the radial menu. */
@@ -342,6 +416,19 @@ struct wmXrToolsState {
   bool snap;
   /** Object mode of the context (#eContextObjectMode) at the last update, for the tool menu. */
   int ctx_mode;
+
+  /** #XR_TOOL_MODE_DIRECT: tool held by the left and right hand (#eXrHandTool). */
+  int hand_tool[2];
+  /** Radius of the selection brush in real meters. */
+  float brush_radius;
+  wmXrDirectHandles handles;
+  /** Preview lines of a running hand tool (world space pairs), e.g. the bevel width. */
+  float preview_lines[64][2][3];
+  int preview_lines_len;
+  /** Preview of the loop cut of the chisel (`EditMesh_PreSelEdgeRing`), object space. */
+  void *preview_edgering;
+  float preview_edgering_mat[4][4];
+  bool preview_edgering_visible;
 
   /**
    * Commands from VR-only buttons (radial and wrist menu) that need a context, e.g. undo or adding
@@ -582,6 +669,10 @@ struct wmXrController {
 
   /** The aim ray hits a selected object (or the edited object), grabbing transforms it. */
   bool tool_grab_hit;
+  /** What the controller points at or touches (#XR_TOOL_MODE_DIRECT). */
+  wmXrHover hover;
+  /** Tip of the controller (or of the tool it holds), world space. */
+  float tip[3];
   /** Last value of the trigger (VR UI click action), 0 if unknown. */
   float trigger_value;
   /** Thumbstick (or trackpad) position, -1..1 (VR UI radial stick action). */
@@ -761,6 +852,25 @@ void wm_xr_tools_update(bContext *C, wmXrSessionState *state);
  * trigger either selects or teleports, and the grip either transforms the object the ray points
  * at or navigates.
  */
+/* `wm_xr_direct.cc` */
+
+void wm_xr_direct_update(bContext *C, wmXrSessionState *state);
+void wm_xr_direct_draw(const bContext *C, wmXrSessionState *state);
+void wm_xr_direct_free(wmXrSessionState *state);
+/** Index of the hand (0: left, 1: right) of a controller sub-action path. */
+int wm_xr_direct_hand_index(const char *subaction_path);
+const char *wm_xr_direct_hand_tool_label(int tool);
+/**
+ * Select what the controller points at or touches, before grabbing it (#XR_TOOL_MODE_DIRECT).
+ *
+eturn The hover type that was found.
+ */
+int wm_xr_direct_grab_select(bContext *C,
+                             wmXrSessionState *state,
+                             const char *subaction_path,
+                             bool toggle);
+void wm_xr_direct_operatortypes_register();
+
 bool wm_xr_tools_action_is_allowed(const wmXrSessionState *state,
                                    const wmXrAction *action,
                                    const wmXrController *controller);
