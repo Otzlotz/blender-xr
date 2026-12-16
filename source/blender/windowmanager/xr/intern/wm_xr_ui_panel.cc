@@ -126,6 +126,7 @@ static const char *ui_context_ot_idname = "WM_OT_xr_ui_context";
 static const char *ui_grab_ot_idname = "WM_OT_xr_ui_grab";
 static const char *ui_scroll_ot_idname = "WM_OT_xr_ui_scroll";
 static const char *ui_radial_ot_idname = "WM_OT_xr_ui_radial";
+static const char *ui_radial_stick_ot_idname = "WM_OT_xr_ui_radial_stick";
 
 enum eXrUiScrollDirection {
   XR_UI_SCROLL_UP = 0,
@@ -327,6 +328,7 @@ void wm_xr_ui_panel_free(wmXrSessionState *state)
   ui = wmXrUiPanelState{};
   ui.keyboard_panel = -1;
   ui.info_panel = -1;
+  ui.radial_stick_button = -1;
 }
 
 /**
@@ -1245,6 +1247,11 @@ enum eXrUiRadialMenu {
   XR_UI_RADIAL_MENU_ADD,
   XR_UI_RADIAL_MENU_CONSTRAINT,
   XR_UI_RADIAL_MENU_KEYS,
+  /** Tools of the toolbar for the current mode (opened with the left hand). */
+  XR_UI_RADIAL_MENU_TOOLS,
+  XR_UI_RADIAL_MENU_MODES,
+  /** Tools for the other hand in the direct mode (opened with the left hand). */
+  XR_UI_RADIAL_MENU_HAND_TOOLS,
 };
 
 /** Button IDs of the radial and wrist menus that are not an #eXrUiCommand. */
@@ -1259,10 +1266,17 @@ enum eXrUiMenuItem {
   XR_UI_MENU_ITEM_WINDOWS,
   XR_UI_MENU_ITEM_SUBMENU_KEYS,
   XR_UI_MENU_ITEM_TOOL_WINDOW,
+  XR_UI_MENU_ITEM_SUBMENU_TOOLS,
+  XR_UI_MENU_ITEM_SUBMENU_MODES,
+  XR_UI_MENU_ITEM_SUBMENU_HAND_TOOLS,
+  /** Hand tool (#eXrHandTool) for the other hand: the tool is added to this. */
+  XR_UI_MENU_ITEM_HAND_TOOL = 180,
   /** Constraint axes: the bit mask is added to this. */
   XR_UI_MENU_ITEM_AXES = 200,
   /** Shortcut sent to the VR Tool View: the index into #radial_shortcuts is added to this. */
   XR_UI_MENU_ITEM_KEY = 300,
+  /** Toolbar tool: the index into the mode's tool list is added to this. */
+  XR_UI_MENU_ITEM_TOOL = 400,
 };
 
 /**
@@ -1302,18 +1316,73 @@ static const XrUiShortcut radial_shortcuts[] = {
     {"Hide H", EVT_HKEY, 0},
     {"Reveal Alt H", EVT_HKEY, KM_ALT},
     {"Fill F", EVT_FKEY, 0},
+    /* Menus and object operations. */
+    {"Toolbar Shift Space", EVT_SPACEKEY, KM_SHIFT},
+    {"Snap Shift S", EVT_SKEY, KM_SHIFT},
+    {"Pivot .", EVT_PERIODKEY, 0},
+    {"Shading Z", EVT_ZKEY, 0},
+    {"Apply Ctrl A", EVT_AKEY, KM_CTRL},
+    {"Join Ctrl J", EVT_JKEY, KM_CTRL},
+    {"Separate P", EVT_PKEY, 0},
+    {"Mirror Ctrl M", EVT_MKEY, KM_CTRL},
 };
 static constexpr int radial_shortcuts_per_page = 8;
 static constexpr int radial_shortcuts_pages = int(ARRAY_SIZE(radial_shortcuts)) /
                                               radial_shortcuts_per_page;
 
+/** Tools per page of the "Tools" radial menu (plus "Mode...", "More..." and "Back"). */
+static constexpr int radial_tools_per_page = 6;
+
+/** Modes of the "Mode" radial menu. */
+static const struct {
+  int command;
+  int ctx_mode;
+  const char *label;
+} radial_modes[] = {
+    {XR_UI_COMMAND_MODE_OBJECT, CTX_MODE_OBJECT, "Object"},
+    {XR_UI_COMMAND_MODE_EDIT, CTX_MODE_EDIT_MESH, "Edit"},
+    {XR_UI_COMMAND_MODE_SCULPT, CTX_MODE_SCULPT, "Sculpt"},
+    {XR_UI_COMMAND_MODE_VERTEX_PAINT, CTX_MODE_PAINT_VERTEX, "Vertex Paint"},
+    {XR_UI_COMMAND_MODE_WEIGHT_PAINT, CTX_MODE_PAINT_WEIGHT, "Weight Paint"},
+    {XR_UI_COMMAND_MODE_TEXTURE_PAINT, CTX_MODE_PAINT_TEXTURE, "Texture Paint"},
+};
+
+static int wm_xr_ui_radial_tools_pages(const wmXrSessionState *state)
+{
+  const int count = wm_xr_tools_toolbar_count(state->tools.ctx_mode);
+  return max_ii(1, (count + radial_tools_per_page - 1) / radial_tools_per_page);
+}
+
+/** Identifier of the active tool of the VR Tool View (shares the workspace), null if unknown. */
+static const char *wm_xr_ui_active_tool_idname(const wmXrSessionState *state)
+{
+  wmWindow *win = state->tool_window.win;
+  if (!win) {
+    return nullptr;
+  }
+  const wmWindowManager *wm = G_MAIN ? G_MAIN->wm.first() : nullptr;
+  if (!wm || !wm_xr_ui_panel_window_is_valid(wm, win)) {
+    return nullptr;
+  }
+  WorkSpace *workspace = WM_window_get_active_workspace(win);
+  if (!workspace) {
+    return nullptr;
+  }
+  for (const bToolRef &tref : workspace->tools) {
+    if (tref.space_type == SPACE_VIEW3D && tref.mode == state->tools.ctx_mode) {
+      return tref.idname;
+    }
+  }
+  return nullptr;
+}
+
 static const char *wm_xr_ui_tool_mode_label(const int mode)
 {
   switch (eXrToolMode(mode)) {
+    case XR_TOOL_MODE_DIRECT:
+      return "Tool: Direct";
     case XR_TOOL_MODE_BLENDER:
       return "Tool: Blender";
-    case XR_TOOL_MODE_SELECT:
-      return "Tool: Select";
     case XR_TOOL_MODE_TELEPORT:
       return "Tool: Teleport";
   }
@@ -1379,6 +1448,12 @@ static void wm_xr_ui_radial_build(wmXrSessionState *state)
     case XR_UI_RADIAL_MENU_ROOT:
       STRNCPY(radial.title, "VR Tools");
       add(XR_UI_MENU_ITEM_SUBMENU_ADD, "Add...");
+      if (tools.mode == XR_TOOL_MODE_DIRECT) {
+        add(XR_UI_MENU_ITEM_SUBMENU_HAND_TOOLS, "Hand Tools...");
+      }
+      else {
+        add(XR_UI_MENU_ITEM_SUBMENU_TOOLS, "Tools...");
+      }
       add(XR_UI_MENU_ITEM_TOOL_MODE, wm_xr_ui_tool_mode_label(tools.mode));
       add(XR_UI_MENU_ITEM_SUBMENU_KEYS, "Keys...");
       add(XR_UI_MENU_ITEM_TOOL_WINDOW,
@@ -1438,6 +1513,56 @@ static void wm_xr_ui_radial_build(wmXrSessionState *state)
       add(XR_UI_MENU_ITEM_BACK, "Back");
       break;
     }
+    case XR_UI_RADIAL_MENU_TOOLS: {
+      const int pages = wm_xr_ui_radial_tools_pages(state);
+      const int page = ui.radial_page % pages;
+      if (pages > 1) {
+        SNPRINTF(radial.title, "Tools %d/%d", page + 1, pages);
+      }
+      else {
+        STRNCPY(radial.title, "Tools");
+      }
+      const char *active = wm_xr_ui_active_tool_idname(state);
+      for (int i = 0; i < radial_tools_per_page; i++) {
+        const int index = page * radial_tools_per_page + i;
+        const char *idname, *label;
+        if (wm_xr_tools_toolbar_get(tools.ctx_mode, index, &idname, &label) == -1) {
+          break;
+        }
+        add(XR_UI_MENU_ITEM_TOOL + index, label, active && STREQ(active, idname));
+      }
+      add(XR_UI_MENU_ITEM_SUBMENU_MODES, "Mode...");
+      if (pages > 1) {
+        add(XR_UI_MENU_ITEM_MORE, "More...");
+      }
+      add(XR_UI_MENU_ITEM_BACK, "Back");
+      break;
+    }
+    case XR_UI_RADIAL_MENU_MODES:
+      STRNCPY(radial.title, "Mode");
+      for (const auto &mode : radial_modes) {
+        add(mode.command, mode.label, tools.ctx_mode == mode.ctx_mode);
+      }
+      add(XR_UI_MENU_ITEM_BACK, "Back");
+      break;
+    case XR_UI_RADIAL_MENU_HAND_TOOLS: {
+      /* The tool goes to the other hand: the left hand chooses, the right hand works. */
+      const int hand = 1 - wm_xr_direct_hand_index(ui.radial_path);
+      STRNCPY(radial.title, hand == 1 ? "Right Hand" : "Left Hand");
+      for (int tool = 0; tool < XR_HAND_TOOL_COUNT; tool++) {
+        add(XR_UI_MENU_ITEM_HAND_TOOL + tool,
+            wm_xr_direct_hand_tool_label(tool),
+            tools.hand_tool[hand] == tool);
+      }
+      if (tools.ctx_mode == CTX_MODE_EDIT_MESH) {
+        add(XR_UI_COMMAND_SELECT_MODE_VERT, "Vertex");
+        add(XR_UI_COMMAND_SELECT_MODE_EDGE, "Edge");
+        add(XR_UI_COMMAND_SELECT_MODE_FACE, "Face");
+      }
+      add(XR_UI_MENU_ITEM_SUBMENU_MODES, "Mode...");
+      add(XR_UI_MENU_ITEM_SUBMENU_TOOLS, "Blender Tools...");
+      break;
+    }
   }
   wm_xr_ui_surface_radial_layout(radial);
 }
@@ -1448,6 +1573,7 @@ static void wm_xr_ui_radial_close(wmXrSessionState *state)
   ui.radial.is_visible = false;
   ui.radial_path[0] = '\0';
   ui.radial_held = false;
+  ui.radial_stick_button = -1;
   ui.radial_menu = XR_UI_RADIAL_MENU_ROOT;
   ui.radial_page = 0;
   for (wmXrController &controller : state->controllers) {
@@ -1460,8 +1586,12 @@ static void wm_xr_ui_radial_close(wmXrSessionState *state)
 static void wm_xr_ui_radial_open(wmXrSessionState *state, const wmXrController &controller)
 {
   wmXrUiPanelState &ui = state->ui_panel;
-  ui.radial_menu = XR_UI_RADIAL_MENU_ROOT;
+  /* Left hand: tools of the toolbar, right hand: everything else (both reach all menus). */
+  ui.radial_menu = !STREQ(controller.subaction_path, "/user/hand/left") ? XR_UI_RADIAL_MENU_ROOT :
+                   (state->tools.mode == XR_TOOL_MODE_DIRECT) ? XR_UI_RADIAL_MENU_HAND_TOOLS :
+                                                                XR_UI_RADIAL_MENU_TOOLS;
   ui.radial_page = 0;
+  ui.radial_stick_button = -1;
   wm_xr_ui_radial_build(state);
 
   /* In front of the controller, facing the viewer. */
@@ -1498,6 +1628,19 @@ static bool wm_xr_ui_menu_item_exec(wmXrSessionState *state,
     wm_xr_tools_command_add(state, id, location_base ? location : nullptr);
     return false;
   }
+  if (id >= XR_UI_MENU_ITEM_TOOL) {
+    const char *idname, *label;
+    const int tool = wm_xr_tools_toolbar_get(
+        tools.ctx_mode, id - XR_UI_MENU_ITEM_TOOL, &idname, &label);
+    if (tool != -1) {
+      wm_xr_tools_command_add(state, XR_UI_COMMAND_TOOL_SET_FIRST + tool, nullptr);
+      if (tools.mode != XR_TOOL_MODE_BLENDER) {
+        /* Toolbar tools are used through the VR Tool View. */
+        tools.mode = XR_TOOL_MODE_BLENDER;
+      }
+    }
+    return false;
+  }
   if (id >= XR_UI_MENU_ITEM_KEY) {
     const int index = id - XR_UI_MENU_ITEM_KEY;
     if (index < int(ARRAY_SIZE(radial_shortcuts))) {
@@ -1516,6 +1659,13 @@ static bool wm_xr_ui_menu_item_exec(wmXrSessionState *state,
     tools.constraint_axes = id - XR_UI_MENU_ITEM_AXES;
     return true;
   }
+  if (id >= XR_UI_MENU_ITEM_HAND_TOOL) {
+    const int tool = id - XR_UI_MENU_ITEM_HAND_TOOL;
+    if (tool < XR_HAND_TOOL_COUNT) {
+      tools.hand_tool[1 - wm_xr_direct_hand_index(ui.radial_path)] = tool;
+    }
+    return false;
+  }
   switch (eXrUiMenuItem(id)) {
     case XR_UI_MENU_ITEM_SUBMENU_ADD:
       ui.radial_menu = XR_UI_RADIAL_MENU_ADD;
@@ -1525,22 +1675,39 @@ static bool wm_xr_ui_menu_item_exec(wmXrSessionState *state,
       ui.radial_menu = XR_UI_RADIAL_MENU_CONSTRAINT;
       return true;
     case XR_UI_MENU_ITEM_BACK:
-      ui.radial_menu = XR_UI_RADIAL_MENU_ROOT;
+      ui.radial_menu = (ui.radial_menu != XR_UI_RADIAL_MENU_MODES) ? XR_UI_RADIAL_MENU_ROOT :
+                       (tools.mode == XR_TOOL_MODE_DIRECT)         ? XR_UI_RADIAL_MENU_HAND_TOOLS :
+                                                                     XR_UI_RADIAL_MENU_TOOLS;
       ui.radial_page = 0;
       return true;
     case XR_UI_MENU_ITEM_MORE:
       ui.radial_page = (ui.radial_page + 1) %
-                       ((ui.radial_menu == XR_UI_RADIAL_MENU_KEYS) ? radial_shortcuts_pages : 2);
+                       ((ui.radial_menu == XR_UI_RADIAL_MENU_KEYS)  ? radial_shortcuts_pages :
+                        (ui.radial_menu == XR_UI_RADIAL_MENU_TOOLS) ? wm_xr_ui_radial_tools_pages(
+                                                                          state) :
+                                                                      2);
+      return true;
+    case XR_UI_MENU_ITEM_SUBMENU_TOOLS:
+      ui.radial_menu = XR_UI_RADIAL_MENU_TOOLS;
+      ui.radial_page = 0;
+      return true;
+    case XR_UI_MENU_ITEM_SUBMENU_MODES:
+      ui.radial_menu = XR_UI_RADIAL_MENU_MODES;
+      ui.radial_page = 0;
+      return true;
+    case XR_UI_MENU_ITEM_SUBMENU_HAND_TOOLS:
+      ui.radial_menu = XR_UI_RADIAL_MENU_HAND_TOOLS;
+      ui.radial_page = 0;
       return true;
     case XR_UI_MENU_ITEM_SUBMENU_KEYS:
       ui.radial_menu = XR_UI_RADIAL_MENU_KEYS;
       ui.radial_page = 0;
       return true;
     case XR_UI_MENU_ITEM_TOOL_MODE:
-      /* Blender tools, select, teleport. */
-      tools.mode = (tools.mode == XR_TOOL_MODE_BLENDER) ? XR_TOOL_MODE_SELECT :
-                   (tools.mode == XR_TOOL_MODE_SELECT)  ? XR_TOOL_MODE_TELEPORT :
-                                                          XR_TOOL_MODE_BLENDER;
+      /* Direct, Blender tools (fallback), teleport. */
+      tools.mode = (tools.mode == XR_TOOL_MODE_DIRECT)  ? XR_TOOL_MODE_BLENDER :
+                   (tools.mode == XR_TOOL_MODE_BLENDER) ? XR_TOOL_MODE_TELEPORT :
+                                                          XR_TOOL_MODE_DIRECT;
       return false;
     case XR_UI_MENU_ITEM_TOOL_WINDOW: {
       wmWindow *win = state->tool_window.win;
@@ -1569,6 +1736,10 @@ static bool wm_xr_ui_menu_item_exec(wmXrSessionState *state,
       ui.panels_hidden = !ui.panels_hidden;
       return true;
     case XR_UI_MENU_ITEM_AXES:
+    case XR_UI_MENU_ITEM_KEY:
+    case XR_UI_MENU_ITEM_TOOL:
+    case XR_UI_MENU_ITEM_HAND_TOOL:
+      /* Handled above. */
       break;
   }
   return false;
@@ -1618,8 +1789,16 @@ static void wm_xr_ui_radial_button(wmXrSessionState *state,
     }
     ui.radial_button_down = true;
     if (ui.radial.is_visible) {
-      /* Pressing again closes the menu. */
-      wm_xr_ui_radial_close(state);
+      if (ui.radial_stick_button != -1 && STREQ(controller.subaction_path, ui.radial_path)) {
+        /* Stick pushed towards an item and clicked: choose it. */
+        const int button = ui.radial_stick_button;
+        ui.radial_stick_button = -1;
+        wm_xr_ui_radial_activate(state, button);
+      }
+      else {
+        /* Pressing again closes the menu. */
+        wm_xr_ui_radial_close(state);
+      }
     }
     else if (controller.aim_active) {
       wm_xr_ui_radial_open(state, controller);
@@ -1637,16 +1816,64 @@ static void wm_xr_ui_radial_button(wmXrSessionState *state,
   }
   ui.radial_held = false;
 
-  /* Releasing selects the item the opening controller points at. */
+  /* Releasing selects the item chosen with the stick or the one the opening controller points
+   * at. */
   const wmXrController *opener = wm_xr_ui_panel_controller_find(state, ui.radial_path);
-  const int hovered = (opener && opener->ui_surface == &ui.radial) ? opener->ui_surface_button :
-                                                                     -1;
+  int hovered = (opener && opener->ui_surface == &ui.radial) ? opener->ui_surface_button : -1;
+  if (ui.radial_stick_button != -1) {
+    hovered = ui.radial_stick_button;
+    ui.radial_stick_button = -1;
+  }
   if (hovered != -1) {
     wm_xr_ui_radial_activate(state, hovered);
   }
   else if (BLI_time_now_seconds() - ui.radial_open_time > ui_radial_tap_time) {
     /* Held and released in the center: cancel. */
     wm_xr_ui_radial_close(state);
+  }
+}
+
+/** Stick deflection that selects a radial menu item, and below which the item is activated. */
+static constexpr float ui_radial_stick_select = 0.55f;
+static constexpr float ui_radial_stick_release = 0.2f;
+
+/**
+ * Radial menu with the thumbstick of the controller that opened it: pushing the stick towards an
+ * item selects it, letting the stick go back to the center activates it (like a marking menu).
+ * Clicking the stick or the trigger also activates the selected item.
+ */
+static void wm_xr_ui_radial_stick_update(wmXrSessionState *state)
+{
+  wmXrUiPanelState &ui = state->ui_panel;
+  if (!ui.radial.is_visible) {
+    ui.radial_stick_button = -1;
+    return;
+  }
+  const wmXrController *opener = wm_xr_ui_panel_controller_find(state, ui.radial_path);
+  if (!opener) {
+    return;
+  }
+  const float deflection = len_v2(opener->stick);
+  if (deflection >= ui_radial_stick_select) {
+    /* Same hit test as the ray, at the outer ring (with its hysteresis). */
+    const float center[2] = {ui.radial.size_px[0] * 0.5f, ui.radial.size_px[1] * 0.5f};
+    const float radius = min_ff(center[0], center[1]);
+    float dir[2];
+    normalize_v2_v2(dir, opener->stick);
+    const float xy[2] = {center[0] + dir[0] * radius * 0.9f, center[1] + dir[1] * radius * 0.9f};
+    const int button = wm_xr_ui_surface_button_at(ui.radial, xy);
+    if (button != -1) {
+      ui.radial_stick_button = button;
+    }
+  }
+  else if (deflection < ui_radial_stick_release && ui.radial_stick_button != -1) {
+    const int button = ui.radial_stick_button;
+    ui.radial_stick_button = -1;
+    wm_xr_ui_radial_activate(state, button);
+    return;
+  }
+  if (ui.radial_stick_button != -1) {
+    wm_xr_ui_surface_hover_set(ui.radial, ui.radial_stick_button);
   }
 }
 
@@ -2043,6 +2270,7 @@ void wm_xr_ui_panel_actions_update(const wmWindowManager *wm, wmXrSessionState *
     }
     wm_xr_ui_surface_hover_set(ui.radial, hover);
   }
+  wm_xr_ui_radial_stick_update(state);
 
   /* Move the cursor of each window to the controller that points at it. */
   for (int i = 0; i < XR_UI_PANELS_MAX; i++) {
@@ -2293,6 +2521,12 @@ static void wm_xr_ui_panel_scroll(wmXrSessionState *state,
   }
   const int dir = (direction == XR_UI_SCROLL_DOWN) ? -1 : 1;
 
+  if (state->ui_panel.radial.is_visible &&
+      STREQ(state->ui_panel.radial_path, controller.subaction_path))
+  {
+    /* The thumbstick chooses in the radial menu. */
+    return;
+  }
   if (val == KM_PRESS && controller.ui_ray_target == XR_UI_RAY_TARGET_NONE &&
       controller.ui_panel_scroll_dir == 0)
   {
@@ -2338,11 +2572,25 @@ bool wm_xr_ui_panel_action_handle(const wmWindowManager *wm,
   const bool is_grab = STREQ(idname, ui_grab_ot_idname);
   const bool is_scroll = STREQ(idname, ui_scroll_ot_idname);
   const bool is_radial = STREQ(idname, ui_radial_ot_idname);
-  if (!(is_click || is_context || is_grab || is_scroll || is_radial)) {
+  const bool is_stick = STREQ(idname, ui_radial_stick_ot_idname);
+  if (!(is_click || is_context || is_grab || is_scroll || is_radial || is_stick)) {
     return false;
   }
 
   wmXrController *controller = wm_xr_ui_panel_controller_find(state, subaction_path);
+  if (controller && is_stick) {
+    /* Thumbstick position, for choosing radial menu items. Stored on every update. */
+    zero_v2(controller->stick);
+    if (action->type == XR_VECTOR2F_INPUT && action->states && val != KM_RELEASE) {
+      for (uint i = 0; i < action->count_subaction_paths; i++) {
+        if (STREQ(action->subaction_paths[i], subaction_path)) {
+          copy_v2_v2(controller->stick, static_cast<const float (*)[2]>(action->states)[i]);
+          break;
+        }
+      }
+    }
+    return true;
+  }
   if (controller && is_click && action->type == XR_FLOAT_INPUT && action->states) {
     /* Trigger value, used as pen pressure by the VR Tool View. */
     for (uint i = 0; i < action->count_subaction_paths; i++) {
@@ -2388,8 +2636,8 @@ bool wm_xr_ui_panel_controller_is_captured(const wmXrSessionState *state,
   if (wm_xr_ui_panel_count(ui) == 0 && !ui.radial.is_visible && !ui.wrist.is_visible) {
     return false;
   }
-  if (ui.radial_held && STREQ(ui.radial_path, subaction_path)) {
-    /* The controller selects in the radial menu. */
+  if (ui.radial.is_visible && STREQ(ui.radial_path, subaction_path)) {
+    /* The controller selects in the radial menu (ray or thumbstick), it doesn't fly. */
     return true;
   }
   const wmXrController *controller = static_cast<const wmXrController *>(BLI_findstring(
@@ -3012,6 +3260,16 @@ static void WM_OT_xr_ui_layout_load(wmOperatorType *ot)
 
 /** \} */
 
+static void WM_OT_xr_ui_radial_stick(wmOperatorType *ot)
+{
+  ot->name = "VR Radial Menu Stick";
+  ot->idname = ui_radial_stick_ot_idname;
+  ot->description =
+      "Choose items of the open VR radial menu with the thumbstick: push it towards an item, "
+      "let it go back to the center (or click it) to activate the item";
+  wm_xr_ui_action_ot_init(ot);
+}
+
 static void WM_OT_xr_ui_radial(wmOperatorType *ot)
 {
   ot->name = "VR Radial Menu";
@@ -3030,6 +3288,7 @@ void wm_xr_ui_panel_operatortypes_register()
   WM_operatortype_append(WM_OT_xr_ui_grab);
   WM_operatortype_append(WM_OT_xr_ui_scroll);
   WM_operatortype_append(WM_OT_xr_ui_radial);
+  WM_operatortype_append(WM_OT_xr_ui_radial_stick);
   WM_operatortype_append(WM_OT_xr_ui_layout_save);
   WM_operatortype_append(WM_OT_xr_ui_layout_load);
 }

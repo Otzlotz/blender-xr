@@ -129,6 +129,7 @@ void wm_xr_session_data_free(wmXrSessionState *state)
   wm_xr_ui_panel_free(state);
   /* The window itself is closed by #WM_OT_xr_session_toggle. */
   state->tool_window = wmXrToolWindowState{};
+  wm_xr_direct_free(state);
 }
 
 static void wm_xr_session_exit_cb(void *customdata)
@@ -1767,6 +1768,8 @@ void wm_xr_session_actions_update(wmWindowManager *wm)
     wm_xr_ui_panel_actions_update(wm, state);
     /* VR tools: which controller points at something grabbable (grip = transform vs. navigate). */
     wm_xr_tools_update(xr_context, state);
+    /* Direct editing: what each controller points at or touches, handles at the selection. */
+    wm_xr_direct_update(xr_context, state);
     /* VR Tool View: its view and cursor follow the controller ray (Blender tools in VR). */
     wm_xr_tool_window_update(xr_context, state);
 

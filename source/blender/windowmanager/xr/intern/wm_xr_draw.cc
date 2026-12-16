@@ -470,6 +470,8 @@ void wm_xr_draw_controllers(const bContext *C, ARegion * /*region*/, void *custo
   wm_xr_ui_panel_draw(state);
   wm_xr_controller_model_draw(settings, xr_context, state);
   wm_xr_controller_aim_draw(settings, state);
+  /* Direct editing: hover outlines, handles, previews and the tools in the hands. */
+  wm_xr_direct_draw(C, state);
   wm_xr_viewfinder_draw(C, settings, state);
 }
 
