@@ -257,7 +257,7 @@ static void wm_xr_ui_panel_mat_offset(const float parent[4][4],
   madd_v3_v3fl(r_mat[3], parent[2], 0.0005f);
 }
 
-/** Remove a panel. GPU data stays allocated for reuse, see #wm_xr_ui_panel_free(). */
+/** Remove a panel. The toolbar GPU data stays allocated for reuse, see #wm_xr_ui_panel_free(). */
 static void wm_xr_ui_panel_remove(const wmWindowManager *wm, wmXrSessionState *state, int index)
 {
   wmXrUiPanelState &ui = state->ui_panel;
@@ -270,10 +270,14 @@ static void wm_xr_ui_panel_remove(const wmWindowManager *wm, wmXrSessionState *s
     wm_xr_ui_panel_window_ui_scale_set(panel.win, 1.0f);
   }
 
-  GPUOffScreen *offscreen = panel.offscreen;
+  /* The window contents are drawn in the GPU context of the window: don't reuse them for another
+   * window, an off-screen buffer supports only a few contexts (loading layouts one after another
+   * would exceed that). The toolbar is drawn in the XR context and stays allocated for reuse. */
+  if (panel.offscreen) {
+    GPU_offscreen_free(panel.offscreen);
+  }
   GPUOffScreen *toolbar_offscreen = panel.toolbar.offscreen;
   panel = wmXrUiPanel{};
-  panel.offscreen = offscreen;
   panel.toolbar.offscreen = toolbar_offscreen;
 
   if (ui.keyboard_panel == index) {
@@ -835,6 +839,15 @@ void wm_xr_ui_panel_surfaces_render(wmWindowManager *wm)
 {
   if (!wm->xr.runtime || !WM_xr_session_is_ready(&wm->xr)) {
     return;
+  }
+  /* Always render in the context of the same window: the active context is the one of the window
+   * drawn last, and an off-screen buffer supports only a few contexts (with several windows shown
+   * in VR that limit was exceeded). */
+  for (wmWindow &win : wm->windows) {
+    if (win.runtime->ghostwin) {
+      wm_window_make_drawable(wm, &win);
+      break;
+    }
   }
   if (GPU_context_active_get() == nullptr) {
     /* Try again on the next redraw. */
@@ -3404,7 +3417,6 @@ static wmOperatorStatus wm_xr_ui_layout_template_exec(bContext *C, wmOperator *o
     loaded++;
   }
 
-  WM_event_add_notifier(C, NC_SCREEN | ND_WORKSPACE_SET, nullptr);
   if (skipped) {
     BKE_reportf(op->reports,
                 RPT_WARNING,
