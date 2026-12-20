@@ -480,17 +480,17 @@ void wm_xr_tool_window_update(bContext *C, wmXrSessionState *state)
     return;
   }
 
-  /* Frozen view: the cursor follows the projection of the ray at the gesture depth. */
-  tw.is_frozen = true;
-  if (is_pressed) {
-    wm_xr_tool_window_pressure_set(win, pointer->trigger_value);
-  }
   int gesture_xy[2];
   if (wm_xr_gestures_tool_window_cursor(state, win, region, *pointer, gesture_xy)) {
-    /* Rotating with the wrist, scaling with both hands. */
+    /* Frozen view, the cursor follows a gesture: rotating with the wrist, scaling with both
+     * hands. */
+    tw.is_frozen = true;
     wm_xr_tool_window_cursor_move(state, gesture_xy, false);
     return;
   }
+
+  /* Frozen view: the cursor follows the projection of the ray at the gesture depth. */
+  tw.is_frozen = true;
   float origin[3], dir[3], point[3];
   copy_v3_v3(origin, pointer->aim_mat[3]);
   negate_v3_v3(dir, pointer->aim_mat[2]);
@@ -502,6 +502,9 @@ void wm_xr_tool_window_update(bContext *C, wmXrSessionState *state)
     return;
   }
   const int xy[2] = {region->winrct.xmin + int(co[0]), region->winrct.ymin + int(co[1])};
+  if (is_pressed) {
+    wm_xr_tool_window_pressure_set(win, pointer->trigger_value);
+  }
   wm_xr_tool_window_cursor_move(state, xy, false);
 }
 

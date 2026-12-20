@@ -289,6 +289,8 @@ enum eXrUiCommand {
   XR_UI_COMMAND_UNDO,
   XR_UI_COMMAND_REDO,
   XR_UI_COMMAND_SAVE,
+  /** Reset the navigation scale (was on A/X, now used for undo/redo). */
+  XR_UI_COMMAND_NAV_RESET_SCALE,
   XR_UI_COMMAND_DELETE,
   XR_UI_COMMAND_DUPLICATE,
   XR_UI_COMMAND_ADD_CUBE,
@@ -314,8 +316,6 @@ enum eXrUiCommand {
   XR_UI_COMMAND_SELECT_MODE_VERT,
   XR_UI_COMMAND_SELECT_MODE_EDGE,
   XR_UI_COMMAND_SELECT_MODE_FACE,
-  /** Reset the navigation scale (was on A/X, now used for undo/redo). */
-  XR_UI_COMMAND_NAV_RESET_SCALE,
   /** Activate a tool of the toolbar: the index into the VR tool list is added to this. */
   XR_UI_COMMAND_TOOL_SET_FIRST = 1000,
 };
