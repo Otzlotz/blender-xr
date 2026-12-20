@@ -529,10 +529,19 @@ struct wmXrToolWindowState {
   float brush_radius_world;
   /** Radius (world units) the brush acts with at #overlay_location, for its circle in VR. */
   float brush_radius_draw;
-  /** Brush that #brush_radius_world belongs to (only compared, never accessed). */
+  /**
+   * Brush that #brush_radius_world belongs to and the paint settings it was used with. Only
+   * accessed after checking that they still exist (see #wm_xr_tool_window_brush_restore).
+   */
   const void *brush_key;
+  const void *brush_paint;
   /** Pixel diameter last set for the brush, a different size was set by the user. */
   int brush_size_sent;
+  /**
+   * Pixel diameter of the brush before VR adjusted it (the user's size), restored when the brush
+   * is no longer used in VR. 0 if the size was not changed.
+   */
+  int brush_size_orig;
 
   /** The view moved since the window was last redrawn. */
   bool redraw_pending;

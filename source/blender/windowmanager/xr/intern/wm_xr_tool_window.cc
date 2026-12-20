@@ -50,6 +50,7 @@
 #include "BKE_global.hh"
 #include "BKE_main.hh"
 #include "BKE_paint.hh"
+#include "BKE_paint_types.hh"
 #include "BKE_screen.hh"
 #include "BKE_wm_runtime.hh"
 
@@ -367,6 +368,43 @@ static Brush *wm_xr_tool_window_brush_get(const bContext *C_tool, Paint **r_pain
 }
 
 /**
+ * Give the brush adjusted for VR its size from before back (pixel sizes are what the brush has on
+ * the desktop). Not if the size was changed by the user since it was last set.
+ */
+static void wm_xr_tool_window_brush_restore(const bContext *C, wmXrToolWindowState &tw)
+{
+  const int size_orig = tw.brush_size_orig;
+  const void *brush_key = tw.brush_key;
+  const void *paint_key = tw.brush_paint;
+  tw.brush_size_orig = 0;
+  tw.brush_key = nullptr;
+  tw.brush_paint = nullptr;
+  if (size_orig <= 0 || !brush_key || !paint_key) {
+    return;
+  }
+  Main *bmain = CTX_data_main(C);
+  Scene *scene = CTX_data_scene(C);
+  if (!bmain || !scene || BLI_findindex(&bmain->brushes, brush_key) == -1) {
+    return;
+  }
+  Paint *paint = nullptr;
+  for (int mode = 0; mode < int(PaintMode::Invalid); mode++) {
+    Paint *candidate = BKE_paint_get_active_from_paintmode(scene, PaintMode(mode));
+    if (candidate && candidate == paint_key) {
+      paint = candidate;
+      break;
+    }
+  }
+  if (!paint) {
+    return;
+  }
+  Brush *brush = static_cast<Brush *>(const_cast<void *>(brush_key));
+  if (BKE_brush_size_get(paint, brush) == tw.brush_size_sent) {
+    BKE_brush_size_set(paint, brush, size_orig);
+  }
+}
+
+/**
  * Update the brush radius to draw in VR and, if \a adjust_size is set,
  * the pixel size of the brush for the distance to #wmXrToolWindowState.overlay_location.
  */
@@ -379,17 +417,17 @@ static void wm_xr_tool_window_brush_update(const bContext *C_tool,
   Brush *brush = wm_xr_tool_window_brush_get(C_tool, &paint);
   tw.has_brush = brush != nullptr;
   if (!brush) {
-    tw.brush_key = nullptr;
+    wm_xr_tool_window_brush_restore(C_tool, tw);
     return;
   }
   if (BKE_brush_use_locked_size(paint, brush)) {
+    wm_xr_tool_window_brush_restore(C_tool, tw);
     tw.brush_radius_draw = BKE_brush_unprojected_radius_get(paint, brush);
     const Object *ob = CTX_data_active_object(C_tool);
     if (ob->mode == OB_MODE_SCULPT) {
       /* Sculpt mode uses the size in object space. */
       tw.brush_radius_draw *= mat4_to_scale(ob->object_to_world().ptr());
     }
-    tw.brush_key = nullptr;
     return;
   }
 
@@ -407,11 +445,19 @@ static void wm_xr_tool_window_brush_update(const bContext *C_tool,
   }
   if (tw.brush_key != brush || size != tw.brush_size_sent) {
     /* Other brush, or the size was changed by the user: keep it at the current distance. */
+    if (tw.brush_key != brush) {
+      /* The previous brush gets its size back (with a unified size this is the size of the new
+       * one too, so read it again). */
+      wm_xr_tool_window_brush_restore(C_tool, tw);
+    }
+    const int size_user = BKE_brush_size_get(paint, brush);
     tw.brush_key = brush;
-    tw.brush_radius_world = float(size) * 0.5f * pixel_size;
+    tw.brush_paint = paint;
+    tw.brush_size_orig = size_user;
+    tw.brush_radius_world = float(size_user) * 0.5f * pixel_size;
   }
   const int size_new = int(roundf(tw.brush_radius_world * 2.0f / pixel_size));
-  if (size_new != size) {
+  if (size_new != BKE_brush_size_get(paint, brush)) {
     BKE_brush_size_set(paint, brush, size_new);
   }
   tw.brush_size_sent = BKE_brush_size_get(paint, brush);
@@ -484,6 +530,8 @@ void wm_xr_tool_window_close(bContext *C, wmWindowManager *wm)
   }
   wmXrSessionState *state = &wm->xr.runtime->session_state;
   wmWindow *win = wm_xr_tool_window_get(wm, state);
+  /* The brush gets its desktop size back. */
+  wm_xr_tool_window_brush_restore(C, state->tool_window);
   state->tool_window = wmXrToolWindowState{};
   if (win) {
     wm_window_close(C, wm, win);
@@ -594,6 +642,9 @@ void wm_xr_tool_window_update(bContext *C, wmXrSessionState *state)
   wmWindow *win = wm_xr_tool_window_get(wm, state);
 
   if (state->tools.mode != XR_TOOL_MODE_BLENDER) {
+    /* The Blender tools are not used: the brush gets its desktop size back. */
+    wm_xr_tool_window_brush_restore(C, tw);
+    tw.has_brush = false;
     if (win && tw.press_path[0] != '\0') {
       /* Mode changed while pressing: don't leave the button held. */
       wm_event_add_xr_ui(win,
