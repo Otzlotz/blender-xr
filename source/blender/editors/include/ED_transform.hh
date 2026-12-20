@@ -173,6 +173,14 @@ struct ModalMouseInput {
  * transform step of a macro, e.g. extrude and move).
  */
 bool modal_mouse_input_get(const wmOperator *op, ModalMouseInput &r_input);
+/**
+ * Move the start point of the mouse input of a running transform to \a mval (region pixels),
+ * e.g. when it was started with the mouse at the center, where moving the mouse doesn't work
+ * well. #TFM_ROTATION: the angle continues from \a mval. Scaling (and other input based on the
+ * distance from the center): the distance of \a mval from the center becomes a value of 1, the
+ * caller moves the mouse accordingly.
+ */
+bool modal_mouse_input_start_set(const wmOperator *op, const float2 &mval);
 
 /* transform gizmos */
 

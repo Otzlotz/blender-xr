@@ -61,6 +61,8 @@ static constexpr float gesture_axis_stick_on = 0.7f;
 static constexpr float gesture_axis_stick_off = 0.3f;
 /** Updates to wait for the transform to switch to scale after sending S. */
 static constexpr int gesture_scale_pending_updates = 10;
+/** Distance (region pixels) of the cursor from the center for a scale of 1 (two-handed). */
+static constexpr float gesture_scale_radius = 100.0f;
 /** Smallest distance (region pixels) of the cursor from the rotation center. */
 static constexpr float gesture_wrist_radius_min = 80.0f;
 
@@ -81,7 +83,8 @@ static wmXrController *wm_xr_gestures_controller_find(wmXrSessionState *state,
  */
 static bool wm_xr_gestures_transform_get(wmWindow *win,
                                          ed::transform::ModalMouseInput &r_input,
-                                         bool &r_modal_running)
+                                         bool &r_modal_running,
+                                         const wmOperator **r_op = nullptr)
 {
   r_modal_running = false;
   bool found = false;
@@ -96,6 +99,9 @@ static bool wm_xr_gestures_transform_get(wmWindow *win,
     r_modal_running = true;
     if (!found && ed::transform::modal_mouse_input_get(op_handler->op, r_input)) {
       found = true;
+      if (r_op) {
+        *r_op = op_handler->op;
+      }
     }
   }
   return found;
@@ -278,8 +284,10 @@ static void wm_xr_gestures_scale_update(wmXrSessionState *state,
     gestures.scale_hands = true;
     /* Start again from the current scale (also after letting go once). */
     gestures.scale_active = false;
+    gestures.scale_switched = false;
     if (input.mode != ed::transform::TFM_RESIZE) {
       wm_xr_tool_window_key_send(state, EVT_SKEY, 0);
+      gestures.scale_switched = true;
       gestures.scale_pending = true;
       gestures.scale_pending_updates = 0;
     }
@@ -355,7 +363,8 @@ bool wm_xr_gestures_tool_window_cursor(wmXrSessionState *state,
   }
   ed::transform::ModalMouseInput input;
   bool modal_running;
-  if (!wm_xr_gestures_transform_get(win, input, modal_running)) {
+  const wmOperator *op = nullptr;
+  if (!wm_xr_gestures_transform_get(win, input, modal_running, &op)) {
     return false;
   }
 
@@ -376,7 +385,11 @@ bool wm_xr_gestures_tool_window_cursor(wmXrSessionState *state,
       }
       gestures.scale_hands_dist = hands_dist;
       const float len = len_v2(rel);
-      gestures.scale_value_start = len / input.factor;
+      /* Just switched to scale: 1. Else (S pressed before) the current value, unless the cursor
+       * started at the center (no usable value). */
+      gestures.scale_value_start = (gestures.scale_switched || input.factor <= 1.0f) ?
+                                       1.0f :
+                                       len / input.factor;
       if (len > 1.0f) {
         mul_v2_v2fl(gestures.scale_dir, rel, 1.0f / len);
       }
@@ -384,14 +397,24 @@ bool wm_xr_gestures_tool_window_cursor(wmXrSessionState *state,
         gestures.scale_dir[0] = 1.0f;
         gestures.scale_dir[1] = 0.0f;
       }
-      copy_v2_v2(gestures.scale_cursor, rel);
+      /* The transform may have started with the cursor at (or near) the center, where scaling
+       * with the cursor is too sensitive: use a fixed distance for a scale of 1. */
+      const float2 start = float2(center[0], center[1]) +
+                           float2(gestures.scale_dir[0], gestures.scale_dir[1]) *
+                               gesture_scale_radius;
+      if (!ed::transform::modal_mouse_input_start_set(op, start)) {
+        return false;
+      }
+      mul_v2_v2fl(gestures.scale_cursor,
+                  gestures.scale_dir,
+                  gestures.scale_value_start * gesture_scale_radius);
       gestures.scale_active = true;
     }
     if (gestures.scale_hands) {
       const float hands_dist = wm_xr_gestures_hands_distance(state);
       if (hands_dist > 1e-4f) {
         const float value = gestures.scale_value_start * hands_dist / gestures.scale_hands_dist;
-        mul_v2_v2fl(gestures.scale_cursor, gestures.scale_dir, value * input.factor);
+        mul_v2_v2fl(gestures.scale_cursor, gestures.scale_dir, value * gesture_scale_radius);
       }
     }
     add_v2_v2v2(cursor, center, gestures.scale_cursor);
@@ -407,6 +430,11 @@ bool wm_xr_gestures_tool_window_cursor(wmXrSessionState *state,
       const float len = len_v2(rel);
       gestures.wrist_cursor_angle = (len > 1.0f) ? atan2f(rel[1], rel[0]) : 0.0f;
       gestures.wrist_cursor_radius = max_ff(len, gesture_wrist_radius_min);
+      const float2 start = float2(center[0], center[1]) +
+                           float2(cosf(gestures.wrist_cursor_angle),
+                                  sinf(gestures.wrist_cursor_angle)) *
+                               gestures.wrist_cursor_radius;
+      ed::transform::modal_mouse_input_start_set(op, start);
     }
     /* Roll of the controller around its ray since the start (twist of the relative rotation). */
     float quat_start_inv[4], quat_delta[4], forward[3];

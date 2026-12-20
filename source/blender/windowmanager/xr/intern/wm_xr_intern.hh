@@ -515,6 +515,8 @@ struct wmXrGesturesState {
 
   /** Scaling with both grips: S was sent, waiting for the transform to switch to resize. */
   bool scale_pending;
+  /** The transform was switched to resize by the gesture (so its scale starts at 1). */
+  bool scale_switched;
   int scale_pending_updates;
   /** Both grips are held while a transform runs. */
   bool scale_hands;
@@ -526,7 +528,7 @@ struct wmXrGesturesState {
   /** Distance between the hands and scale value when the two-handed scaling started. */
   float scale_hands_dist;
   float scale_value_start;
-  /** Direction (region pixels, normalized) of the cursor from the center. */
+  /** Direction (normalized) of the cursor from the center, in region pixels. */
   float scale_dir[2];
   /** Cursor (region pixels) set by the gesture, kept after the grips were let go. */
   float scale_cursor[2];
