@@ -2555,12 +2555,12 @@ actionconfig_data = [
                     },
                 ),
                 (
-                    "nav_reset",
+                    "undo_redo",
                     {
                         "type": "FLOAT",
                         "user_paths": ["/user/hand/left", "/user/hand/right"],
-                        "op": "wm.xr_navigation_reset",
-                        "op_mode": "PRESS",
+                        "op": "wm.xr_ui_undo_redo",
+                        "op_mode": "MODAL",
                         "bimanual": "False",
                         "haptic_name": "haptic",
                         "haptic_match_user_paths": "True",
@@ -2569,13 +2569,7 @@ actionconfig_data = [
                         "haptic_amplitude": "0.5",
                         "haptic_mode": "PRESS",
                     },
-                    {
-                        "op_properties": [
-                            ("location", False),
-                            ("rotation", False),
-                            ("scale", True),
-                        ],
-                    },
+                    {"op_properties": []},
                     {
                         "bindings": [
                             (

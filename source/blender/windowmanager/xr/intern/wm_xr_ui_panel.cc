@@ -1889,6 +1889,7 @@ static void wm_xr_ui_wrist_build(wmXrSessionState *state)
       {XR_UI_COMMAND_UNDO, "Undo"},
       {XR_UI_COMMAND_REDO, "Redo"},
       {XR_UI_COMMAND_SAVE, "Save"},
+      {XR_UI_COMMAND_NAV_RESET_SCALE, "Reset Scale"},
       {XR_UI_MENU_ITEM_TOOL_MODE, wm_xr_ui_tool_mode_label(tools.mode)},
       {XR_UI_MENU_ITEM_WINDOWS, ui.panels_hidden ? "Show Windows" : "Hide Windows"},
   };

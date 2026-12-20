@@ -47,6 +47,7 @@ class VRDefaultActions(Enum):
     FLY_TURNLEFT = "fly_turnleft"
     FLY_TURNRIGHT = "fly_turnright"
     NAV_RESET = "nav_reset"
+    UNDO_REDO = "undo_redo"
     VIEWFINDER_CAPTURE = "viewfinder_capture"
     VIEWFINDER_CYCLE_MODE = "viewfinder_cycle_mode"
     VIEWFINDER_CYCLE_ACTION = "viewfinder_cycle_action"
@@ -1917,12 +1918,13 @@ def vr_defaults_create_default(session_state):
                                       'POSITIVE',
                                       'ANY')
 
+    # A/X: tap = undo, hold = redo (repeats while held). Reset of the scale is in the wrist menu.
     ami = vr_defaults_action_add(am,
-                                 VRDefaultActions.NAV_RESET.value,
+                                 VRDefaultActions.UNDO_REDO.value,
                                  ["/user/hand/left",
                                   "/user/hand/right"],
-                                 "wm.xr_navigation_reset",
-                                 'PRESS',
+                                 "wm.xr_ui_undo_redo",
+                                 'MODAL',
                                  False,
                                  "haptic",
                                  True,

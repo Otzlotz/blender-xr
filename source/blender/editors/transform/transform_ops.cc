@@ -509,6 +509,25 @@ static wmOperatorStatus transform_modal(bContext *C, wmOperator *op, const wmEve
   return exit_code;
 }
 
+bool modal_mouse_input_get(const wmOperator *op, ModalMouseInput &r_input)
+{
+  if (op && op->opm) {
+    /* Macro (e.g. extrude and move): its running step. */
+    op = op->opm;
+  }
+  if (!op || !op->type || op->type->modal != transform_modal || !op->customdata) {
+    return false;
+  }
+  const TransInfo *t = static_cast<const TransInfo *>(op->customdata);
+  if (t->state != TRANS_RUNNING) {
+    return false;
+  }
+  r_input.mode = t->mode;
+  r_input.center = t->mouse.center;
+  r_input.factor = t->mouse.factor;
+  return true;
+}
+
 static void transform_cancel(bContext *C, wmOperator *op)
 {
   TransInfo *t = static_cast<TransInfo *>(op->customdata);
