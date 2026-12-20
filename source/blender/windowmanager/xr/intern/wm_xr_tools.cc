@@ -13,8 +13,9 @@
  *   hit testing done on the edit-mesh triangles directly.
  * - #WM_OT_xr_transform_grab: grab the selection with the controller and move/rotate it, with both
  *   hands also scale it. Based on `xr-dev` (commit 5370da566e), extended with a precision mode
- *   (virtual Shift, the movement is damped), axis constraints and snapping to increments
- *   (virtual Ctrl or the snap toggle of the radial menu).
+ *   (virtual Shift, the movement is damped), axis constraints and snapping to increments or
+ *   vertices (virtual Ctrl or the snap toggle of the radial menu, see `wm_xr_snap.cc`). In pose
+ *   mode it moves the selected bones, connected bones turn towards the hand.
  * - #WM_OT_xr_ui_command: runs commands of VR-only buttons that need a context (undo, save, add
  *   objects, ...), queued by the radial and wrist menus (see `wm_xr_ui_panel.cc`).
  *
@@ -35,10 +36,16 @@
 #include "BLI_string.hh"
 #include "BLI_vector.hh"
 
+#include "ANIM_armature.hh"
+#include "ANIM_keyframing.hh"
+#include "ANIM_rna.hh"
+
+#include "BKE_armature.hh"
 #include "BKE_context.hh"
 #include "BKE_editmesh.hh"
 #include "BKE_global.hh"
 #include "BKE_layer.hh"
+#include "BKE_lib_id.hh"
 #include "BKE_main.hh"
 #include "BKE_object.hh"
 #include "BKE_report.hh"
@@ -47,6 +54,8 @@
 #include "DEG_depsgraph.hh"
 #include "DEG_depsgraph_query.hh"
 
+#include "DNA_action_types.h"
+#include "DNA_armature_types.h"
 #include "DNA_mesh_types.h"
 #include "DNA_object_types.h"
 #include "DNA_scene_types.h"
@@ -64,6 +73,7 @@
 #include "RNA_access.hh"
 #include "RNA_builder.hh"
 #include "RNA_define.hh"
+#include "RNA_path.hh"
 
 #include "WM_api.hh"
 #include "WM_toolsystem.hh"
@@ -184,8 +194,9 @@ static float wm_xr_tools_object_ray_bounds(const Object *ob,
  * \{ */
 
 /**
- * The VR tools work in object mode and mesh edit mode. In other modes (pose, sculpt, paint, ...)
- * they do nothing, so the grip navigates and the mirrored windows are used instead.
+ * The VR tools work in object mode, mesh edit mode and pose mode (on the bones). In other modes
+ * (sculpt, paint, ...) they do nothing, so the grip navigates and the mirrored windows are used
+ * instead.
  */
 static bool wm_xr_tools_mode_supported(bContext *C)
 {
@@ -194,6 +205,9 @@ static bool wm_xr_tools_mode_supported(bContext *C)
     return true;
   }
   if (obact->mode == OB_MODE_OBJECT) {
+    return true;
+  }
+  if ((obact->mode & OB_MODE_POSE) && obact->type == OB_ARMATURE && obact->pose) {
     return true;
   }
   return (obact->mode == OB_MODE_EDIT) && (obact->type == OB_MESH);
@@ -205,6 +219,8 @@ void wm_xr_tools_update(bContext *C, wmXrSessionState *state)
     controller.tool_grab_hit = false;
   }
   state->tools.ctx_mode = CTX_data_mode_enum(C);
+  const Object *obact = CTX_data_active_object(C);
+  state->tools.active_is_armature = obact && obact->type == OB_ARMATURE;
 
   Main *bmain = CTX_data_main(C);
   Scene *scene = CTX_data_scene(C);
@@ -620,13 +636,48 @@ struct XrTransformData {
   /** Vertex locations in world space. */
   Vector<float3> vert_start;
 
+  /* Pose mode: the moved bones (their parents are not selected) and their armatures. */
+  Vector<Object *> pchan_objects;
+  Vector<bPoseChannel *> pchans;
+  /** World space matrices of the bones (the head is the location). */
+  Vector<float4x4> pchan_start;
+  /** Connected to the parent: the head stays, the bone turns towards the hand. */
+  Vector<bool> pchan_connected;
+
   /** Grabbed a handle (direct mode): `type * 3 + axis` (#eXrHandleType), -1 if none. */
   int handle = -1;
   float handle_center[3];
   float handle_axis[3];
   /** Controller location at the start of the handle grab. */
   float handle_loc_start[3];
+
+  /* Vertex snapping (#XR_SNAP_TARGET_VERTEX), collected when first needed. */
+  bool snap_init = false;
+  wmXrSnapTargets *snap_targets = nullptr;
+  /** Moved points: in the space of their item (object, bone), world space in edit mode. */
+  Vector<float3> snap_sources;
+  /** Item of each moved point: index of the object or bone, 0 in edit mode. */
+  Vector<int> snap_source_items;
 };
+
+/** Number of transformed items: objects, bones or (edit mode) one for all vertices. */
+static int wm_xr_transform_items_num(const XrTransformData *data)
+{
+  return data->obedit ? 1 :
+                        (!data->pchans.is_empty() ? data->pchans.size() : data->objects.size());
+}
+
+/**
+ * Start matrix (world space) of an item. In edit mode the vertices are stored in world space, so
+ * their item is the identity.
+ */
+static float4x4 wm_xr_transform_item_start(const XrTransformData *data, const int item)
+{
+  if (data->obedit) {
+    return float4x4::identity();
+  }
+  return !data->pchans.is_empty() ? data->pchan_start[item] : data->object_start[item];
+}
 
 /**
  * Controller frame of the grab: the controller pose for one hand, for two hands a frame between
@@ -669,6 +720,10 @@ static void wm_xr_transform_start_store(XrTransformData *data, const float frame
   copy_m4_m4(data->frame_start, frame);
   for (int i = 0; i < data->objects.size(); i++) {
     data->object_start[i] = data->objects[i]->object_to_world();
+  }
+  for (int i = 0; i < data->pchans.size(); i++) {
+    data->pchan_start[i] = data->pchan_objects[i]->object_to_world() *
+                           float4x4(data->pchans[i]->pose_mat);
   }
   if (data->obedit) {
     const float4x4 &obmat = data->obedit->object_to_world();
@@ -780,10 +835,56 @@ static void wm_xr_transform_constrain(const XrTransformSettings &settings,
   loc_quat_size_to_mat4(r_end, loc1, quat1, size1);
 }
 
+/** Is the active object an armature in pose mode? */
+static bool wm_xr_tools_pose_mode(bContext *C)
+{
+  const Object *obact = CTX_data_active_object(C);
+  return obact && (obact->mode & OB_MODE_POSE) && obact->type == OB_ARMATURE && obact->pose;
+}
+
+/** Pose mode: the selected bones whose parents are not selected (those move along). */
+static bool wm_xr_transform_data_init_pose(bContext *C, XrTransformData *data)
+{
+  for (Object *ob : BKE_object_pose_array_get(
+           *CTX_data_main(C), CTX_data_scene(C), CTX_data_view_layer(C), CTX_wm_view3d(C)))
+  {
+    if (!BKE_id_is_editable(CTX_data_main(C), &ob->id)) {
+      continue;
+    }
+    auto is_selected = [&](const bPoseChannel *pchan) {
+      return animrig::bone_is_selected(*ob, pchan);
+    };
+    for (bPoseChannel &pchan : ob->pose->chanbase) {
+      if (!is_selected(&pchan)) {
+        continue;
+      }
+      bool parent_selected = false;
+      for (const bPoseChannel *parent = pchan.parent; parent; parent = parent->parent) {
+        if (is_selected(parent)) {
+          parent_selected = true;
+          break;
+        }
+      }
+      if (parent_selected) {
+        continue;
+      }
+      const Bone *bone = pchan.bone_get(*ob);
+      data->pchan_objects.append(ob);
+      data->pchans.append(&pchan);
+      data->pchan_connected.append(pchan.parent && bone && (bone->flag & BONE_CONNECTED));
+    }
+  }
+  data->pchan_start.resize(data->pchans.size());
+  return !data->pchans.is_empty();
+}
+
 static bool wm_xr_transform_data_init(bContext *C, XrTransformData *data)
 {
   if (!wm_xr_tools_mode_supported(C)) {
     return false;
+  }
+  if (wm_xr_tools_pose_mode(C)) {
+    return wm_xr_transform_data_init_pose(C, data);
   }
   Object *obedit = CTX_data_edit_object(C);
   if (obedit) {
@@ -833,17 +934,14 @@ static bool wm_xr_transform_data_init(bContext *C, XrTransformData *data)
   return !data->objects.is_empty();
 }
 
-/** Apply \a delta (world space) to the start state of the transformed objects or vertices. */
-static void wm_xr_transform_apply_delta(bContext *C,
-                                        XrTransformData *data,
-                                        const float delta[4][4])
+/** Write the end matrices (world space) of the items to the objects, bones or vertices. */
+static void wm_xr_transform_write(bContext *C, XrTransformData *data, Span<float4x4> ends)
 {
   if (data->obedit) {
     const float4x4 &imat = data->obedit->world_to_object();
     for (int i = 0; i < data->verts.size(); i++) {
-      float co[3];
-      mul_v3_m4v3(co, delta, data->vert_start[i]);
-      mul_v3_m4v3(data->verts[i]->co, imat.ptr(), co);
+      const float3 co = math::transform_point(ends[0], data->vert_start[i]);
+      copy_v3_v3(data->verts[i]->co, math::transform_point(imat, co));
     }
     EditMesh *em = BKE_editmesh_from_object(data->obedit);
     if (em) {
@@ -853,11 +951,41 @@ static void wm_xr_transform_apply_delta(bContext *C,
     WM_event_add_notifier(C, NC_GEOM | ND_DATA, data->obedit->data);
     return;
   }
+
+  if (!data->pchans.is_empty()) {
+    for (int i = 0; i < data->pchans.size(); i++) {
+      Object *ob = data->pchan_objects[i];
+      bPoseChannel *pchan = data->pchans[i];
+      const Bone *bone = pchan->bone_get(*ob);
+      if (!bone) {
+        continue;
+      }
+      /* World to pose space, then to the bone's own channels, respecting its locks. */
+      const float4x4 pose_mat = ob->world_to_object() * ends[i];
+      float local[4][4];
+      BKE_armature_mat_pose_to_bone(bke::PChanBoneConst(pchan, bone), pose_mat.ptr(), local);
+      float loc[3], rot[3][3], size[3];
+      mat4_to_loc_rot_size(loc, rot, size, local);
+      if (!data->pchan_connected[i]) {
+        BKE_pchan_protected_location_set(pchan, loc);
+      }
+      BKE_pchan_protected_rotation_set(pchan, rot);
+      BKE_pchan_protected_scale_set(pchan, size);
+    }
+    Object *ob_prev = nullptr;
+    for (Object *ob : data->pchan_objects) {
+      if (ob != ob_prev) {
+        DEG_id_tag_update(&ob->id, ID_RECALC_GEOMETRY);
+        WM_event_add_notifier(C, NC_OBJECT | ND_POSE, ob);
+        ob_prev = ob;
+      }
+    }
+    return;
+  }
+
   for (int i = 0; i < data->objects.size(); i++) {
     Object *ob = data->objects[i];
-    float end[4][4];
-    mul_m4_m4m4(end, delta, data->object_start[i].ptr());
-    BKE_object_apply_mat4(ob, end, true, true);
+    BKE_object_apply_mat4(ob, ends[i].ptr(), true, true);
     DEG_id_tag_update(&ob->id, ID_RECALC_TRANSFORM);
     WM_event_add_notifier(C, NC_OBJECT | ND_TRANSFORM, ob);
   }
@@ -865,14 +993,15 @@ static void wm_xr_transform_apply_delta(bContext *C,
 
 /**
  * Handle grab (direct mode): move along, rotate around or scale along one axis, following the
- * controller location relative to the handle center.
+ * controller location relative to the handle center. The change in world space is written to
+ * \a r_delta.
  */
-static void wm_xr_transform_apply_handle(bContext *C,
-                                         wmOperator *op,
+static void wm_xr_transform_handle_delta(wmOperator *op,
                                          XrTransformData *data,
                                          const wmXrActionData *actiondata,
                                          const bool snap,
-                                         const bool precision)
+                                         const bool precision,
+                                         float r_delta[4][4])
 {
   const int type = data->handle / 3;
   const float *axis = data->handle_axis;
@@ -883,8 +1012,7 @@ static void wm_xr_transform_apply_handle(bContext *C,
     interp_v3_v3v3(loc, data->handle_loc_start, loc, tools_precision_factor);
   }
 
-  float delta[4][4];
-  unit_m4(delta);
+  unit_m4(r_delta);
   switch (eXrHandleType(type)) {
     case XR_HANDLE_MOVE: {
       float d[3];
@@ -893,7 +1021,7 @@ static void wm_xr_transform_apply_handle(bContext *C,
       if (snap) {
         dist = wm_xr_transform_snap(dist, RNA_float_get(op->ptr, "snap_location"));
       }
-      mul_v3_v3fl(delta[3], axis, dist);
+      mul_v3_v3fl(r_delta[3], axis, dist);
       break;
     }
     case XR_HANDLE_ROTATE: {
@@ -911,14 +1039,13 @@ static void wm_xr_transform_apply_handle(bContext *C,
       if (snap) {
         angle = wm_xr_transform_snap(angle, RNA_float_get(op->ptr, "snap_rotation"));
       }
-      float rot[3][3], rot4[4][4], tmp[4][4], pivot[4][4], pivot_inv[4][4];
+      float rot[3][3], rot4[4][4], pivot[4][4], pivot_inv[4][4];
       axis_angle_normalized_to_mat3(rot, axis, angle);
       copy_m4_m3(rot4, rot);
       unit_m4(pivot);
       copy_v3_v3(pivot[3], center);
       invert_m4_m4(pivot_inv, pivot);
-      mul_m4_m4m4(tmp, rot4, pivot_inv);
-      mul_m4_m4m4(delta, pivot, tmp);
+      mul_m4_series(r_delta, pivot, rot4, pivot_inv);
       break;
     }
     case XR_HANDLE_SCALE: {
@@ -935,7 +1062,7 @@ static void wm_xr_transform_apply_handle(bContext *C,
         fac = wm_xr_transform_snap(fac, RNA_float_get(op->ptr, "snap_scale"));
       }
       /* Scale along the axis around the center: I + (fac - 1) * axis * axis^T. */
-      float scale[4][4], tmp[4][4], pivot[4][4], pivot_inv[4][4];
+      float scale[4][4], pivot[4][4], pivot_inv[4][4];
       unit_m4(scale);
       for (int i = 0; i < 3; i++) {
         for (int j = 0; j < 3; j++) {
@@ -945,12 +1072,101 @@ static void wm_xr_transform_apply_handle(bContext *C,
       unit_m4(pivot);
       copy_v3_v3(pivot[3], center);
       invert_m4_m4(pivot_inv, pivot);
-      mul_m4_m4m4(tmp, scale, pivot_inv);
-      mul_m4_m4m4(delta, pivot, tmp);
+      mul_m4_series(r_delta, pivot, scale, pivot_inv);
       break;
     }
   }
-  wm_xr_transform_apply_delta(C, data, delta);
+}
+
+/** Upper limit of moved points tested for vertex snapping (per update). */
+static constexpr int tools_snap_sources_max = 4096;
+
+/** Collect the moved points and the vertices to snap to, at the first use in a grab. */
+static void wm_xr_transform_snap_init(bContext *C, XrTransformData *data)
+{
+  data->snap_init = true;
+  Vector<const Object *> exclude;
+  if (data->obedit) {
+    /* Selected vertices (indices into #XrTransformData::vert_start). */
+    const int stride = std::max<int>(1, data->vert_start.size() / tools_snap_sources_max);
+    for (int i = 0; i < data->vert_start.size(); i += stride) {
+      data->snap_sources.append(float3(0.0f));
+      data->snap_source_items.append(i);
+    }
+  }
+  else if (!data->pchans.is_empty()) {
+    /* Heads of the bones (connected bones keep their head). The armatures and their children
+     * are left out: they move or deform with the bones. */
+    for (int i = 0; i < data->pchans.size(); i++) {
+      if (!data->pchan_connected[i]) {
+        data->snap_sources.append(float3(0.0f));
+        data->snap_source_items.append(i);
+      }
+      exclude.append_non_duplicates(data->pchan_objects[i]);
+    }
+  }
+  else {
+    /* Vertices of the evaluated meshes (object space), the origin of other objects. */
+    Depsgraph *depsgraph = CTX_data_ensure_evaluated_depsgraph(C);
+    Vector<const Mesh *> meshes;
+    int64_t total = 0;
+    for (Object *ob : data->objects) {
+      const Object *ob_eval = DEG_get_evaluated(depsgraph, ob);
+      const Mesh *mesh = ob_eval ? BKE_object_get_evaluated_mesh(ob_eval) : nullptr;
+      meshes.append((mesh && mesh->verts_num > 0) ? mesh : nullptr);
+      total += mesh ? mesh->verts_num : 1;
+      exclude.append(ob);
+    }
+    const int64_t stride = std::max<int64_t>(1, total / tools_snap_sources_max);
+    for (int i = 0; i < data->objects.size(); i++) {
+      if (!meshes[i]) {
+        data->snap_sources.append(float3(0.0f));
+        data->snap_source_items.append(i);
+        continue;
+      }
+      const Span<float3> positions = meshes[i]->vert_positions();
+      for (int64_t v = 0; v < positions.size(); v += stride) {
+        data->snap_sources.append(positions[v]);
+        data->snap_source_items.append(i);
+      }
+    }
+  }
+  data->snap_targets = wm_xr_snap_targets_create(C, exclude);
+}
+
+/**
+ * Vertex snapping: the offset (world space) that moves the moved point closest to a vertex onto
+ * it, for the items at \a ends. \return False if no vertex is close enough.
+ */
+static bool wm_xr_transform_snap_vertex(bContext *C,
+                                        wmXrSessionState *state,
+                                        XrTransformData *data,
+                                        Span<float4x4> ends,
+                                        float r_offset[3])
+{
+  if (!data->snap_init) {
+    wm_xr_transform_snap_init(C, data);
+  }
+  Vector<float3> points(data->snap_sources.size());
+  for (int i = 0; i < points.size(); i++) {
+    const int item = data->snap_source_items[i];
+    points[i] = data->obedit ? math::transform_point(ends[0], data->vert_start[item]) :
+                               math::transform_point(ends[item], data->snap_sources[i]);
+  }
+  int source;
+  float target[3];
+  if (!wm_xr_snap_targets_find(data->snap_targets,
+                               points,
+                               wm_xr_snap_radius(CTX_wm_manager(C), state),
+                               &source,
+                               target))
+  {
+    return false;
+  }
+  sub_v3_v3v3(r_offset, target, points[source]);
+  copy_v3_v3(state->tools.snap_point_source, points[source]);
+  copy_v3_v3(state->tools.snap_point_target, target);
+  return true;
 }
 
 static void wm_xr_transform_apply(bContext *C,
@@ -960,92 +1176,193 @@ static void wm_xr_transform_apply(bContext *C,
 {
   wmXrSessionState *state = wm_xr_tools_state_get(C);
   const int modifier = state ? wm_xr_tools_modifier_get(state) : 0;
+  const bool snap = (state ? state->tools.snap : false) != ((modifier & KM_CTRL) != 0);
+  /* Vertex snapping moves only (no rotation or scale increments). */
+  bool snap_vertex = snap && state && state->tools.snap_target == XR_SNAP_TARGET_VERTEX;
+  const bool snap_increment = snap && !snap_vertex;
+
+  const int items_num = wm_xr_transform_items_num(data);
+  Vector<float4x4> ends(items_num);
+  /* Axes the vertex snapping offset is limited to. */
+  int axis_mask = 0;
+  float axes[3][3];
+  unit_m3(axes);
 
   if (data->handle != -1) {
-    const bool snap = (state ? state->tools.snap : false) != ((modifier & KM_CTRL) != 0);
-    wm_xr_transform_apply_handle(C, op, data, actiondata, snap, (modifier & KM_SHIFT) != 0);
-    return;
-  }
-
-  float frame[4][4];
-  wm_xr_transform_frame_get(actiondata, frame);
-
-  /* Switching between one and two hands starts a new grab from the current state, so nothing
-   * jumps. */
-  if (actiondata->bimanual != data->bimanual_prev) {
-    wm_xr_transform_start_store(data, frame);
-    data->bimanual_prev = actiondata->bimanual;
-  }
-
-  /* Precision mode (virtual Shift): damp the controller movement. */
-  if (modifier & KM_SHIFT) {
-    float damped[4][4];
-    interp_m4_m4m4(damped, data->frame_start, frame, tools_precision_factor);
-    copy_m4_m4(frame, damped);
-  }
-
-  float frame_start_inv[4][4], delta[4][4];
-  invert_m4_m4(frame_start_inv, data->frame_start);
-  mul_m4_m4m4(delta, frame, frame_start_inv);
-
-  XrTransformSettings settings;
-  settings.axes = state ? state->tools.constraint_axes : 0;
-  settings.local = state ? state->tools.constraint_local : false;
-  settings.snap = (state ? state->tools.snap : false) != ((modifier & KM_CTRL) != 0);
-  settings.snap_location = RNA_float_get(op->ptr, "snap_location");
-  settings.snap_rotation = RNA_float_get(op->ptr, "snap_rotation");
-  settings.snap_scale = RNA_float_get(op->ptr, "snap_scale");
-
-  if (data->obedit) {
-    /* Edit mode: transform the selection as one rigid piece around its center. */
-    float center[3] = {0.0f};
-    for (const float3 &co : data->vert_start) {
-      add_v3_v3(center, co);
+    float delta[4][4];
+    wm_xr_transform_handle_delta(
+        op, data, actiondata, snap_increment, (modifier & KM_SHIFT) != 0, delta);
+    for (int i = 0; i < items_num; i++) {
+      ends[i] = float4x4(delta) * wm_xr_transform_item_start(data, i);
     }
-    mul_v3_fl(center, 1.0f / float(data->vert_start.size()));
-    float start[4][4], end[4][4], end_constrained[4][4];
-    unit_m4(start);
-    copy_v3_v3(start[3], center);
-    mul_m4_m4m4(end, delta, start);
-    float basis[3][3];
-    copy_m3_m4(basis, data->obedit->object_to_world().ptr());
-    wm_xr_transform_constrain(settings, start, end, basis, end_constrained);
-
-    float start_inv[4][4], vert_delta[4][4];
-    invert_m4_m4(start_inv, start);
-    mul_m4_m4m4(vert_delta, end_constrained, start_inv);
-
-    const float4x4 &imat = data->obedit->world_to_object();
-    for (int i = 0; i < data->verts.size(); i++) {
-      float co[3];
-      mul_v3_m4v3(co, vert_delta, data->vert_start[i]);
-      mul_v3_m4v3(data->verts[i]->co, imat.ptr(), co);
+    if (data->handle / 3 == XR_HANDLE_MOVE) {
+      axis_mask = 1;
+      copy_v3_v3(axes[0], data->handle_axis);
     }
-    EditMesh *em = BKE_editmesh_from_object(data->obedit);
-    if (em) {
-      EDBM_mesh_normals_update(em->bm);
+    else {
+      snap_vertex = false;
     }
-    DEG_id_tag_update(static_cast<ID *>(data->obedit->data), ID_RECALC_GEOMETRY);
-    WM_event_add_notifier(C, NC_GEOM | ND_DATA, data->obedit->data);
-    return;
+  }
+  else {
+    float frame[4][4];
+    wm_xr_transform_frame_get(actiondata, frame);
+
+    /* Switching between one and two hands starts a new grab from the current state, so nothing
+     * jumps. */
+    if (actiondata->bimanual != data->bimanual_prev) {
+      wm_xr_transform_start_store(data, frame);
+      data->bimanual_prev = actiondata->bimanual;
+    }
+
+    /* Precision mode (virtual Shift): damp the controller movement. */
+    if (modifier & KM_SHIFT) {
+      float damped[4][4];
+      interp_m4_m4m4(damped, data->frame_start, frame, tools_precision_factor);
+      copy_m4_m4(frame, damped);
+    }
+
+    float frame_start_inv[4][4], delta[4][4];
+    invert_m4_m4(frame_start_inv, data->frame_start);
+    mul_m4_m4m4(delta, frame, frame_start_inv);
+
+    XrTransformSettings settings;
+    settings.axes = state ? state->tools.constraint_axes : 0;
+    settings.local = state ? state->tools.constraint_local : false;
+    settings.snap = snap_increment;
+    settings.snap_location = RNA_float_get(op->ptr, "snap_location");
+    settings.snap_rotation = RNA_float_get(op->ptr, "snap_rotation");
+    settings.snap_scale = RNA_float_get(op->ptr, "snap_scale");
+
+    if (data->obedit) {
+      /* Edit mode: transform the selection as one rigid piece around its center. */
+      float center[3] = {0.0f};
+      for (const float3 &co : data->vert_start) {
+        add_v3_v3(center, co);
+      }
+      mul_v3_fl(center, 1.0f / float(data->vert_start.size()));
+      float start[4][4], end[4][4], end_constrained[4][4];
+      unit_m4(start);
+      copy_v3_v3(start[3], center);
+      mul_m4_m4m4(end, delta, start);
+      float basis[3][3];
+      copy_m3_m4(basis, data->obedit->object_to_world().ptr());
+      wm_xr_transform_constrain(settings, start, end, basis, end_constrained);
+
+      float start_inv[4][4], vert_delta[4][4];
+      invert_m4_m4(start_inv, start);
+      mul_m4_m4m4(vert_delta, end_constrained, start_inv);
+      ends[0] = float4x4(vert_delta);
+      if (settings.local) {
+        copy_m3_m3(axes, basis);
+      }
+    }
+    else {
+      for (int i = 0; i < items_num; i++) {
+        const float4x4 start = wm_xr_transform_item_start(data, i);
+        float end[4][4], end_constrained[4][4], basis[3][3];
+        if (!data->pchans.is_empty() && data->pchan_connected[i]) {
+          /* Connected bone: the head stays, the bone turns towards the hand. */
+          float head[3], v0[3], v1[3];
+          copy_v3_v3(head, start.location());
+          sub_v3_v3v3(v0, data->frame_start[3], head);
+          sub_v3_v3v3(v1, frame[3], head);
+          copy_m4_m4(end, start.ptr());
+          if (normalize_v3(v0) > 1e-6f && normalize_v3(v1) > 1e-6f) {
+            float rot[3][3], rot4[4][4], pivot[4][4], pivot_inv[4][4], swing[4][4];
+            rotation_between_vecs_to_mat3(rot, v0, v1);
+            copy_m4_m3(rot4, rot);
+            unit_m4(pivot);
+            copy_v3_v3(pivot[3], head);
+            invert_m4_m4(pivot_inv, pivot);
+            mul_m4_series(swing, pivot, rot4, pivot_inv);
+            mul_m4_m4m4(end, swing, start.ptr());
+          }
+        }
+        else {
+          mul_m4_m4m4(end, delta, start.ptr());
+        }
+        copy_m3_m4(basis, start.ptr());
+        wm_xr_transform_constrain(settings, start.ptr(), end, basis, end_constrained);
+        ends[i] = float4x4(end_constrained);
+        if (i == 0 && settings.local) {
+          copy_m3_m3(axes, basis);
+        }
+      }
+    }
+    axis_mask = settings.axes;
   }
 
-  for (int i = 0; i < data->objects.size(); i++) {
-    Object *ob = data->objects[i];
-    const float4x4 &start = data->object_start[i];
-    float end[4][4], end_constrained[4][4], basis[3][3];
-    mul_m4_m4m4(end, delta, start.ptr());
-    copy_m3_m4(basis, start.ptr());
-    wm_xr_transform_constrain(settings, start.ptr(), end, basis, end_constrained);
-    BKE_object_apply_mat4(ob, end_constrained, true, true);
-    DEG_id_tag_update(&ob->id, ID_RECALC_TRANSFORM);
-    WM_event_add_notifier(C, NC_OBJECT | ND_TRANSFORM, ob);
+  bool snapped = false;
+  if (snap_vertex && items_num > 0) {
+    float offset[3];
+    if (wm_xr_transform_snap_vertex(C, state, data, ends, offset)) {
+      if (axis_mask) {
+        /* Only along the constraint axes. */
+        normalize_m3(axes);
+        float limited[3] = {0.0f, 0.0f, 0.0f};
+        for (int i = 0; i < 3; i++) {
+          if (axis_mask & (1 << i)) {
+            madd_v3_v3fl(limited, axes[i], dot_v3v3(offset, axes[i]));
+          }
+        }
+        copy_v3_v3(offset, limited);
+      }
+      for (float4x4 &end : ends) {
+        end.location() += float3(offset);
+      }
+      snapped = true;
+    }
   }
+  if (state) {
+    state->tools.snap_point_visible = snapped;
+  }
+  wm_xr_transform_write(C, data, ends);
 }
 
-static void wm_xr_transform_uninit(wmOperator *op)
+/** RNA paths of the transform channels to key (location, rotation for \a rotmode, scale). */
+static Vector<RNAPath> wm_xr_transform_key_paths(const short rotmode, const bool location)
+{
+  Vector<RNAPath> paths;
+  if (location) {
+    paths.append({"location"});
+  }
+  paths.append({animrig::get_rotation_mode_path(eRotationModes(rotmode))});
+  paths.append({"scale"});
+  return paths;
+}
+
+/** Auto-keying (when enabled in the scene): key the moved objects or bones, like the transform. */
+static void wm_xr_transform_autokey(bContext *C, XrTransformData *data)
+{
+  Scene *scene = CTX_data_scene(C);
+  if (!scene || data->obedit || !animrig::is_autokey_on(scene)) {
+    return;
+  }
+  for (int i = 0; i < data->pchans.size(); i++) {
+    bPoseChannel *pchan = data->pchans[i];
+    animrig::autokeyframe_pose_channel(
+        C,
+        scene,
+        data->pchan_objects[i],
+        pchan,
+        wm_xr_transform_key_paths(pchan->rotmode, !data->pchan_connected[i]),
+        0);
+  }
+  for (Object *ob : data->objects) {
+    animrig::autokeyframe_object(C, scene, ob, wm_xr_transform_key_paths(ob->rotmode, true));
+  }
+  WM_event_add_notifier(C, NC_ANIMATION | ND_KEYFRAME | NA_EDITED, nullptr);
+}
+
+static void wm_xr_transform_uninit(bContext *C, wmOperator *op)
 {
   XrTransformData *data = static_cast<XrTransformData *>(op->customdata);
+  if (data) {
+    wm_xr_snap_targets_free(data->snap_targets);
+  }
+  if (wmXrSessionState *state = wm_xr_tools_state_get(C)) {
+    state->tools.snap_point_visible = false;
+  }
   MEM_delete(data);
   op->customdata = nullptr;
 }
@@ -1103,9 +1420,9 @@ static wmOperatorStatus wm_xr_transform_grab_exec(bContext * /*C*/, wmOperator *
   return OPERATOR_CANCELLED;
 }
 
-static void wm_xr_transform_grab_cancel(bContext * /*C*/, wmOperator *op)
+static void wm_xr_transform_grab_cancel(bContext *C, wmOperator *op)
 {
-  wm_xr_transform_uninit(op);
+  wm_xr_transform_uninit(C, op);
 }
 
 static wmOperatorStatus wm_xr_transform_grab_modal(bContext *C,
@@ -1123,15 +1440,18 @@ static wmOperatorStatus wm_xr_transform_grab_modal(bContext *C,
       wm_xr_transform_apply(C, op, data, actiondata);
       return OPERATOR_RUNNING_MODAL;
     case KM_RELEASE: {
-      const bool edit_mode = data->obedit != nullptr;
-      wm_xr_transform_uninit(op);
-      ED_undo_push(C, edit_mode ? "XR Transform Mesh" : "XR Transform");
+      const char *undo_name = data->obedit             ? "XR Transform Mesh" :
+                              !data->pchans.is_empty() ? "XR Transform Pose" :
+                                                         "XR Transform";
+      wm_xr_transform_autokey(C, data);
+      wm_xr_transform_uninit(C, op);
+      ED_undo_push(C, undo_name);
       return OPERATOR_FINISHED;
     }
     default:
       /* XR events currently only support press and release. */
       BLI_assert_unreachable();
-      wm_xr_transform_uninit(op);
+      wm_xr_transform_uninit(C, op);
       return OPERATOR_CANCELLED;
   }
 }
@@ -1506,7 +1826,8 @@ static void wm_xr_tools_command_exec(bContext *C,
     case XR_UI_COMMAND_MODE_SCULPT:
     case XR_UI_COMMAND_MODE_VERTEX_PAINT:
     case XR_UI_COMMAND_MODE_WEIGHT_PAINT:
-    case XR_UI_COMMAND_MODE_TEXTURE_PAINT: {
+    case XR_UI_COMMAND_MODE_TEXTURE_PAINT:
+    case XR_UI_COMMAND_MODE_POSE: {
       if (!CTX_data_active_object(C)) {
         BKE_report(op->reports, RPT_WARNING, "No active object to change the mode of");
         break;
@@ -1516,6 +1837,7 @@ static void wm_xr_tools_command_exec(bContext *C,
                          (command == XR_UI_COMMAND_MODE_SCULPT)       ? "SCULPT" :
                          (command == XR_UI_COMMAND_MODE_VERTEX_PAINT) ? "VERTEX_PAINT" :
                          (command == XR_UI_COMMAND_MODE_WEIGHT_PAINT) ? "WEIGHT_PAINT" :
+                         (command == XR_UI_COMMAND_MODE_POSE)         ? "POSE" :
                                                                         "TEXTURE_PAINT";
       wm_xr_tools_operator_call(C, "OBJECT_OT_mode_set", [&](PointerRNA &ptr) {
         RNA_enum_set_identifier(C, &ptr, "mode", mode);

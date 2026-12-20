@@ -14,6 +14,9 @@
 #include "GHOST_IXrContext.hh"
 #include "GHOST_Types.hh"
 
+#include "BLI_math_vector_types.hh"
+#include "BLI_span.hh"
+
 #include "DNA_listBase.h"
 #include "DNA_vec_types.h"
 #include "DNA_xr_types.h"
@@ -327,6 +330,7 @@ enum eXrUiCommand {
   XR_UI_COMMAND_SELECT_MODE_FACE,
   /** Leave VR: save the window layout and stop the session (`wm.xr_mode_switch`). */
   XR_UI_COMMAND_DESKTOP,
+  XR_UI_COMMAND_MODE_POSE,
   /** Activate a tool of the toolbar: the index into the VR tool list is added to this. */
   XR_UI_COMMAND_TOOL_SET_FIRST = 1000,
 };
@@ -377,6 +381,19 @@ enum eXrHoverType {
   XR_HOVER_FACE,
   /** A transform handle of the selection, see #wmXrDirectHandles. */
   XR_HOVER_HANDLE,
+  /** A bone in pose mode. */
+  XR_HOVER_BONE,
+};
+
+/** What transforms snap to (#wmXrToolsState::snap_target). */
+enum eXrSnapTarget {
+  /** Increments: location, rotation and scale steps (see #WM_OT_xr_transform_grab). */
+  XR_SNAP_TARGET_INCREMENT = 0,
+  /**
+   * Vertices: the moved geometry (vertices, object origins, bone heads) closest to a vertex of
+   * the other geometry jumps onto it, only the location snaps (see `wm_xr_snap.cc`).
+   */
+  XR_SNAP_TARGET_VERTEX = 1,
 };
 
 /** Handles at the selection: for each axis an arrow (move), a ring (rotate) and a cube (scale). */
@@ -425,8 +442,16 @@ struct wmXrToolsState {
   int constraint_axes;
   /** Constraint axes are the object's local axes instead of global ones. */
   bool constraint_local;
-  /** Snap transforms to increments (the virtual Ctrl key inverts this). */
+  /** Snap transforms (the virtual Ctrl key inverts this). */
   bool snap;
+  /** What to snap to (#eXrSnapTarget). */
+  int snap_target;
+  /** Vertex snapping of a running grab: the snapped source and target (world space). */
+  bool snap_point_visible;
+  float snap_point_source[3];
+  float snap_point_target[3];
+  /** The active object is an armature (offers pose mode in the mode menu). */
+  bool active_is_armature;
   /** Object mode of the context (#eContextObjectMode) at the last update, for the tool menu. */
   int ctx_mode;
 
@@ -947,6 +972,8 @@ void wm_xr_tools_update(bContext *C, wmXrSessionState *state);
 /* `wm_xr_direct.cc` */
 
 void wm_xr_direct_update(bContext *C, wmXrSessionState *state);
+/** World units per real meter (the VR world can be scaled with two-handed navigation). */
+float wm_xr_direct_scale(const wmWindowManager *wm, const wmXrSessionState *state);
 void wm_xr_direct_draw(const bContext *C, wmXrSessionState *state);
 void wm_xr_direct_free(wmXrSessionState *state);
 /** Index of the hand (0: left, 1: right) of a controller sub-action path. */
@@ -962,6 +989,29 @@ int wm_xr_direct_grab_select(bContext *C,
                              const char *subaction_path,
                              bool toggle);
 void wm_xr_direct_operatortypes_register();
+
+/* `wm_xr_snap.cc` */
+
+/** Vertices to snap to, collected once at the start of a grab. */
+struct wmXrSnapTargets;
+/**
+ * Collect the vertices of the visible objects (and origins of objects without geometry) to snap
+ * to, in world space. Left out: \a exclude (moved objects, their children move along) and the
+ * selected vertices of the mesh in edit mode (they move).
+ */
+wmXrSnapTargets *wm_xr_snap_targets_create(bContext *C, Span<const Object *> exclude);
+void wm_xr_snap_targets_free(wmXrSnapTargets *targets);
+/**
+ * The pair of a moved point (\a sources, world space) and a target within \a radius that are
+ * closest to each other. \return False if there is none.
+ */
+bool wm_xr_snap_targets_find(const wmXrSnapTargets *targets,
+                             Span<float3> sources,
+                             float radius,
+                             int *r_source,
+                             float r_target[3]);
+/** Snap distance in world units (a few centimeters in real space). */
+float wm_xr_snap_radius(const wmWindowManager *wm, const wmXrSessionState *state);
 
 bool wm_xr_tools_action_is_allowed(const wmXrSessionState *state,
                                    const wmXrAction *action,
