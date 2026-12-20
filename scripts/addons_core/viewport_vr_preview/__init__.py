@@ -26,8 +26,9 @@ if "bpy" in locals():
     importlib.reload(operators)
     importlib.reload(properties)
     importlib.reload(preferences)
+    importlib.reload(vr_mode)
 else:
-    from . import action_map, actionmap_editor, gui, operators, properties, preferences
+    from . import action_map, actionmap_editor, gui, operators, properties, preferences, vr_mode
 
 import bpy
 
@@ -43,6 +44,7 @@ def register():
     operators.register()
     properties.register()
     preferences.register()
+    vr_mode.register()
 
 
 def unregister():
@@ -56,3 +58,4 @@ def unregister():
     operators.unregister()
     properties.unregister()
     preferences.unregister()
+    vr_mode.unregister()

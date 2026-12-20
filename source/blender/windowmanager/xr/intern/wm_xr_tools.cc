@@ -1400,6 +1400,15 @@ static void wm_xr_tools_command_exec(bContext *C,
       wm_xr_tools_operator_call(C, "WM_OT_save_mainfile", nullptr);
       break;
     }
+    case XR_UI_COMMAND_DESKTOP:
+      /* The VR add-on saves the window layout for the next start and stops the session. */
+      if (WM_operatortype_find("WM_OT_xr_mode_switch", true)) {
+        wm_xr_tools_operator_call(C, "WM_OT_xr_mode_switch", nullptr);
+      }
+      else {
+        BKE_report(op->reports, RPT_WARNING, "Enable the VR add-on to switch to the desktop");
+      }
+      break;
     case XR_UI_COMMAND_DELETE:
       if (obedit && obedit->type == OB_MESH) {
         const short selectmode = CTX_data_scene(C)->toolsettings->selectmode;

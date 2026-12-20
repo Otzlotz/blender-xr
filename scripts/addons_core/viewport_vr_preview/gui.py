@@ -54,6 +54,10 @@ class VIEW3D_PT_vr_session(VRButtonsPanel, Panel):
 
         layout.operator("wm.xr_session_toggle", text=toggle_info[0],
                         translate=False, icon=toggle_info[1])
+        # One button: VR with the windows of the last session, or back to the desktop.
+        layout.operator("wm.xr_mode_switch",
+                        text=iface_("Back to Desktop") if is_session_running else iface_("Switch to VR"),
+                        translate=False, icon='WINDOW' if is_session_running else 'VIEW_CAMERA')
 
         row = layout.box().row()
         row.alignment = 'CENTER'
@@ -100,12 +104,23 @@ class VIEW3D_PT_vr_ui_windows(VRButtonsPanel, Panel):
 
         layout.operator("wm.xr_ui_panel_toggle", text="Toggle This Window in VR")
 
-        layout.label(text="Window Layouts")
+        layout.label(text="Save Layout")
         row = layout.row(align=True)
         row.prop(wm, "vr_ui_layout_name", text="")
         props = row.operator("wm.xr_ui_layout_save", text="", icon='FILE_TICK')
         props.name = wm.vr_ui_layout_name
 
+        layout.label(text="Templates")
+        flow = layout.grid_flow(columns=2, even_columns=True, align=True)
+        from .vr_mode import LAYOUT_TEMPLATES
+        for identifier, name, _description in LAYOUT_TEMPLATES:
+            flow.operator("wm.xr_ui_layout_template", text=name).template = identifier
+
+        addon = context.preferences.addons.get(__package__)
+        if addon and addon.preferences:
+            layout.prop(addon.preferences, "start_windows", text="On Start")
+
+        layout.label(text="Saved Layouts")
         names = vr_ui_layout_names()
         if not names:
             col = layout.column()

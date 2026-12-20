@@ -45,8 +45,11 @@
 #include "BLI_string.hh"
 #include "BLI_time.hh"
 #include "BLI_vector.hh"
+#include "BLO_readfile.hh"
+#include "BLT_translation.hh"
 
 #include "BKE_appdir.hh"
+#include "BKE_lib_id.hh"
 #include "BKE_context.hh"
 #include "BKE_global.hh"
 #include "BKE_idprop.hh"
@@ -351,17 +354,27 @@ static bool wm_xr_ui_panel_place(wmXrSessionState *state, wmXrUiPanel &panel)
     copy_v3_fl3(forward, 0.0f, 1.0f, 0.0f);
   }
 
-  /* 0, +1, -1, +2, -2, ... steps for each panel that is placed already. */
-  int placed = 0;
-  for (const wmXrUiPanel &other : state->ui_panel.panels) {
-    if (other.win && other.is_placed && &other != &panel) {
-      placed++;
-    }
+  float yaw = 0.0f, height = -ui_panel_height_offset, distance = ui_panel_distance;
+  if (panel.has_placement) {
+    /* From a layout template. */
+    yaw = panel.placement_yaw;
+    height = panel.placement_height;
+    distance = panel.placement_distance;
   }
-  const int step = (placed + 1) / 2 * ((placed % 2) ? -1 : 1);
-  if (step != 0) {
+  else {
+    /* 0, +1, -1, +2, -2, ... steps for each panel that is placed already. */
+    int placed = 0;
+    for (const wmXrUiPanel &other : state->ui_panel.panels) {
+      if (other.win && other.is_placed && &other != &panel) {
+        placed++;
+      }
+    }
+    const int step = (placed + 1) / 2 * ((placed % 2) ? -1 : 1);
+    yaw = ui_panel_placement_angle * float(step);
+  }
+  if (yaw != 0.0f) {
     float rot[3][3];
-    axis_angle_to_mat3_single(rot, 'Z', DEG2RADF(ui_panel_placement_angle * float(step)));
+    axis_angle_to_mat3_single(rot, 'Z', DEG2RADF(yaw));
     mul_m3_v3(rot, forward);
   }
 
@@ -377,10 +390,11 @@ static bool wm_xr_ui_panel_place(wmXrSessionState *state, wmXrUiPanel &panel)
   copy_v3_v3(mat[0], x_axis);
   copy_v3_v3(mat[1], y_axis);
   copy_v3_v3(mat[2], z_axis);
-  madd_v3_v3v3fl(mat[3], viewer_mat[3], forward, ui_panel_distance);
-  mat[3][2] -= ui_panel_height_offset;
+  madd_v3_v3v3fl(mat[3], viewer_mat[3], forward, distance);
+  mat[3][2] += height;
 
   panel.is_placed = true;
+  panel.has_placement = false;
   return true;
 }
 
@@ -1891,6 +1905,7 @@ static void wm_xr_ui_wrist_build(wmXrSessionState *state)
       {XR_UI_COMMAND_SAVE, "Save"},
       {XR_UI_MENU_ITEM_TOOL_MODE, wm_xr_ui_tool_mode_label(tools.mode)},
       {XR_UI_MENU_ITEM_WINDOWS, ui.panels_hidden ? "Show Windows" : "Hide Windows"},
+      {XR_UI_COMMAND_DESKTOP, "Back to Desktop"},
   };
   const int items_len = int(ARRAY_SIZE(items));
 
@@ -3129,6 +3144,33 @@ static bool wm_xr_ui_layout_parse_line(const char *line, XrUiLayoutEntry &r_entr
          wm_xr_ui_layout_read_mat(&mats, r_entry.anchor_mat_world);
 }
 
+/**
+ * A window showing \a workspace that is not shown in VR yet, or a new window (a copy of
+ * \a win_ctx) switched to the workspace.
+ */
+static wmWindow *wm_xr_ui_layout_window_ensure(bContext *C,
+                                               wmWindowManager *wm,
+                                               const wmXrUiPanelState &ui,
+                                               wmWindow *win_ctx,
+                                               WorkSpace *workspace)
+{
+  for (wmWindow &other : wm->windows) {
+    if (WM_window_get_active_workspace(&other) == workspace &&
+        wm_xr_ui_panel_index_of_window(ui, &other) == -1 && !other.parent)
+    {
+      return &other;
+    }
+  }
+  if (!win_ctx) {
+    return nullptr;
+  }
+  wmWindow *win = wm_window_copy_test(C, win_ctx, true, false);
+  if (win) {
+    WM_window_set_active_workspace(C, win, workspace);
+  }
+  return win;
+}
+
 static wmOperatorStatus wm_xr_ui_layout_load_exec(bContext *C, wmOperator *op)
 {
   Main *bmain = CTX_data_main(C);
@@ -3167,26 +3209,8 @@ static wmOperatorStatus wm_xr_ui_layout_load_exec(bContext *C, wmOperator *op)
   for (const XrUiLayoutEntry &entry : entries) {
     WorkSpace *workspace = static_cast<WorkSpace *>(
         BLI_findstring(&bmain->workspaces, entry.workspace, offsetof(ID, name) + 2));
-    if (!workspace) {
-      skipped++;
-      continue;
-    }
-    /* A window with this workspace that is not shown yet, or a new one. */
-    wmWindow *win = nullptr;
-    for (wmWindow &other : wm->windows) {
-      if (WM_window_get_active_workspace(&other) == workspace &&
-          wm_xr_ui_panel_index_of_window(ui, &other) == -1 && !other.parent)
-      {
-        win = &other;
-        break;
-      }
-    }
-    if (!win && win_ctx) {
-      win = wm_window_copy_test(C, win_ctx, true, false);
-      if (win) {
-        WM_window_set_active_workspace(C, win, workspace);
-      }
-    }
+    wmWindow *win = workspace ? wm_xr_ui_layout_window_ensure(C, wm, ui, win_ctx, workspace) :
+                                nullptr;
     if (!win) {
       skipped++;
       continue;
@@ -3258,6 +3282,181 @@ static void WM_OT_xr_ui_layout_load(wmOperatorType *ot)
   wm_xr_ui_layout_name_prop(ot);
 }
 
+/**
+ * Built-in VR layouts ("VR workspace templates"): windows of the default workspaces, placed
+ * around the viewer so the scene in front stays free for direct editing. Workspaces missing in
+ * the file are appended from the default startup file, like "Add Workspace > General" does.
+ */
+struct XrUiLayoutTemplateWindow {
+  /** Name of a workspace of the default startup file. */
+  const char *workspace;
+  /** Degrees around the viewer, positive is to the left. */
+  float yaw;
+  /** Height of the panel center relative to the eyes. */
+  float height;
+  float distance;
+  /** Physical panel size factor and interface scale of the window. */
+  float scale;
+  float ui_scale;
+};
+
+struct XrUiLayoutTemplate {
+  /** For reports, the RNA enum of the operator has the UI names. */
+  const char *label;
+  Span<XrUiLayoutTemplateWindow> windows;
+};
+
+static const XrUiLayoutTemplateWindow ui_template_modeling[] = {
+    {"Modeling", -40.0f, -0.15f, 0.8f, 1.2f, 1.5f},
+};
+static const XrUiLayoutTemplateWindow ui_template_sculpting[] = {
+    {"Sculpting", -55.0f, -0.2f, 0.75f, 1.0f, 1.5f},
+};
+static const XrUiLayoutTemplateWindow ui_template_shading[] = {
+    {"Shading", -35.0f, -0.05f, 0.9f, 1.4f, 1.4f},
+    {"Layout", 50.0f, -0.2f, 0.75f, 0.9f, 1.5f},
+};
+static const XrUiLayoutTemplateWindow ui_template_animation[] = {
+    {"Animation", 0.0f, -0.4f, 0.8f, 1.3f, 1.4f},
+    {"Layout", 50.0f, -0.2f, 0.75f, 0.9f, 1.5f},
+};
+static const XrUiLayoutTemplateWindow ui_template_uv[] = {
+    {"UV Editing", -35.0f, -0.1f, 0.85f, 1.3f, 1.5f},
+};
+
+/** Same order as the "template" enum of #WM_OT_xr_ui_layout_template. */
+static const XrUiLayoutTemplate ui_layout_templates[] = {
+    {"Modeling", ui_template_modeling},
+    {"Sculpting", ui_template_sculpting},
+    {"Shading", ui_template_shading},
+    {"Animation", ui_template_animation},
+    {"UV Editing", ui_template_uv},
+};
+
+/** Find a workspace by its (untranslated or translated) name, append it if missing. */
+static WorkSpace *wm_xr_ui_layout_template_workspace_ensure(bContext *C, const char *name)
+{
+  Main *bmain = CTX_data_main(C);
+  const char *name_translated = CTX_DATA_(BLT_I18NCONTEXT_ID_WORKSPACE, name);
+  for (const char *candidate : {name, name_translated}) {
+    if (WorkSpace *workspace = static_cast<WorkSpace *>(
+            BLI_findstring(&bmain->workspaces, candidate, offsetof(ID, name) + 2)))
+    {
+      return workspace;
+    }
+  }
+
+  WorkSpace *workspace = reinterpret_cast<WorkSpace *>(
+      WM_file_append_datablock(bmain,
+                               CTX_data_scene(C),
+                               CTX_data_view_layer(C),
+                               nullptr,
+                               BLO_EMBEDDED_STARTUP_BLEND,
+                               ID_WS,
+                               name,
+                               BLO_LIBLINK_APPEND_RECURSIVE));
+  if (!workspace) {
+    return nullptr;
+  }
+  if (BLT_translate_new_dataname()) {
+    BKE_libblock_rename(*bmain, workspace->id, name_translated);
+  }
+  BLO_update_defaults_workspace(workspace, nullptr);
+  return workspace;
+}
+
+static wmOperatorStatus wm_xr_ui_layout_template_exec(bContext *C, wmOperator *op)
+{
+  wmWindowManager *wm = CTX_wm_manager(C);
+  wmWindow *win_ctx = CTX_wm_window(C);
+  if (!WM_xr_session_is_ready(&wm->xr)) {
+    BKE_report(op->reports, RPT_ERROR, "Start a VR session first");
+    return OPERATOR_CANCELLED;
+  }
+  wmXrSessionState *state = &wm->xr.runtime->session_state;
+  wmXrUiPanelState &ui = state->ui_panel;
+
+  const int template_index = RNA_enum_get(op->ptr, "template");
+  if (template_index < 0 || template_index >= int(ARRAY_SIZE(ui_layout_templates))) {
+    return OPERATOR_CANCELLED;
+  }
+  const XrUiLayoutTemplate &layout_template = ui_layout_templates[template_index];
+
+  wm_xr_ui_panel_remove_all(wm, state);
+
+  int loaded = 0, skipped = 0;
+  for (const XrUiLayoutTemplateWindow &entry : layout_template.windows) {
+    WorkSpace *workspace = wm_xr_ui_layout_template_workspace_ensure(C, entry.workspace);
+    wmWindow *win = workspace ? wm_xr_ui_layout_window_ensure(C, wm, ui, win_ctx, workspace) :
+                                nullptr;
+    const int index = win ? wm_xr_ui_panel_add(state, win, entry.ui_scale) : -1;
+    if (index == -1) {
+      skipped++;
+      continue;
+    }
+    /* Placed around the viewer on the next update, once the viewer pose is known. */
+    wmXrUiPanel &panel = ui.panels[index];
+    panel.scale = entry.scale;
+    panel.has_placement = true;
+    panel.placement_yaw = entry.yaw;
+    panel.placement_height = entry.height;
+    panel.placement_distance = entry.distance;
+    loaded++;
+  }
+
+  WM_event_add_notifier(C, NC_SCREEN | ND_WORKSPACE_SET, nullptr);
+  if (skipped) {
+    BKE_reportf(op->reports,
+                RPT_WARNING,
+                "VR layout template \"%s\": %d window(s), %d failed",
+                layout_template.label,
+                loaded,
+                skipped);
+  }
+  return OPERATOR_FINISHED;
+}
+
+static void WM_OT_xr_ui_layout_template(wmOperatorType *ot)
+{
+  ot->name = "Load VR Layout Template";
+  ot->idname = "WM_OT_xr_ui_layout_template";
+  ot->description =
+      "Show a ready-made arrangement of windows in VR (missing workspaces are added to the "
+      "file)";
+  ot->exec = wm_xr_ui_layout_template_exec;
+  ot->poll = wm_xr_ui_panel_toggle_poll;
+  ot->flag = OPTYPE_REGISTER;
+
+  /* Same order as #ui_layout_templates. */
+  static const EnumPropertyItem templates[] = {
+      {0,
+       "MODELING",
+       0,
+       "Modeling",
+       "Modeling workspace to the right, the scene in front stays free for direct editing"},
+      {1, "SCULPTING", 0, "Sculpting", "Sculpting workspace to the right, out of the way"},
+      {2,
+       "SHADING",
+       0,
+       "Shading",
+       "Large Shading workspace (shader editor, material preview) to the right, Layout to the "
+       "left"},
+      {3,
+       "ANIMATION",
+       0,
+       "Animation",
+       "Animation workspace (dope sheet, timeline) low in front, Layout to the left"},
+      {4, "UV", 0, "UV Editing", "UV Editing workspace to the right"},
+  };
+  static_assert(ARRAY_SIZE(templates) == ARRAY_SIZE(ui_layout_templates));
+  rna::StructBuilder srna = ot->srna;
+  srna.add_enum("template")
+      .label("Template")
+      .description("Arrangement of windows to show in VR")
+      .items(templates)
+      .default_value(0);
+}
+
 /** \} */
 
 static void WM_OT_xr_ui_radial_stick(wmOperatorType *ot)
@@ -3291,6 +3490,7 @@ void wm_xr_ui_panel_operatortypes_register()
   WM_operatortype_append(WM_OT_xr_ui_radial_stick);
   WM_operatortype_append(WM_OT_xr_ui_layout_save);
   WM_operatortype_append(WM_OT_xr_ui_layout_load);
+  WM_operatortype_append(WM_OT_xr_ui_layout_template);
 }
 
 /** \} */

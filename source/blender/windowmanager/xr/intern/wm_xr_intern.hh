@@ -167,6 +167,15 @@ struct wmXrUiPanel {
 
   /** Whether #mat_base is set, the panel is placed lazily once the viewer pose is known. */
   bool is_placed;
+  /**
+   * Placement relative to the viewer for the lazy placement (from a VR layout template):
+   * #placement_yaw (degrees, positive is to the left), height offset and distance. Without it,
+   * panels are placed next to each other in front of the viewer.
+   */
+  bool has_placement;
+  float placement_yaw;
+  float placement_height;
+  float placement_distance;
   /** Panel transform in base space (without navigation), origin at the panel center. */
   float mat_base[4][4];
   /** Physical size factor (changed with the resize handle). */
@@ -314,6 +323,8 @@ enum eXrUiCommand {
   XR_UI_COMMAND_SELECT_MODE_VERT,
   XR_UI_COMMAND_SELECT_MODE_EDGE,
   XR_UI_COMMAND_SELECT_MODE_FACE,
+  /** Leave VR: save the window layout and stop the session (`wm.xr_mode_switch`). */
+  XR_UI_COMMAND_DESKTOP,
   /** Activate a tool of the toolbar: the index into the VR tool list is added to this. */
   XR_UI_COMMAND_TOOL_SET_FIRST = 1000,
 };
