@@ -1,0 +1,203 @@
+# Builds of the Blender XR fork for Linux and Windows (x64).
+#
+# The results are uploaded as workflow artifacts (Actions tab > run > Artifacts), nothing is
+# published as a release. Pre-compiled libraries and LFS files come from projects.blender.org,
+# the fork on GitHub has no LFS objects.
+#
+# Started by hand ("Run workflow", only offered once this file is on the default branch) or by a
+# push to the XR branch. A full build takes a few hours on the free runners.
+
+name: XR builds
+
+on:
+  workflow_dispatch:
+    inputs:
+      windows:
+        description: "Also build for Windows"
+        type: boolean
+        default: true
+  push:
+    branches:
+      - xr-ui
+    paths-ignore:
+      - "**.md"
+      - "doc/**"
+
+concurrency:
+  group: xr-builds-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  LFS_URL: https://projects.blender.org/blender/blender.git/info/lfs
+  # No GPU toolkits on the runners: Cycles GPU kernels are compiled at run time (or not at all).
+  CMAKE_OPTIONS: >-
+    -DWITH_XR_OPENXR=ON
+    -DWITH_CYCLES_CUDA_BINARIES=OFF
+    -DWITH_CYCLES_DEVICE_OPTIX=OFF
+    -DWITH_CYCLES_HIP_BINARIES=OFF
+    -DWITH_CYCLES_DEVICE_HIPRT=OFF
+    -DWITH_CYCLES_ONEAPI_BINARIES=OFF
+    -DWITH_CYCLES_DEVICE_ONEAPI=OFF
+
+jobs:
+  linux:
+    name: Linux x64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          lfs: false
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++-14 ninja-build ccache git-lfs \
+            libx11-dev libxxf86vm-dev libxcursor-dev libxi-dev libxrandr-dev libxinerama-dev \
+            libxkbcommon-dev libwayland-dev libdecor-0-dev wayland-protocols libdbus-1-dev \
+            libegl-dev libgl-dev libvulkan-dev
+
+      - name: Library version
+        id: libs
+        run: echo "sha=$(git rev-parse HEAD:lib/linux_x64)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache libraries
+        uses: actions/cache@v4
+        with:
+          path: lib/linux_x64
+          key: lib-linux_x64-${{ steps.libs.outputs.sha }}
+
+      - name: Fetch libraries and data files
+        run: |
+          git lfs install --skip-smudge
+          if [ ! -f lib/linux_x64/.xr-builds-complete ]; then
+            rm -rf lib/linux_x64
+            git -c submodule."lib/linux_x64".update=checkout submodule update --init --depth 1 lib/linux_x64
+            git -C lib/linux_x64 lfs pull
+            touch lib/linux_x64/.xr-builds-complete
+          fi
+          git -c lfs.url="$LFS_URL" lfs pull --include="release/datafiles/**"
+          du -sh lib/linux_x64
+          df -h /
+
+      - name: Cache ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-linux-${{ github.sha }}
+          restore-keys: ccache-linux-
+
+      - name: Configure
+        env:
+          CC: gcc-14
+          CXX: g++-14
+        run: |
+          ccache --max-size=3G
+          cmake -S . -B ../build -G Ninja \
+            -C build_files/cmake/config/blender_release.cmake \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            $CMAKE_OPTIONS
+
+      - name: Build
+        run: |
+          cmake --build ../build --target install
+          ccache --show-stats
+
+      - name: Smoke test
+        run: ../build/bin/blender --background --factory-startup --python-expr "import bpy; print(bpy.app.version_string, bpy.app.build_options.xr_openxr)"
+
+      - name: Package
+        run: |
+          name="blender-xr-${GITHUB_SHA::8}-linux-x64"
+          mv ../build/bin "../$name"
+          tar -C .. -cJf "../$name.tar.xz" "$name"
+          echo "PACKAGE=$(realpath ../$name.tar.xz)" >> "$GITHUB_ENV"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: blender-xr-linux-x64
+          path: ${{ env.PACKAGE }}
+          compression-level: 0
+          retention-days: 14
+
+  windows:
+    name: Windows x64
+    if: github.event_name == 'push' || inputs.windows
+    runs-on: windows-2022
+    timeout-minutes: 360
+    steps:
+      # The workspace is on D: (more free space than C: on the hosted runners).
+      - name: Long paths
+        run: git config --global core.longpaths true
+
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          lfs: false
+
+      - name: Library version
+        id: libs
+        shell: pwsh
+        run: |
+          $sha = git rev-parse HEAD:lib/windows_x64
+          "sha=$sha" >> $env:GITHUB_OUTPUT
+
+      - name: Cache libraries
+        uses: actions/cache@v4
+        with:
+          path: lib/windows_x64
+          key: lib-windows_x64-${{ steps.libs.outputs.sha }}
+
+      - name: Fetch libraries and data files
+        shell: pwsh
+        run: |
+          git lfs install --skip-smudge
+          if (-not (Test-Path lib\windows_x64\.xr-builds-complete)) {
+            if (Test-Path lib\windows_x64) { Remove-Item -Recurse -Force lib\windows_x64 }
+            git -c submodule."lib/windows_x64".update=checkout submodule update --init --depth 1 lib/windows_x64
+            git -C lib/windows_x64 lfs pull
+            New-Item lib\windows_x64\.xr-builds-complete -ItemType File | Out-Null
+          }
+          git -c lfs.url="$env:LFS_URL" lfs pull --include="release/datafiles/**"
+          Get-PSDrive C, D
+
+      - name: Configure
+        shell: pwsh
+        run: |
+          $options = $env:CMAKE_OPTIONS -split '\s+' | Where-Object { $_ }
+          cmake -S . -B ..\build -G "Visual Studio 17 2022" -A x64 `
+            -C build_files/cmake/config/blender_release.cmake @options
+
+      - name: Build
+        shell: pwsh
+        run: cmake --build ..\build --config Release --target INSTALL -- /m /v:minimal
+
+      - name: Smoke test
+        shell: pwsh
+        run: |
+          ..\build\bin\Release\blender.exe --background --factory-startup --python-expr "import bpy; print(bpy.app.version_string, bpy.app.build_options.xr_openxr)"
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $sha = "${{ github.sha }}".Substring(0, 8)
+          $name = "blender-xr-$sha-windows-x64"
+          Rename-Item ..\build\bin\Release $name
+          Compress-Archive -Path "..\build\bin\$name" -DestinationPath "..\$name.zip"
+          "PACKAGE=$((Resolve-Path "..\$name.zip").Path)" >> $env:GITHUB_ENV
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: blender-xr-windows-x64
+          path: ${{ env.PACKAGE }}
+          compression-level: 0
+          retention-days: 14
