@@ -488,6 +488,29 @@ struct wmXrToolWindowState {
   /** Last cursor position sent to the window (window pixel coordinates). */
   int cursor_xy[2];
   bool has_cursor;
+
+  /** Where the tool acts in the scene (world space), for the overlays drawn in VR. */
+  float overlay_location[3];
+  /** Surface normal at #overlay_location, valid if #overlay_hit. */
+  float overlay_normal[3];
+  /** #overlay_location is on a surface (not just a point on the ray). */
+  bool overlay_hit;
+
+  /** The active tool is a brush of a paint mode: its circle is drawn in VR. */
+  bool has_brush;
+  /** Brush radius in world units, kept while the distance to the surface changes. */
+  float brush_radius_world;
+  /** Radius (world units) the brush acts with at #overlay_location, for its circle in VR. */
+  float brush_radius_draw;
+  /** Brush that #brush_radius_world belongs to (only compared, never accessed). */
+  const void *brush_key;
+  /** Pixel diameter last set for the brush, a different size was set by the user. */
+  int brush_size_sent;
+
+  /** The view moved since the window was last redrawn. */
+  bool redraw_pending;
+  /** Time of the last redraw requested for a moved view. */
+  double redraw_time;
 };
 
 /** What a controller's aim ray points at, for the ray color and input handling. */
