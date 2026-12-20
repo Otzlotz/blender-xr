@@ -298,6 +298,8 @@ enum eXrUiCommand {
   XR_UI_COMMAND_UNDO,
   XR_UI_COMMAND_REDO,
   XR_UI_COMMAND_SAVE,
+  /** Reset the navigation scale (was on A/X, now used for undo/redo). */
+  XR_UI_COMMAND_NAV_RESET_SCALE,
   XR_UI_COMMAND_DELETE,
   XR_UI_COMMAND_DUPLICATE,
   XR_UI_COMMAND_ADD_CUBE,
@@ -513,6 +515,59 @@ struct wmXrToolWindowState {
   double redraw_time;
 };
 
+/**
+ * Controller gestures for running tools (see `wm_xr_gestures.cc`): undo/redo on A/X, axis
+ * switching with the thumbstick, rotating with the wrist and scaling with both hands while a
+ * transform runs in the VR Tool View.
+ */
+struct wmXrGesturesState {
+  /** Controller that holds the undo/redo button, empty if none. */
+  char undo_path[64];
+  /** Time (seconds) the undo/redo button was pressed. */
+  double undo_press_time;
+  /** Time (seconds) of the next redo step while the button is held. */
+  double redo_next_time;
+  /** Redo was done while holding, so the release doesn't undo. */
+  bool redo_done;
+
+  /** A transform operator runs in the VR Tool View (updated every actions update). */
+  bool transform_running;
+  /** Any modal operator runs in the VR Tool View. */
+  bool modal_running;
+  /** Axis constraint chosen with the thumbstick (0..2: X..Z), -1 if none. */
+  int axis_index;
+  /** The thumbstick was pushed sideways (-1 or 1) and not let go yet, 0 if centered. */
+  int axis_stick_dir;
+
+  /** Rotating with the wrist: controller and its orientation when the rotation started. */
+  bool wrist_active;
+  char wrist_path[64];
+  float wrist_quat_start[4];
+  /** Angle and distance (region pixels) of the cursor around the rotation center at the start. */
+  float wrist_cursor_angle;
+  float wrist_cursor_radius;
+
+  /** Scaling with both grips: S was sent, waiting for the transform to switch to resize. */
+  bool scale_pending;
+  /** The transform was switched to resize by the gesture (so its scale starts at 1). */
+  bool scale_switched;
+  int scale_pending_updates;
+  /** Both grips are held while a transform runs. */
+  bool scale_hands;
+  /**
+   * The hands scale the transform. Stays set after the grips are let go: the cursor stays where
+   * the hands left it until the transform ends (or switches to another mode).
+   */
+  bool scale_active;
+  /** Distance between the hands and scale value when the two-handed scaling started. */
+  float scale_hands_dist;
+  float scale_value_start;
+  /** Direction (normalized) of the cursor from the center, in region pixels. */
+  float scale_dir[2];
+  /** Cursor (region pixels) set by the gesture, kept after the grips were let go. */
+  float scale_cursor[2];
+};
+
 /** What a controller's aim ray points at, for the ray color and input handling. */
 enum eXrUiRayTarget {
   XR_UI_RAY_TARGET_NONE = 0,
@@ -533,6 +588,7 @@ struct wmXrSessionState {
 
   wmXrToolsState tools;
   wmXrToolWindowState tool_window;
+  wmXrGesturesState gestures;
 
   /** Last known viewer pose (centroid of eyes, in world space) stored for queries. */
   GHOST_XrPose viewer_pose;
@@ -711,6 +767,8 @@ struct wmXrController {
   float trigger_value;
   /** Thumbstick (or trackpad) position, -1..1 (VR UI radial stick action). */
   float stick[2];
+  /** The grip (VR UI grab action) is held. */
+  bool grip_held;
 };
 
 struct wmXrAction {
@@ -978,6 +1036,32 @@ bool wm_xr_tool_window_cursor_get(const wmXrSessionState *state,
                                   int r_xy[2]);
 /** Draw 3D overlays (gizmos, operator drawing) of the tool window in VR. */
 void wm_xr_tool_window_draw(const bContext *C, const wmXrSessionState *state);
+
+/* `wm_xr_gestures.cc` */
+
+void wm_xr_gestures_operatortypes_register();
+/**
+ * Handle an event of the gesture XR actions (undo/redo), processed directly like the VR UI
+ * actions. Also tracks the grip of each controller. Returns false if \a action was not consumed.
+ */
+bool wm_xr_gestures_action_handle(wmXrSessionState *state,
+                                  const wmXrAction *action,
+                                  const char *subaction_path,
+                                  short val,
+                                  bool is_repeat);
+/** Actions that are not started while a gesture uses their input (fly, navigation grab). */
+bool wm_xr_gestures_action_is_blocked(const wmXrSessionState *state, const wmXrAction *action);
+/** Per actions update, before the tool window update: undo/redo repeat, axis switching. */
+void wm_xr_gestures_update(const wmWindowManager *wm, wmXrSessionState *state);
+/**
+ * Cursor of the tool window set by a gesture (wrist rotation, two-handed scaling) instead of the
+ * ray, while the view is frozen. \return True if \a r_xy (window pixels) was set.
+ */
+bool wm_xr_gestures_tool_window_cursor(wmXrSessionState *state,
+                                       wmWindow *win,
+                                       const ARegion *region,
+                                       const wmXrController &pointer,
+                                       int r_xy[2]);
 
 /* `wm_xr_session.cc` */
 

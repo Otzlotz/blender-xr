@@ -263,6 +263,9 @@ bool wm_xr_tools_action_is_allowed(const wmXrSessionState *state,
   const char *idname = action->ot->idname;
   const wmXrToolsState &tools = state->tools;
 
+  if (wm_xr_gestures_action_is_blocked(state, action)) {
+    return false;
+  }
   if (STREQ(idname, ot_idname_teleport)) {
     return tools.mode == XR_TOOL_MODE_TELEPORT;
   }
@@ -1390,6 +1393,13 @@ static void wm_xr_tools_command_exec(bContext *C,
       break;
     case XR_UI_COMMAND_REDO:
       wm_xr_tools_operator_call(C, "ED_OT_redo", nullptr);
+      break;
+    case XR_UI_COMMAND_NAV_RESET_SCALE:
+      wm_xr_tools_operator_call(C, "WM_OT_xr_navigation_reset", [](PointerRNA &ptr) {
+        RNA_boolean_set(&ptr, "location", false);
+        RNA_boolean_set(&ptr, "rotation", false);
+        RNA_boolean_set(&ptr, "scale", true);
+      });
       break;
     case XR_UI_COMMAND_SAVE: {
       Main *bmain = CTX_data_main(C);

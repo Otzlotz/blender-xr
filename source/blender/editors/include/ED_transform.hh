@@ -27,6 +27,7 @@ struct View3D;
 struct ViewLayer;
 struct wmGizmoGroupType;
 struct wmKeyConfig;
+struct wmOperator;
 struct wmOperatorType;
 
 namespace ed::transform {
@@ -157,6 +158,29 @@ short calc_orientation_from_type_ex(const Main &bmain,
                                     float r_mat[3][3]);
 
 bool calc_pivot_pos(const bContext *C, const short pivot_type, float r_pivot_pos[3]);
+
+/** Mouse input state of a running (modal) transform operator, e.g. for driving it from VR. */
+struct ModalMouseInput {
+  eTfmMode mode;
+  /** Center of the mouse input (region pixels): rotation and scaling are relative to it. */
+  float2 center;
+  /** Distance from the center that maps to a scale of 1 (#TFM_RESIZE). */
+  float factor;
+};
+
+/**
+ * Get the mouse input state of \a op if it is a running transform operator (also the running
+ * transform step of a macro, e.g. extrude and move).
+ */
+bool modal_mouse_input_get(const wmOperator *op, ModalMouseInput &r_input);
+/**
+ * Move the start point of the mouse input of a running transform to \a mval (region pixels),
+ * e.g. when it was started with the mouse at the center, where moving the mouse doesn't work
+ * well. #TFM_ROTATION: the angle continues from \a mval. Scaling (and other input based on the
+ * distance from the center): the distance of \a mval from the center becomes a value of 1, the
+ * caller moves the mouse accordingly.
+ */
+bool modal_mouse_input_start_set(const wmOperator *op, const float2 &mval);
 
 /* transform gizmos */
 

@@ -704,6 +704,15 @@ void wm_xr_tool_window_update(bContext *C, wmXrSessionState *state)
     return;
   }
 
+  int gesture_xy[2];
+  if (wm_xr_gestures_tool_window_cursor(state, win, region, *pointer, gesture_xy)) {
+    /* Frozen view, the cursor follows a gesture: rotating with the wrist, scaling with both
+     * hands. */
+    tw.is_frozen = true;
+    wm_xr_tool_window_cursor_move(state, gesture_xy, false);
+    return;
+  }
+
   /* Frozen view: the cursor follows the projection of the ray at the gesture depth. */
   tw.is_frozen = true;
   float point[3];

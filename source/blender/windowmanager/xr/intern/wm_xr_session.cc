@@ -129,6 +129,7 @@ void wm_xr_session_data_free(wmXrSessionState *state)
   wm_xr_ui_panel_free(state);
   /* The window itself is closed by #WM_OT_xr_session_toggle. */
   state->tool_window = wmXrToolWindowState{};
+  state->gestures = wmXrGesturesState{};
   wm_xr_direct_free(state);
 }
 
@@ -1633,6 +1634,9 @@ static void wm_xr_session_events_dispatch(const wmWindowManager *wm,
 
         /* VR UI panels: their own actions are handled here directly. */
         const bool is_repeat = (val == KM_PRESS) && was_pressed;
+        if (wm_xr_gestures_action_handle(session_state, action, subaction_path, val, is_repeat)) {
+          continue;
+        }
         if (wm_xr_ui_panel_action_handle(
                 wm, session_state, action, subaction_path, val, is_repeat))
         {
@@ -1770,6 +1774,8 @@ void wm_xr_session_actions_update(wmWindowManager *wm)
     wm_xr_tools_update(xr_context, state);
     /* Direct editing: what each controller points at or touches, handles at the selection. */
     wm_xr_direct_update(xr_context, state);
+    /* Gestures: undo/redo, axis switching, wrist rotation, two-handed scaling. */
+    wm_xr_gestures_update(wm, state);
     /* VR Tool View: its view and cursor follow the controller ray (Blender tools in VR). */
     wm_xr_tool_window_update(xr_context, state);
 
