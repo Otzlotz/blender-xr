@@ -1345,6 +1345,8 @@ static const struct {
     {XR_UI_COMMAND_MODE_VERTEX_PAINT, CTX_MODE_PAINT_VERTEX, "Vertex Paint"},
     {XR_UI_COMMAND_MODE_WEIGHT_PAINT, CTX_MODE_PAINT_WEIGHT, "Weight Paint"},
     {XR_UI_COMMAND_MODE_TEXTURE_PAINT, CTX_MODE_PAINT_TEXTURE, "Texture Paint"},
+    /* Only for armatures. */
+    {XR_UI_COMMAND_MODE_POSE, CTX_MODE_POSE, "Pose"},
 };
 
 static int wm_xr_ui_radial_tools_pages(const wmXrSessionState *state)
@@ -1461,7 +1463,11 @@ static void wm_xr_ui_radial_build(wmXrSessionState *state)
           state->tool_window.win &&
               wm_xr_ui_panel_index_of_window(ui, state->tool_window.win) != -1);
       add(XR_UI_MENU_ITEM_SUBMENU_CONSTRAINT, "Axes...", tools.constraint_axes != 0);
-      add(XR_UI_MENU_ITEM_SNAP, "Snap", tools.snap);
+      add(XR_UI_MENU_ITEM_SNAP,
+          !tools.snap                                  ? "Snap: Off" :
+          (tools.snap_target == XR_SNAP_TARGET_VERTEX) ? "Snap: Vertex" :
+                                                         "Snap: Grid",
+          tools.snap);
       add(XR_UI_COMMAND_DUPLICATE, "Duplicate");
       add(XR_UI_COMMAND_DELETE, "Delete");
       add(XR_UI_COMMAND_UNDO, "Undo");
@@ -1541,6 +1547,9 @@ static void wm_xr_ui_radial_build(wmXrSessionState *state)
     case XR_UI_RADIAL_MENU_MODES:
       STRNCPY(radial.title, "Mode");
       for (const auto &mode : radial_modes) {
+        if (mode.command == XR_UI_COMMAND_MODE_POSE && !tools.active_is_armature) {
+          continue;
+        }
         add(mode.command, mode.label, tools.ctx_mode == mode.ctx_mode);
       }
       add(XR_UI_MENU_ITEM_BACK, "Back");
@@ -1550,6 +1559,10 @@ static void wm_xr_ui_radial_build(wmXrSessionState *state)
       const int hand = 1 - wm_xr_direct_hand_index(ui.radial_path);
       STRNCPY(radial.title, hand == 1 ? "Right Hand" : "Left Hand");
       for (int tool = 0; tool < XR_HAND_TOOL_COUNT; tool++) {
+        /* Pose mode: the modeling tools don't work on bones. */
+        if (tools.ctx_mode == CTX_MODE_POSE && tool > XR_HAND_TOOL_BRUSH) {
+          continue;
+        }
         add(XR_UI_MENU_ITEM_HAND_TOOL + tool,
             wm_xr_direct_hand_tool_label(tool),
             tools.hand_tool[hand] == tool);
@@ -1727,7 +1740,17 @@ static bool wm_xr_ui_menu_item_exec(wmXrSessionState *state,
       return false;
     }
     case XR_UI_MENU_ITEM_SNAP:
-      tools.snap = !tools.snap;
+      /* Off, increments (grid), vertices. */
+      if (!tools.snap) {
+        tools.snap = true;
+        tools.snap_target = XR_SNAP_TARGET_INCREMENT;
+      }
+      else if (tools.snap_target == XR_SNAP_TARGET_INCREMENT) {
+        tools.snap_target = XR_SNAP_TARGET_VERTEX;
+      }
+      else {
+        tools.snap = false;
+      }
       return true;
     case XR_UI_MENU_ITEM_CONSTRAINT_SPACE:
       tools.constraint_local = !tools.constraint_local;

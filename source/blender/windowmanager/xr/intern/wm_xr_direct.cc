@@ -33,6 +33,9 @@
 #include "BLI_time.hh"
 #include "BLI_vector.hh"
 
+#include "ANIM_armature.hh"
+
+#include "BKE_armature.hh"
 #include "BKE_context.hh"
 #include "BKE_editmesh.hh"
 #include "BKE_layer.hh"
@@ -41,13 +44,17 @@
 #include "DEG_depsgraph.hh"
 #include "DEG_depsgraph_query.hh"
 
+#include "DNA_action_types.h"
+#include "DNA_armature_types.h"
 #include "DNA_object_types.h"
 #include "DNA_scene_types.h"
 #include "DNA_userdef_types.h"
 #include "DNA_view3d_types.h"
 
+#include "ED_armature.hh"
 #include "ED_mesh.hh"
 #include "ED_object.hh"
+#include "ED_select_utils.hh"
 #include "ED_transform_snap_object_context.hh"
 
 #include "GPU_immediate.hh"
@@ -93,8 +100,7 @@ static constexpr double direct_stick_repeat = 0.3;
 /** \name Utilities
  * \{ */
 
-/** World units per real meter (the VR world can be scaled with two-handed navigation). */
-static float wm_xr_direct_scale(const wmWindowManager *wm, const wmXrSessionState *state)
+float wm_xr_direct_scale(const wmWindowManager *wm, const wmXrSessionState *state)
 {
   const float base_scale = wm ? wm->xr.session_settings.base_scale : 1.0f;
   return max_ff(base_scale, 1e-6f) * max_ff(state->viewer_scale, 1e-6f);
@@ -165,14 +171,49 @@ static void wm_xr_direct_tip_get(const wmXrController &controller,
   madd_v3_v3v3fl(r_tip, controller.aim_mat[3], forward, direct_tool_length * scale);
 }
 
-/** The direct tools work in object mode and in mesh edit mode. */
+/** Pose mode of an armature: the direct tools work on its bones. */
+static bool wm_xr_direct_pose_mode(bContext *C)
+{
+  const Object *obact = CTX_data_active_object(C);
+  return obact && (obact->mode & OB_MODE_POSE) && obact->type == OB_ARMATURE && obact->pose;
+}
+
+/** The direct tools work in object mode, mesh edit mode and pose mode. */
 static bool wm_xr_direct_mode_supported(bContext *C)
 {
   const Object *obact = CTX_data_active_object(C);
   if (!obact || obact->mode == OB_MODE_OBJECT) {
     return true;
   }
+  if (wm_xr_direct_pose_mode(C)) {
+    return true;
+  }
   return (obact->mode == OB_MODE_EDIT) && (obact->type == OB_MESH);
+}
+
+/** Objects in pose mode (multi-object pose mode). */
+static Vector<Object *> wm_xr_direct_pose_objects(bContext *C)
+{
+  return BKE_object_pose_array_get(
+      *CTX_data_main(C), CTX_data_scene(C), CTX_data_view_layer(C), CTX_wm_view3d(C));
+}
+
+/** World space head and tail of a pose bone. */
+static void wm_xr_direct_bone_world(const Object *ob,
+                                    const bPoseChannel *pchan,
+                                    float r_head[3],
+                                    float r_tail[3])
+{
+  mul_v3_m4v3(r_head, ob->object_to_world().ptr(), pchan->pose_head);
+  mul_v3_m4v3(r_tail, ob->object_to_world().ptr(), pchan->pose_tail);
+}
+
+/** Bones the direct tools can select: visible and not unselectable. */
+static bool wm_xr_direct_bone_selectable(const Object *ob, const bPoseChannel *pchan)
+{
+  const Bone *bone = pchan->bone_get(*ob);
+  return bone && animrig::bone_is_selectable(id_cast<const bArmature *>(ob->data),
+                                             bke::PChanBoneConst{pchan, bone});
 }
 
 static Object *wm_xr_direct_edit_mesh_get(bContext *C)
@@ -234,6 +275,8 @@ struct XrHoverResult {
   wmXrHover hover;
   Object *ob = nullptr;
   BMElem *elem = nullptr;
+  /** Pose mode: the bone (of #ob). */
+  bPoseChannel *pchan = nullptr;
 };
 
 /** Handles of the selection: touch or ray. \return True if one was found. */
@@ -652,6 +695,136 @@ static bool wm_xr_direct_hover_object(bContext *C,
 }
 
 /**
+ * Closest points of the ray (\a origin, normalized \a dir) and the segment \a a, \a b.
+ * \return Their distance, \a r_lambda is the distance along the ray.
+ */
+static float wm_xr_direct_ray_segment_dist(
+    const float origin[3], const float dir[3], const float a[3], const float b[3], float *r_lambda)
+{
+  float u[3], w0[3];
+  sub_v3_v3v3(u, b, a);
+  sub_v3_v3v3(w0, origin, a);
+  const float uu = dot_v3v3(u, u);
+  const float du = dot_v3v3(dir, u);
+  const float denom = uu - du * du;
+  /* Segment parameter of the closest points of both lines, clamped to the segment. */
+  float s = (denom > 1e-12f) ?
+                (uu > 1e-12f ? (dot_v3v3(u, w0) - du * dot_v3v3(dir, w0)) / denom : 0.0f) :
+                0.0f;
+  s = clamp_f(s, 0.0f, 1.0f);
+  float seg[3];
+  madd_v3_v3v3fl(seg, a, u, s);
+  /* Ray parameter for that point, then the segment point for that ray point again. */
+  float rel[3];
+  sub_v3_v3v3(rel, seg, origin);
+  const float t = max_ff(dot_v3v3(rel, dir), 0.0f);
+  float ray[3];
+  madd_v3_v3v3fl(ray, origin, dir, t);
+  if (uu > 1e-12f) {
+    sub_v3_v3v3(rel, ray, a);
+    s = clamp_f(dot_v3v3(rel, u) / uu, 0.0f, 1.0f);
+    madd_v3_v3v3fl(seg, a, u, s);
+  }
+  *r_lambda = t;
+  return len_v3v3(ray, seg);
+}
+
+/** Outline of a bone: the octahedral shape Blender draws, from head to tail. */
+static void wm_xr_direct_hover_bone_outline(wmXrHover &hover,
+                                            const Object *ob,
+                                            const bPoseChannel *pchan)
+{
+  float head[3], tail[3], mat[4][4];
+  wm_xr_direct_bone_world(ob, pchan, head, tail);
+  mul_m4_m4m4(mat, ob->object_to_world().ptr(), pchan->pose_mat);
+  const float len = len_v3v3(head, tail);
+  float ax_x[3], ax_z[3], ring_center[3];
+  normalize_v3_v3(ax_x, mat[0]);
+  normalize_v3_v3(ax_z, mat[2]);
+  interp_v3_v3v3(ring_center, head, tail, 0.1f);
+  float ring[4][3];
+  for (int i = 0; i < 4; i++) {
+    const float angle = float(i) * float(M_PI_2);
+    copy_v3_v3(ring[i], ring_center);
+    madd_v3_v3fl(ring[i], ax_x, cosf(angle) * len * 0.1f);
+    madd_v3_v3fl(ring[i], ax_z, sinf(angle) * len * 0.1f);
+  }
+  for (int i = 0; i < 4; i++) {
+    wm_xr_direct_hover_point_add(hover, head);
+    wm_xr_direct_hover_point_add(hover, ring[i]);
+    wm_xr_direct_hover_point_add(hover, ring[i]);
+    wm_xr_direct_hover_point_add(hover, tail);
+    wm_xr_direct_hover_point_add(hover, ring[i]);
+    wm_xr_direct_hover_point_add(hover, ring[(i + 1) % 4]);
+  }
+  hover.points_are_segments = true;
+}
+
+/**
+ * Pose mode: the bone touched by the tip (nearest) or hit by the ray (first along the ray). Bones
+ * are thin, so they are a bit thicker for hitting (a tenth of their length, like their drawing).
+ */
+static bool wm_xr_direct_hover_bone(bContext *C,
+                                    const float tip[3],
+                                    const float origin[3],
+                                    const float dir[3],
+                                    const float scale,
+                                    XrHoverResult &r_result)
+{
+  const float touch = direct_touch_radius * scale;
+  const float pick = direct_handle_pick * scale;
+  Object *best_ob = nullptr;
+  bPoseChannel *best_pchan = nullptr;
+  bool by_touch = false;
+  float best = FLT_MAX;
+  float best_loc[3];
+
+  for (Object *ob : wm_xr_direct_pose_objects(C)) {
+    for (bPoseChannel &pchan : ob->pose->chanbase) {
+      if (!wm_xr_direct_bone_selectable(ob, &pchan)) {
+        continue;
+      }
+      float head[3], tail[3];
+      wm_xr_direct_bone_world(ob, &pchan, head, tail);
+      const float thickness = len_v3v3(head, tail) * 0.1f;
+
+      /* Touch: always preferred over the ray. */
+      const float d_touch = sqrtf(dist_squared_to_line_segment_v3(tip, head, tail));
+      if (d_touch < touch + thickness && (!by_touch || d_touch < best)) {
+        best = d_touch;
+        by_touch = true;
+        best_ob = ob;
+        best_pchan = &pchan;
+        closest_to_line_segment_v3(best_loc, tip, head, tail);
+        continue;
+      }
+      if (by_touch) {
+        continue;
+      }
+      float lambda;
+      const float d_ray = wm_xr_direct_ray_segment_dist(origin, dir, head, tail, &lambda);
+      if (d_ray < pick + thickness && lambda < best) {
+        best = lambda;
+        best_ob = ob;
+        best_pchan = &pchan;
+        madd_v3_v3v3fl(best_loc, origin, dir, lambda);
+      }
+    }
+  }
+  if (!best_pchan) {
+    return false;
+  }
+  r_result.ob = best_ob;
+  r_result.pchan = best_pchan;
+  r_result.hover.type = XR_HOVER_BONE;
+  r_result.hover.by_touch = by_touch;
+  r_result.hover.is_selected = (best_pchan->flag & POSE_SELECTED) != 0;
+  copy_v3_v3(r_result.hover.location, best_loc);
+  wm_xr_direct_hover_bone_outline(r_result.hover, best_ob, best_pchan);
+  return true;
+}
+
+/**
  * What \a controller points at or touches, for the tool \a tool. Handles are only found for
  * grabbing (\a with_handles).
  */
@@ -676,6 +849,10 @@ static void wm_xr_direct_hover_find(bContext *C,
   if (with_handles &&
       wm_xr_direct_hover_handle(state->tools.handles, tip, origin, dir, scale, r_result))
   {
+    return;
+  }
+  if (wm_xr_direct_pose_mode(C)) {
+    wm_xr_direct_hover_bone(C, tip, origin, dir, scale, r_result);
     return;
   }
   if (Object *obedit = wm_xr_direct_edit_mesh_get(C)) {
@@ -762,6 +939,12 @@ static void wm_xr_direct_object_select(bContext *C, Object *ob, const bool selec
   WM_event_add_notifier(C, NC_SCENE | ND_OB_SELECT, scene);
 }
 
+static void wm_xr_direct_bone_select(Object *ob, bPoseChannel *pchan, const bool select)
+{
+  ED_pose_bone_select(ob, pchan, select, true);
+  ED_pose_bone_select_tag_update(ob);
+}
+
 /**
  * Select the hover result: replace the selection (\a toggle false) or toggle the element.
  * Without a result, \a deselect_all clears the selection.
@@ -771,7 +954,13 @@ static void wm_xr_direct_select(bContext *C,
                                 const bool toggle,
                                 const bool deselect_all)
 {
-  if (result.elem) {
+  if (result.pchan) {
+    if (!toggle) {
+      ED_pose_deselect_all_multi(C, SEL_DESELECT, false);
+    }
+    wm_xr_direct_bone_select(result.ob, result.pchan, toggle ? !result.hover.is_selected : true);
+  }
+  else if (result.elem) {
     const bool selected = BM_elem_flag_test(result.elem, BM_ELEM_SELECT);
     if (!toggle) {
       EDBM_mesh_deselect_all_multi(C);
@@ -785,7 +974,10 @@ static void wm_xr_direct_select(bContext *C,
     wm_xr_direct_object_select(C, result.ob, toggle ? !result.hover.is_selected : true);
   }
   else if (deselect_all && !toggle) {
-    if (wm_xr_direct_edit_mesh_get(C)) {
+    if (wm_xr_direct_pose_mode(C)) {
+      ED_pose_deselect_all_multi(C, SEL_DESELECT, false);
+    }
+    else if (wm_xr_direct_edit_mesh_get(C)) {
       EDBM_mesh_deselect_all_multi(C);
     }
     else if (!CTX_data_edit_object(C)) {
@@ -833,7 +1025,30 @@ static void wm_xr_direct_handles_update(bContext *C, wmXrSessionState *state, co
   float center[3] = {0.0f, 0.0f, 0.0f};
   int count = 0;
   const Object *ob_axes = nullptr;
-  if (Object *obedit = wm_xr_direct_edit_mesh_get(C)) {
+  /* Pose mode: axes of the active bone. */
+  float bone_axes[3][3];
+  bool use_bone_axes = false;
+  if (wm_xr_direct_pose_mode(C)) {
+    for (Object *ob : wm_xr_direct_pose_objects(C)) {
+      for (bPoseChannel &pchan : ob->pose->chanbase) {
+        if ((pchan.flag & POSE_SELECTED) && wm_xr_direct_bone_selectable(ob, &pchan)) {
+          float head[3], tail[3];
+          wm_xr_direct_bone_world(ob, &pchan, head, tail);
+          add_v3_v3(center, head);
+          count++;
+        }
+      }
+    }
+    Object *obact = CTX_data_active_object(C);
+    if (bPoseChannel *pchan_active = CTX_data_active_pose_bone(C)) {
+      float mat[4][4];
+      mul_m4_m4m4(mat, obact->object_to_world().ptr(), pchan_active->pose_mat);
+      copy_m3_m4(bone_axes, mat);
+      use_bone_axes = true;
+    }
+    ob_axes = obact;
+  }
+  else if (Object *obedit = wm_xr_direct_edit_mesh_get(C)) {
     const float4x4 &obmat = obedit->object_to_world();
     BMIter iter;
     BMVert *v;
@@ -859,7 +1074,11 @@ static void wm_xr_direct_handles_update(bContext *C, wmXrSessionState *state, co
     return;
   }
   mul_v3_v3fl(handles.center, center, 1.0f / float(count));
-  if (state->tools.constraint_local && ob_axes) {
+  if (state->tools.constraint_local && use_bone_axes) {
+    copy_m3_m3(handles.axes, bone_axes);
+    normalize_m3(handles.axes);
+  }
+  else if (state->tools.constraint_local && ob_axes) {
     copy_m3_m4(handles.axes, ob_axes->object_to_world().ptr());
     normalize_m3(handles.axes);
   }
@@ -1237,6 +1456,15 @@ static wmOperatorStatus wm_xr_hand_tool_invoke(bContext *C, wmOperator *op, cons
   wm_xr_direct_hover_find(C, state, *controller, tool, false, result);
   Object *obedit = wm_xr_direct_edit_mesh_get(C);
 
+  /* Pose mode: only the hand and the selection brush work on bones, the modeling tools select
+   * like the hand. */
+  if (wm_xr_direct_pose_mode(C) && tool != XR_HAND_TOOL_BRUSH) {
+    wm_xr_direct_select(C, result, toggle, true);
+    data->tool = XR_HAND_TOOL_HAND;
+    WM_event_add_modal_handler(C, op);
+    return OPERATOR_RUNNING_MODAL;
+  }
+
   switch (eXrHandTool(tool)) {
     case XR_HAND_TOOL_HAND:
       /* Tap: select what is pointed at or touched, nothing deselects. */
@@ -1302,6 +1530,28 @@ static void wm_xr_hand_tool_brush(bContext *C,
   const float radius = (state->tools.brush_radius > 0.0f ? state->tools.brush_radius :
                                                            direct_brush_radius_default) *
                        wm_xr_direct_scale(CTX_wm_manager(C), state);
+  if (wm_xr_direct_pose_mode(C)) {
+    for (Object *ob : wm_xr_direct_pose_objects(C)) {
+      bool changed = false;
+      for (bPoseChannel &pchan : ob->pose->chanbase) {
+        if (!wm_xr_direct_bone_selectable(ob, &pchan) ||
+            ((pchan.flag & POSE_SELECTED) != 0) == !deselect)
+        {
+          continue;
+        }
+        float head[3], tail[3];
+        wm_xr_direct_bone_world(ob, &pchan, head, tail);
+        if (dist_squared_to_line_segment_v3(tip, head, tail) < square_f(radius)) {
+          ED_pose_bone_select(ob, &pchan, !deselect, false);
+          changed = true;
+        }
+      }
+      if (changed) {
+        ED_pose_bone_select_tag_update(ob);
+      }
+    }
+    return;
+  }
   if (Object *obedit = wm_xr_direct_edit_mesh_get(C)) {
     BMesh *bm = BKE_editmesh_from_object(obedit)->bm;
     float obmat[4][4];
@@ -1785,10 +2035,31 @@ static void wm_xr_direct_tool_draw(const XrLineBatch &batch,
   }
 }
 
+/** Vertex snapping of a running grab: a cross at the target and a line from the moved point. */
+static void wm_xr_direct_snap_draw(const XrLineBatch &batch,
+                                   const wmXrToolsState &tools,
+                                   const float scale)
+{
+  if (!tools.snap_point_visible) {
+    return;
+  }
+  const float *color = wmXrUiPanelState::hover_color;
+  const float size = 0.02f * scale;
+  for (int axis = 0; axis < 3; axis++) {
+    float a[3], b[3];
+    copy_v3_v3(a, tools.snap_point_target);
+    copy_v3_v3(b, tools.snap_point_target);
+    a[axis] -= size;
+    b[axis] += size;
+    wm_xr_direct_line(batch, a, b, color);
+  }
+  wm_xr_direct_line(batch, tools.snap_point_source, tools.snap_point_target, color);
+}
+
 void wm_xr_direct_draw(const bContext *C, wmXrSessionState *state)
 {
   const wmXrToolsState &tools = state->tools;
-  if (tools.mode != XR_TOOL_MODE_DIRECT) {
+  if (tools.mode != XR_TOOL_MODE_DIRECT && !tools.snap_point_visible) {
     return;
   }
   const float scale = wm_xr_direct_scale(CTX_wm_manager(C), state);
@@ -1797,6 +2068,12 @@ void wm_xr_direct_draw(const bContext *C, wmXrSessionState *state)
   GPU_blend(GPU_BLEND_ALPHA);
 
   const XrLineBatch batch = wm_xr_direct_lines_begin(3.0f);
+  wm_xr_direct_snap_draw(batch, tools, scale);
+  if (tools.mode != XR_TOOL_MODE_DIRECT) {
+    immUnbindProgram();
+    GPU_blend(GPU_BLEND_NONE);
+    return;
+  }
   for (const wmXrController &controller : state->controllers) {
     wm_xr_direct_hover_draw(batch, controller.hover);
   }
