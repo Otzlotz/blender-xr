@@ -973,11 +973,6 @@ void wm_xr_ui_draw_ring_sector(float center_x,
 void wm_xr_tools_operatortypes_register();
 /** Per update, before dispatching actions: find out what each controller's ray points at. */
 void wm_xr_tools_update(bContext *C, wmXrSessionState *state);
-/**
- * Whether an action may start for this controller with the current tool settings, e.g. the
- * trigger either selects or teleports, and the grip either transforms the object the ray points
- * at or navigates.
- */
 /* `wm_xr_direct.cc` */
 
 void wm_xr_direct_update(bContext *C, wmXrSessionState *state);
@@ -990,8 +985,7 @@ int wm_xr_direct_hand_index(const char *subaction_path);
 const char *wm_xr_direct_hand_tool_label(int tool);
 /**
  * Select what the controller points at or touches, before grabbing it (#XR_TOOL_MODE_DIRECT).
- *
-eturn The hover type that was found.
+ * \return The hover type that was found.
  */
 int wm_xr_direct_grab_select(bContext *C,
                              wmXrSessionState *state,
@@ -1022,6 +1016,11 @@ bool wm_xr_snap_targets_find(const wmXrSnapTargets *targets,
 /** Snap distance in world units (a few centimeters in real space). */
 float wm_xr_snap_radius(const wmWindowManager *wm, const wmXrSessionState *state);
 
+/**
+ * Whether an action may start for this controller with the current tool settings, e.g. the
+ * trigger either selects or teleports, and the grip either transforms the object the ray points
+ * at or navigates.
+ */
 bool wm_xr_tools_action_is_allowed(const wmXrSessionState *state,
                                    const wmXrAction *action,
                                    const wmXrController *controller);
