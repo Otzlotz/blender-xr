@@ -50,8 +50,11 @@ def find_view3d(context):
     windows = [context.window] if context.window else []
     windows += [win for win in context.window_manager.windows if win != context.window]
     for win in windows:
-        areas = [context.area] if (win == context.window and context.area) else []
-        areas += list(win.screen.areas)
+        areas = list(win.screen.areas)
+        # Prefer the area of the context, but only if it is part of this window: when run from a
+        # VR menu, the context area can belong to another screen.
+        if win == context.window and context.area in areas:
+            areas.insert(0, context.area)
         for area in areas:
             if area.type != 'VIEW_3D':
                 continue
@@ -126,13 +129,23 @@ class WM_OT_xr_mode_switch(Operator):
 
     def execute(self, context):
         if bpy.types.XrSessionState.is_running(context):
-            # Leaving VR: remember the windows for the next start.
-            try:
-                bpy.ops.wm.xr_ui_layout_save(name=LAST_SESSION_LAYOUT)
-            except RuntimeError:
-                pass  # Session not ready (e.g. headset off), nothing to save.
+            # Leaving VR: remember the windows for the next start. Saving needs a window, which the
+            # context lacks when this runs from a VR menu.
+            found = find_view3d(context)
+            win = context.window or (found[0] if found else None)
+            if win is not None:
+                try:
+                    with context.temp_override(window=win, screen=win.screen):
+                        bpy.ops.wm.xr_ui_layout_save(name=LAST_SESSION_LAYOUT)
+                except RuntimeError:
+                    pass  # Session not ready (e.g. headset off), nothing to save.
             bpy.app.timers.register(stop_session_deferred, first_interval=0.0)
             return {'FINISHED'}
+
+        if context.window_manager.xr_session_state is not None:
+            # Stopped, but OpenXR hasn't confirmed the end yet: a new session can't start before.
+            self.report({'WARNING'}, "VR is still shutting down, try again in a moment")
+            return {'CANCELLED'}
 
         if not session_toggle(context):
             self.report({'ERROR'}, "Could not start VR (needs a 3D Viewport and an OpenXR runtime)")
