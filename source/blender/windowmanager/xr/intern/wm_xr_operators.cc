@@ -28,6 +28,7 @@
 #include "BKE_global.hh"
 #include "BKE_idprop.hh"
 #include "BKE_main.hh"
+#include "BKE_report.hh"
 #include "BKE_screen.hh"
 
 #include "DEG_depsgraph.hh"
@@ -131,11 +132,21 @@ static void wm_xr_session_update_screen_on_exit_cb(const wmXrData *xr_data)
   wm_xr_session_update_screen(G_MAIN, xr_data);
 }
 
-static wmOperatorStatus wm_xr_session_toggle_exec(bContext *C, wmOperator * /*op*/)
+static wmOperatorStatus wm_xr_session_toggle_exec(bContext *C, wmOperator *op)
 {
   Main *bmain = CTX_data_main(C);
   wmWindowManager *wm = CTX_wm_manager(C);
   View3D *v3d = CTX_wm_view3d(C);
+
+  /* A session that was stopped keeps running in OpenXR until the runtime confirms the exit (the
+   * runtime data is freed then). Starting a new one before that would fail (or assert in GHOST),
+   * e.g. when switching back to VR right after leaving it. */
+  if (wm->xr.runtime && wm->xr.runtime->ghost_context &&
+      !wm->xr.runtime->session_state.is_started)
+  {
+    BKE_report(op->reports, RPT_WARNING, "The VR session is still ending, try again in a moment");
+    return OPERATOR_CANCELLED;
+  }
 
   /* Lazily-create XR context - tries to dynamic-link to the runtime,
    * reading `active_runtime.json`. */
