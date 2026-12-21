@@ -83,6 +83,7 @@
 
 #include "wm_event_system.hh"
 #include "wm_xr_intern.hh"
+#include "wm_xr_model.hh"
 
 namespace blender {
 
@@ -635,6 +636,10 @@ struct XrTransformData {
   Vector<BMVert *> verts;
   /** Vertex locations in world space. */
   Vector<float3> vert_start;
+  /** Mirror options of the mesh: vertices that follow mirrored, and for each of #verts the bits
+   * of the axes on whose mirror plane it stays. */
+  Vector<XrMirrorVert> verts_mirror;
+  Vector<int> verts_on_plane;
 
   /* Pose mode: the moved bones (their parents are not selected) and their armatures. */
   Vector<Object *> pchan_objects;
@@ -908,6 +913,11 @@ static bool wm_xr_transform_data_init(bContext *C, XrTransformData *data)
     }
     data->obedit = obedit;
     data->vert_start.resize(data->verts.size());
+    data->verts_on_plane.append_n_times(0, data->verts.size());
+    if (wm_xr_model_mirror_enabled(obedit)) {
+      /* When both sides are selected, they are moved together without mirroring. */
+      wm_xr_model_mirror_find(obedit, data->verts, data->verts_on_plane, data->verts_mirror);
+    }
     return true;
   }
 
@@ -941,7 +951,13 @@ static void wm_xr_transform_write(bContext *C, XrTransformData *data, Span<float
     const float4x4 &imat = data->obedit->world_to_object();
     for (int i = 0; i < data->verts.size(); i++) {
       const float3 co = math::transform_point(ends[0], data->vert_start[i]);
-      copy_v3_v3(data->verts[i]->co, math::transform_point(imat, co));
+      copy_v3_v3(
+          data->verts[i]->co,
+          wm_xr_model_mirror_co(math::transform_point(imat, co), 0, data->verts_on_plane[i]));
+    }
+    for (const XrMirrorVert &mirror : data->verts_mirror) {
+      copy_v3_v3(mirror.vert->co,
+                 wm_xr_model_mirror_co(float3(data->verts[mirror.source]->co), mirror.flip, 0));
     }
     EditMesh *em = BKE_editmesh_from_object(data->obedit);
     if (em) {
@@ -1854,6 +1870,14 @@ static void wm_xr_tools_command_exec(bContext *C,
         wm_xr_tools_operator_call(C, "MESH_OT_select_mode", [&](PointerRNA &ptr) {
           RNA_enum_set_identifier(C, &ptr, "type", type);
         });
+      }
+      break;
+    case XR_UI_COMMAND_MIRROR_X:
+      if (obedit && obedit->type == OB_MESH) {
+        Mesh *mesh = id_cast<Mesh *>(obedit->data);
+        mesh->symmetry = eMeshSymmetryType(mesh->symmetry ^ ME_SYMMETRY_X);
+        DEG_id_tag_update(&mesh->id, ID_RECALC_SYNC_TO_EVAL);
+        WM_event_add_notifier(C, NC_GEOM | ND_DATA, mesh);
       }
       break;
     case XR_UI_COMMAND_TOOL_WINDOW_OPEN:
