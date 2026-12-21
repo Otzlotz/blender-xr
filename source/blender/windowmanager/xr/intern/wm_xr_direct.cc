@@ -7,8 +7,7 @@
  *
  * \name Window-Manager XR Direct Editing (experimental)
  *
- * The default VR tool mode (#XR_TOOL_MODE_DIRECT): objects, and in mesh edit mode vertices, edges
- * and faces, are edited directly in the scene.
+ * Objects, and in mesh edit mode vertices, edges and faces, are edited directly in the scene.
  * - Each controller points at (ray) or touches (tip) something, it is highlighted (#wmXrHover).
  * - The grip grabs it (selecting it first), see #WM_OT_xr_transform_grab.
  * - Handles at the selection move along, rotate around and scale along an axis when grabbed.
@@ -16,8 +15,9 @@
  *   selects, the brush paints a selection, the chisel cuts loops, the puller extrudes, the plane
  *   bevels and the stamp insets. The tools are drawn as simple line models.
  *
- * The VR Tool View (`wm_xr_tool_window.cc`, #XR_TOOL_MODE_BLENDER) is the fallback for all other
- * Blender tools.
+ * All other Blender tools are used through the VR Tool View (`wm_xr_tool_window.cc`). Grabbing
+ * works the same way with them, only the trigger changes, see
+ * #wm_xr_tools_trigger_uses_blender().
  */
 
 #include "BLI_kdopbvh.hh"
@@ -95,6 +95,8 @@ static constexpr float direct_pull_threshold = 0.01f;
 /** Stick deflection that steps a count (cuts, segments) and the repeat time while held. */
 static constexpr float direct_stick_step = 0.6f;
 static constexpr double direct_stick_repeat = 0.3;
+/** Shortest time (seconds) between two vibrations for hovering. */
+static constexpr double direct_hover_haptic_interval = 0.12;
 
 /* -------------------------------------------------------------------- */
 /** \name Utilities
@@ -1018,7 +1020,8 @@ static void wm_xr_direct_handles_update(bContext *C, wmXrSessionState *state, co
 {
   wmXrDirectHandles &handles = state->tools.handles;
   handles.visible = false;
-  if (state->tools.mode != XR_TOOL_MODE_DIRECT || !wm_xr_direct_mode_supported(C)) {
+  if (wm_xr_tools_trigger_uses_blender(state) || !wm_xr_direct_mode_supported(C)) {
+    /* The active Blender tool shows its own gizmos. */
     return;
   }
 
@@ -1089,6 +1092,49 @@ static void wm_xr_direct_handles_update(bContext *C, wmXrSessionState *state, co
   handles.visible = true;
 }
 
+/** Vibrate when the controller points at or touches something else than before. */
+static void wm_xr_direct_hover_haptic(bContext *C,
+                                      const wmXrSessionState *state,
+                                      wmXrController &controller,
+                                      const XrHoverResult &result)
+{
+  const wmXrHover &hover = result.hover;
+  const void *target = nullptr;
+  /* Moving along a mesh changes the element all the time: only the first one counts, unless the
+   * hand touches them one by one. */
+  bool is_continuous = false;
+  switch (eXrHoverType(hover.type)) {
+    case XR_HOVER_NONE:
+      break;
+    case XR_HOVER_OBJECT:
+      target = result.ob;
+      break;
+    case XR_HOVER_VERT:
+    case XR_HOVER_EDGE:
+    case XR_HOVER_FACE:
+      target = result.elem;
+      is_continuous = !hover.by_touch;
+      break;
+    case XR_HOVER_HANDLE:
+      target = POINTER_FROM_INT(hover.handle + 1);
+      break;
+    case XR_HOVER_BONE:
+      target = result.pchan;
+      break;
+  }
+  const void *target_prev = controller.hover_target;
+  controller.hover_target = target;
+  if (!target || target == target_prev || (is_continuous && target_prev)) {
+    return;
+  }
+  const double now = BLI_time_now_seconds();
+  if (now - controller.hover_haptic_time < direct_hover_haptic_interval) {
+    return;
+  }
+  controller.hover_haptic_time = now;
+  wm_xr_tools_haptic(&CTX_wm_manager(C)->xr, state, controller.subaction_path, XR_HAPTIC_HOVER);
+}
+
 void wm_xr_direct_update(bContext *C, wmXrSessionState *state)
 {
   const float scale = wm_xr_direct_scale(CTX_wm_manager(C), state);
@@ -1101,18 +1147,24 @@ void wm_xr_direct_update(bContext *C, wmXrSessionState *state)
     return;
   }
   wm_xr_direct_handles_update(C, state, scale);
-  if (state->tools.mode != XR_TOOL_MODE_DIRECT) {
+  if (state->tool_window.is_busy) {
+    /* A Blender operator runs, nothing can be grabbed. */
     return;
   }
+  const bool use_blender_tool = wm_xr_tools_trigger_uses_blender(state);
   for (wmXrController &controller : state->controllers) {
     /* Not while pointing at the VR UI or while a gesture (grab, hand tool) runs. */
     if (controller.ui_panel_hit || controller.gesture_action) {
       continue;
     }
-    const int tool = wm_xr_direct_hand_tool_get(state, controller.subaction_path);
+    /* With a Blender tool: what the grip would grab. */
+    const int tool = use_blender_tool ?
+                         int(XR_HAND_TOOL_HAND) :
+                         wm_xr_direct_hand_tool_get(state, controller.subaction_path);
     XrHoverResult result;
     wm_xr_direct_hover_find(C, state, controller, tool, true, result);
     controller.hover = result.hover;
+    wm_xr_direct_hover_haptic(C, state, controller, result);
   }
 }
 
@@ -1430,7 +1482,7 @@ static wmOperatorStatus wm_xr_hand_tool_invoke(bContext *C, wmOperator *op, cons
   }
   const wmXrActionData *actiondata = static_cast<const wmXrActionData *>(event->customdata);
   wmXrSessionState *state = wm_xr_direct_state_get(C);
-  if (!state || state->tools.mode != XR_TOOL_MODE_DIRECT) {
+  if (!state) {
     return OPERATOR_PASS_THROUGH;
   }
   wmXrController *controller = wm_xr_direct_controller_find(state, actiondata->user_path);
@@ -1438,7 +1490,7 @@ static wmOperatorStatus wm_xr_hand_tool_invoke(bContext *C, wmOperator *op, cons
     return OPERATOR_PASS_THROUGH;
   }
   if (!wm_xr_direct_mode_supported(C)) {
-    /* Pose, sculpt, paint, ...: use the Blender tools mode. */
+    /* Sculpt, paint, ...: the trigger uses the Blender tools. */
     return OPERATOR_CANCELLED | OPERATOR_PASS_THROUGH;
   }
 
@@ -2059,9 +2111,6 @@ static void wm_xr_direct_snap_draw(const XrLineBatch &batch,
 void wm_xr_direct_draw(const bContext *C, wmXrSessionState *state)
 {
   const wmXrToolsState &tools = state->tools;
-  if (tools.mode != XR_TOOL_MODE_DIRECT && !tools.snap_point_visible) {
-    return;
-  }
   const float scale = wm_xr_direct_scale(CTX_wm_manager(C), state);
 
   GPU_depth_test(GPU_DEPTH_NONE);
@@ -2069,11 +2118,6 @@ void wm_xr_direct_draw(const bContext *C, wmXrSessionState *state)
 
   const XrLineBatch batch = wm_xr_direct_lines_begin(3.0f);
   wm_xr_direct_snap_draw(batch, tools, scale);
-  if (tools.mode != XR_TOOL_MODE_DIRECT) {
-    immUnbindProgram();
-    GPU_blend(GPU_BLEND_NONE);
-    return;
-  }
   for (const wmXrController &controller : state->controllers) {
     wm_xr_direct_hover_draw(batch, controller.hover);
   }
@@ -2084,8 +2128,9 @@ void wm_xr_direct_draw(const bContext *C, wmXrSessionState *state)
                       tools.preview_lines[i][1],
                       wmXrUiPanelState::hover_color);
   }
+  const bool use_blender_tool = wm_xr_tools_trigger_uses_blender(state);
   for (const wmXrController &controller : state->controllers) {
-    if (!controller.grip_active || !controller.aim_active) {
+    if (!controller.grip_active || !controller.aim_active || use_blender_tool) {
       continue;
     }
     wm_xr_direct_tool_draw(batch,

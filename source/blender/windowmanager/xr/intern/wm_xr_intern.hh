@@ -338,24 +338,10 @@ enum eXrUiCommand {
 /** Maximum number of queued commands of the VR UI, see #wmXrToolsState. */
 #define XR_UI_COMMANDS_MAX 16
 
-enum eXrToolMode {
-  /**
-   * Direct editing in the scene (default): the controllers point at or touch objects (mesh
-   * elements in edit mode), the trigger uses the tool in the hand (#eXrHandTool), the grip grabs,
-   * handles at the selection move, rotate and scale it (see `wm_xr_direct.cc`).
-   */
-  XR_TOOL_MODE_DIRECT = 0,
-  /**
-   * Fallback for everything else: trigger and B/Y are the mouse buttons of a 3D viewport whose
-   * view follows the controller ray, so the active Blender tool and all shortcuts work in VR (see
-   * `wm_xr_tool_window.cc`).
-   */
-  XR_TOOL_MODE_BLENDER = 1,
-  /** Trigger teleports. */
-  XR_TOOL_MODE_TELEPORT = 2,
-};
-
-/** Tool held in a hand in #XR_TOOL_MODE_DIRECT, used with the trigger. */
+/**
+ * Tool held in a hand, used with the trigger. Not used while the trigger is the mouse button of
+ * the active Blender tool, see #wm_xr_tools_trigger_uses_blender().
+ */
 enum eXrHandTool {
   /** Select by pointing or touching (tap), grab with the grip. */
   XR_HAND_TOOL_HAND = 0,
@@ -372,7 +358,7 @@ enum eXrHandTool {
 };
 #define XR_HAND_TOOL_COUNT 6
 
-/** What a controller points at or touches in #XR_TOOL_MODE_DIRECT. */
+/** What a controller points at or touches, the grip grabs it. */
 enum eXrHoverType {
   XR_HOVER_NONE = 0,
   XR_HOVER_OBJECT,
@@ -424,7 +410,7 @@ struct wmXrHover {
   bool points_are_segments;
 };
 
-/** Transform handles at the selection in #XR_TOOL_MODE_DIRECT. */
+/** Transform handles at the selection. */
 struct wmXrDirectHandles {
   bool visible;
   float center[3];
@@ -434,10 +420,36 @@ struct wmXrDirectHandles {
   float size;
 };
 
+/** Vibration of a controller as feedback, see #wm_xr_tools_haptic(). */
+enum eXrHaptic {
+  /** The controller points at or touches something else than before. */
+  XR_HAPTIC_HOVER = 0,
+  /** Something was grabbed. */
+  XR_HAPTIC_GRAB,
+  /** The grabbed geometry snapped. */
+  XR_HAPTIC_SNAP,
+};
+
 /** Settings of the VR tools (selection, transform), changed with the radial menu. */
 struct wmXrToolsState {
-  /** #eXrToolMode. */
-  int mode;
+  /**
+   * The trigger uses the active tool of Blender's toolbar instead of the tools in the hands.
+   * Turned on by choosing a toolbar tool, off by choosing a hand tool or changing the mode.
+   */
+  bool use_blender_tool;
+  /**
+   * The hand tools work in the current mode (objects, mesh editing, posing). In all other modes
+   * (sculpting, painting, ...) the trigger always uses the active Blender tool.
+   */
+  bool hand_tools_supported;
+  /** The next trigger press teleports, then the trigger uses the tool again. */
+  bool teleport_next;
+  /** The teleport of #teleport_next is running (trigger held). */
+  bool teleport_running;
+  /** Active toolbar tool in the mode #ctx_mode, to notice when another one is chosen. */
+  char active_tool[64]; /* #MAX_NAME. */
+  /** Workspace that #active_tool belongs to. Only compared, never dereferenced. */
+  const void *active_tool_workspace;
   /** Axes the transform tool is constrained to (bit 0: X, bit 1: Y, bit 2: Z), 0 for none. */
   int constraint_axes;
   /** Constraint axes are the object's local axes instead of global ones. */
@@ -455,7 +467,7 @@ struct wmXrToolsState {
   /** Object mode of the context (#eContextObjectMode) at the last update, for the tool menu. */
   int ctx_mode;
 
-  /** #XR_TOOL_MODE_DIRECT: tool held by the left and right hand (#eXrHandTool). */
+  /** Tool held by the left and right hand (#eXrHandTool). */
   int hand_tool[2];
   /** Radius of the selection brush in real meters. */
   float brush_radius;
@@ -482,7 +494,7 @@ struct wmXrToolsState {
 
 /**
  * The VR Tool View: a window with a 3D viewport whose view follows the controller ray, it receives
- * the mouse and key events of the VR tool mode #XR_TOOL_MODE_BLENDER (see `wm_xr_tool_window.cc`).
+ * the mouse and key events for Blender's own tools (see `wm_xr_tool_window.cc`).
  */
 struct wmXrToolWindowState {
   /** The window, null if not open. May be closed at any time. */
@@ -491,6 +503,32 @@ struct wmXrToolWindowState {
   bool open_requested;
   /** Show the window as VR panel on the next update. */
   bool panel_requested;
+  /** The panel was shown once for using the toolbar tools (it may be closed since). */
+  bool panel_offered;
+  /** The panel is only shown for a menu that is open in the window. */
+  bool panel_for_popup;
+  /** Updates since the menu closed, the next one may open right away (sub-menus, dialogs). */
+  int popup_closed_updates;
+
+  /**
+   * The view and cursor follow the controller: the trigger uses the Blender tools or #is_busy.
+   * Otherwise the window is idle.
+   */
+  bool is_active;
+  /** An operator runs in the window (or is about to), the hand tools have to wait. */
+  bool is_busy;
+  /** A menu is open in the window. */
+  bool has_popup;
+  /** The view was placed for using the idle window through its panel. */
+  bool panel_view_synced;
+
+  /**
+   * Key or #RIGHTMOUSE to send as soon as the window is open and its view is at the controller
+   * #pending_path, 0 if none. So shortcuts and the context menu work with every tool in the hand.
+   */
+  int pending_type;
+  int pending_modifier;
+  char pending_path[64];
 
   /** Controller that moves the cursor. */
   char pointer_path[64];
@@ -791,10 +829,15 @@ struct wmXrController {
    */
   const wmXrAction *gesture_action;
 
-  /** The aim ray hits a selected object (or the edited object), grabbing transforms it. */
-  bool tool_grab_hit;
-  /** What the controller points at or touches (#XR_TOOL_MODE_DIRECT). */
+  /** What the controller points at or touches. */
   wmXrHover hover;
+  /** Identifies what #hover is, to notice changes. Only compared, never dereferenced. */
+  const void *hover_target;
+  /** Time (seconds) of the last vibration for a changed #hover_target. */
+  double hover_haptic_time;
+  /** Last aim pose (world space) that pointed into the scene and not at the VR UI. */
+  float aim_mat_scene[4][4];
+  bool has_aim_mat_scene;
   /** Tip of the controller (or of the tool it holds), world space. */
   float tip[3];
   /** Last value of the trigger (VR UI click action), 0 if unknown. */
@@ -971,8 +1014,22 @@ void wm_xr_ui_draw_ring_sector(float center_x,
 /* `wm_xr_tools.cc` */
 
 void wm_xr_tools_operatortypes_register();
-/** Per update, before dispatching actions: find out what each controller's ray points at. */
+/** Per update, before dispatching actions: mode and active tool, which decide what the trigger
+ * does. */
 void wm_xr_tools_update(bContext *C, wmXrSessionState *state);
+/**
+ * Whether the trigger is the mouse button of the active Blender tool in the VR Tool View: when a
+ * toolbar tool was chosen, in modes without hand tools and while a Blender operator runs.
+ */
+bool wm_xr_tools_trigger_uses_blender(const wmXrSessionState *state);
+/** Whether a controller grabs or uses a hand tool, the scene must not change otherwise then. */
+bool wm_xr_tools_gesture_running(const wmXrSessionState *state);
+/** Short vibration of a controller. */
+void wm_xr_tools_haptic(wmXrData *xr,
+                        const wmXrSessionState *state,
+                        const char *subaction_path,
+                        eXrHaptic type);
+
 /* `wm_xr_direct.cc` */
 
 void wm_xr_direct_update(bContext *C, wmXrSessionState *state);
@@ -984,7 +1041,7 @@ void wm_xr_direct_free(wmXrSessionState *state);
 int wm_xr_direct_hand_index(const char *subaction_path);
 const char *wm_xr_direct_hand_tool_label(int tool);
 /**
- * Select what the controller points at or touches, before grabbing it (#XR_TOOL_MODE_DIRECT).
+ * Select what the controller points at or touches, before grabbing it.
  * \return The hover type that was found.
  */
 int wm_xr_direct_grab_select(bContext *C,
@@ -1017,9 +1074,8 @@ bool wm_xr_snap_targets_find(const wmXrSnapTargets *targets,
 float wm_xr_snap_radius(const wmWindowManager *wm, const wmXrSessionState *state);
 
 /**
- * Whether an action may start for this controller with the current tool settings, e.g. the
- * trigger either selects or teleports, and the grip either transforms the object the ray points
- * at or navigates.
+ * Whether an action may start for this controller: the trigger uses the hand tool, the Blender
+ * tool or teleports, the grip either grabs what the controller points at or navigates.
  */
 bool wm_xr_tools_action_is_allowed(const wmXrSessionState *state,
                                    const wmXrAction *action,
@@ -1054,6 +1110,8 @@ bool wm_xr_ui_panel_action_handle(const wmWindowManager *wm,
 bool wm_xr_ui_panel_controller_is_captured(const wmXrSessionState *state,
                                            const char *subaction_path);
 void wm_xr_ui_panel_draw(const wmXrSessionState *state);
+/** Stop showing a window as VR panel. */
+void wm_xr_ui_panel_window_hide(const wmWindowManager *wm, wmXrSessionState *state, wmWindow *win);
 /** Show a window as VR panel if not shown already. \return The panel index, -1 if all are used. */
 int wm_xr_ui_panel_window_show(wmXrSessionState *state, wmWindow *win, float ui_scale);
 
@@ -1082,7 +1140,10 @@ bool wm_xr_tool_window_mouse_button(wmXrSessionState *state,
                                     wmXrController &controller,
                                     int type,
                                     short val);
-/** Send a key press and release (shortcut) to the tool window at the cursor. */
+/**
+ * Send a key press and release (shortcut) to the tool window at the cursor. If the window is idle
+ * or not open yet, the key is sent once its view is at the right hand.
+ */
 bool wm_xr_tool_window_key_send(wmXrSessionState *state,
                                 int type,
                                 int modifier);

@@ -10,8 +10,9 @@
  * Makes all regular Blender tools and 3D viewport shortcuts usable in VR, without porting them
  * one by one: the controller ray is turned into the mouse of a real 3D viewport.
  *
- * The "VR Tool View" is a small window with a single 3D viewport (opened when the VR tool mode
- * #XR_TOOL_MODE_BLENDER is used). Its view is placed at the aim pose of the pointing controller,
+ * The "VR Tool View" is a small window with a single 3D viewport, opened when it is first needed:
+ * for a tool of the toolbar, a mode without hand tools (sculpt, paint, ...), a shortcut or the
+ * context menu. While it is used, its view is placed at the aim pose of the pointing controller,
  * looking along the ray, so the center of its main region is exactly where the ray points. Mouse
  * events at that location are sent to the window: the active tool of the toolbar (select box,
  * extrude, knife, loop cut, sculpt and paint brushes, ...), gizmos, and every shortcut of the
@@ -92,6 +93,8 @@ static constexpr float tool_window_lens = 18.0f;
 static constexpr float tool_window_default_depth = 1.0f;
 /** Updates the view stays frozen after a click or key, until the started operator is running. */
 static constexpr int tool_window_hold_updates = 4;
+/** Updates the panel stays after the menu it was shown for closed. */
+static constexpr int tool_window_popup_hide_updates = 20;
 /** Redraws per second of the tool view while it moves with the hand (image of its VR panel). */
 static constexpr double tool_window_redraw_rate = 30.0;
 /** Trigger value at which the press starts (action threshold), mapped to the lowest pressure. */
@@ -223,13 +226,13 @@ static void wm_xr_tool_window_view_set(const wmWindowManager *wm,
                                        const Scene *scene,
                                        View3D *v3d,
                                        ARegion *region,
-                                       const wmXrController &controller,
+                                       const float aim_mat[4][4],
                                        const float depth)
 {
   RegionView3D *rv3d = static_cast<RegionView3D *>(region->regiondata);
 
   float mat[4][4];
-  copy_m4_m4(mat, controller.aim_mat);
+  copy_m4_m4(mat, aim_mat);
   normalize_m4(mat);
 
   const float dist = max_ff(depth, 1e-3f);
@@ -505,9 +508,16 @@ void wm_xr_tool_window_open(bContext *C, wmXrSessionState *state)
   CTX_wm_region_set(C, region_prev);
 
   if (!win) {
+    tw.pending_type = 0;
     return;
   }
-  tw = wmXrToolWindowState{};
+  /* Keep what the window was opened for. */
+  wmXrToolWindowState tw_new{};
+  tw_new.panel_requested = tw.panel_requested;
+  tw_new.pending_type = tw.pending_type;
+  tw_new.pending_modifier = tw.pending_modifier;
+  STRNCPY(tw_new.pending_path, tw.pending_path);
+  tw = tw_new;
   tw.win = win;
 
   bScreen *screen = WM_window_get_active_screen(win);
@@ -518,9 +528,6 @@ void wm_xr_tool_window_open(bContext *C, wmXrSessionState *state)
     v3d->gizmo_flag |= V3D_GIZMO_HIDE_NAVIGATE;
     v3d->lens = tool_window_lens;
   }
-
-  /* Header, tool settings and toolbar of the window are the tool palette in VR. */
-  tw.panel_requested = true;
 }
 
 void wm_xr_tool_window_close(bContext *C, wmWindowManager *wm)
@@ -635,33 +642,99 @@ static void wm_xr_tool_window_redraw_update(wmXrSessionState *state, ARegion *re
   ED_region_tag_redraw_no_rebuild(region);
 }
 
+/** Show and hide the VR panel of the window. */
+static void wm_xr_tool_window_panel_update(const wmWindowManager *wm,
+                                           wmXrSessionState *state,
+                                           wmWindow *win,
+                                           const bool panel_in_use)
+{
+  wmXrToolWindowState &tw = state->tool_window;
+  if (tw.panel_requested) {
+    tw.panel_requested = false;
+    tw.panel_for_popup = false;
+    wm_xr_ui_panel_window_show(state, win, tool_window_ui_scale);
+    return;
+  }
+  if (tw.has_popup) {
+    /* Menus opened in the window are only visible (and usable) in its VR panel. */
+    tw.popup_closed_updates = 0;
+    if (!wm_xr_tool_window_panel_shown(state)) {
+      tw.panel_for_popup = true;
+      wm_xr_ui_panel_window_show(state, win, tool_window_ui_scale);
+    }
+    return;
+  }
+  if (!tw.panel_for_popup) {
+    return;
+  }
+  if (panel_in_use) {
+    tw.popup_closed_updates = 0;
+  }
+  else if (++tw.popup_closed_updates > tool_window_popup_hide_updates) {
+    tw.panel_for_popup = false;
+    wm_xr_ui_panel_window_hide(wm, state, win);
+  }
+}
+
+/** Send the key or click that waited for the view to be at the controller. */
+static void wm_xr_tool_window_pending_send(wmXrSessionState *state)
+{
+  wmXrToolWindowState &tw = state->tool_window;
+  const wmEventType type = wmEventType(tw.pending_type);
+  const wmEventModifierFlag modifier = wmEventModifierFlag(tw.pending_modifier |
+                                                           wm_xr_tool_window_modifier_get(state));
+  wm_event_add_xr_ui(tw.win, type, KM_PRESS, tw.cursor_xy, modifier, nullptr);
+  wm_event_add_xr_ui(tw.win, type, KM_RELEASE, tw.cursor_xy, modifier, nullptr);
+  wm_xr_tool_window_modifier_once_clear(state);
+  tw.pending_type = 0;
+  /* Keep the view until the operator started by the key runs (e.g. G: transform). */
+  tw.is_frozen = true;
+  tw.hold_updates = tool_window_hold_updates;
+}
+
+static void wm_xr_tool_window_pending_set(wmXrToolWindowState &tw,
+                                          const int type,
+                                          const int modifier,
+                                          const char *subaction_path)
+{
+  tw.pending_type = type;
+  tw.pending_modifier = modifier;
+  STRNCPY(tw.pending_path, subaction_path);
+  /* From now on, the hand tools wait for the operator that is about to start. */
+  tw.is_busy = true;
+}
+
 void wm_xr_tool_window_update(bContext *C, wmXrSessionState *state)
 {
   wmWindowManager *wm = CTX_wm_manager(C);
   wmXrToolWindowState &tw = state->tool_window;
   wmWindow *win = wm_xr_tool_window_get(wm, state);
 
-  if (state->tools.mode != XR_TOOL_MODE_BLENDER) {
-    /* The Blender tools are not used: the brush gets its desktop size back. */
-    wm_xr_tool_window_brush_restore(C, tw);
-    tw.has_brush = false;
-    if (win && tw.press_path[0] != '\0') {
-      /* Mode changed while pressing: don't leave the button held. */
-      wm_event_add_xr_ui(win,
-                         wmEventType(tw.press_type),
-                         KM_RELEASE,
-                         tw.cursor_xy,
-                         wmEventModifierFlag(tw.press_modifier),
-                         nullptr);
-      wm_xr_tool_window_pressure_set(win, -1.0f);
-      tw.press_path[0] = '\0';
+  for (wmXrController &controller : state->controllers) {
+    if (controller.aim_active && controller.ui_ray_target == XR_UI_RAY_TARGET_NONE) {
+      copy_m4_m4(controller.aim_mat_scene, controller.aim_mat);
+      controller.has_aim_mat_scene = true;
     }
-    return;
+  }
+
+  const bool is_pressed = tw.press_path[0] != '\0';
+  if (tw.hold_updates > 0) {
+    tw.hold_updates--;
+  }
+  const bool frozen = win &&
+                      (is_pressed || tw.hold_updates > 0 || wm_xr_tool_window_modal_running(win));
+  tw.has_popup = win && wm_xr_tool_window_has_popup(win);
+  tw.is_busy = frozen || tw.pending_type != 0;
+  tw.is_active = wm_xr_tools_trigger_uses_blender(state);
+
+  if (tw.is_active && !tw.is_busy && !tw.panel_offered) {
+    /* Header, tool settings and toolbar of the window are the tool palette in VR. */
+    tw.panel_requested = true;
   }
 
   if (!win) {
     /* Opened with a context by #WM_OT_xr_ui_command. */
-    if (!tw.open_requested) {
+    if (tw.is_active && !tw.open_requested) {
       wm_xr_tools_command_add(state, XR_UI_COMMAND_TOOL_WINDOW_OPEN, nullptr);
       tw.open_requested = true;
     }
@@ -677,16 +750,37 @@ void wm_xr_tool_window_update(bContext *C, wmXrSessionState *state)
 
   wm_xr_tool_window_redraw_update(state, region);
 
-  /* Menus opened in the window are only visible (and usable) in its VR panel. */
-  const bool has_popup = wm_xr_tool_window_has_popup(win);
-  if (tw.panel_requested || has_popup) {
-    tw.panel_requested = false;
-    wm_xr_ui_panel_window_show(state, win, tool_window_ui_scale);
+  const bool panel_in_use = wm_xr_tool_window_panel_in_use(state);
+  if (tw.panel_requested) {
+    tw.panel_offered = true;
+  }
+  wm_xr_tool_window_panel_update(wm, state, win, panel_in_use);
+
+  const bool is_pending = tw.pending_type != 0;
+  /* The idle window is used through its panel: operators started there (e.g. from its menus) act
+   * at the last location in the scene. */
+  const bool is_panel_sync = !tw.is_active && panel_in_use && !tw.panel_view_synced;
+  tw.panel_view_synced = panel_in_use;
+
+  if (!tw.is_active) {
+    /* The Blender tools are not used: the brush gets its desktop size back. */
+    wm_xr_tool_window_brush_restore(C, tw);
+    tw.has_brush = false;
+    tw.is_frozen = false;
+    if (!is_panel_sync) {
+      return;
+    }
   }
 
   /* The controller that moves the cursor: the pressing one, else the last one that clicked in
    * the scene (so pointing at a menu with the other hand doesn't move the cursor). */
   wmXrController *pointer = wm_xr_tool_window_controller_find(state, tw.press_path);
+  if (!pointer && is_pending) {
+    pointer = wm_xr_tool_window_controller_find(state, tw.pending_path);
+    if (pointer) {
+      STRNCPY(tw.pointer_path, pointer->subaction_path);
+    }
+  }
   if (!pointer) {
     pointer = wm_xr_tool_window_controller_find(state, tw.pointer_path);
   }
@@ -703,20 +797,16 @@ void wm_xr_tool_window_update(bContext *C, wmXrSessionState *state)
     return;
   }
 
-  const bool is_pressed = tw.press_path[0] != '\0';
-  if (tw.hold_updates > 0) {
-    tw.hold_updates--;
-  }
-  const bool frozen = is_pressed || tw.hold_updates > 0 || wm_xr_tool_window_modal_running(win);
-
-  if (has_popup || wm_xr_tool_window_panel_in_use(state)) {
+  if (!is_pending && !is_panel_sync && (tw.has_popup || panel_in_use)) {
     /* The window is operated through its VR panel, leave the cursor alone. */
     tw.is_frozen = frozen;
     return;
   }
 
   if (!frozen) {
-    if (pointer->ui_ray_target != XR_UI_RAY_TARGET_NONE) {
+    const bool use_scene_aim = (is_pending || is_panel_sync) && pointer->has_aim_mat_scene;
+    const float (*aim_mat)[4] = use_scene_aim ? pointer->aim_mat_scene : pointer->aim_mat;
+    if (!use_scene_aim && pointer->ui_ray_target != XR_UI_RAY_TARGET_NONE) {
       /* Pointing at the VR UI: keep the last location in the scene (e.g. for keys of the radial
        * menu). The brush doesn't act there. */
       tw.has_brush = false;
@@ -725,33 +815,40 @@ void wm_xr_tool_window_update(bContext *C, wmXrSessionState *state)
     Scene *scene = CTX_data_scene(C);
     Depsgraph *depsgraph = CTX_data_depsgraph_pointer(C);
     float dir[3];
-    negate_v3_v3(dir, pointer->aim_mat[2]);
+    negate_v3_v3(dir, aim_mat[2]);
     tw.overlay_hit = wm_xr_tool_window_ray_cast(C,
                                                 state,
-                                                pointer->aim_mat[3],
+                                                aim_mat[3],
                                                 dir,
                                                 &tw.depth,
                                                 tw.overlay_location,
                                                 tw.overlay_normal);
     if (!tw.overlay_hit) {
-      wm_xr_tool_window_ray_point(pointer->aim_mat, tw.depth, tw.overlay_location);
+      wm_xr_tool_window_ray_point(aim_mat, tw.depth, tw.overlay_location);
     }
-    wm_xr_tool_window_view_set(wm, state, depsgraph, scene, v3d, region, *pointer, tw.depth);
-    copy_m4_m4(tw.view_mat, pointer->aim_mat);
+    wm_xr_tool_window_view_set(wm, state, depsgraph, scene, v3d, region, aim_mat, tw.depth);
+    copy_m4_m4(tw.view_mat, aim_mat);
     tw.is_frozen = false;
+    if (is_panel_sync) {
+      /* The cursor belongs to the panel. */
+      return;
+    }
     wm_xr_tool_window_overlay_update(C, tw, win, area, region, true);
 
     int xy[2];
     wm_xr_tool_window_region_center(region, xy);
     /* The view moved, so the scene under the cursor changed even if the cursor did not: always
      * send the move (pre-selection highlight, gizmo highlight). */
-    const bool moved = !equals_m4m4(tw.view_mat_sent, pointer->aim_mat);
+    const bool moved = !equals_m4m4(tw.view_mat_sent, aim_mat);
     if (moved) {
-      copy_m4_m4(tw.view_mat_sent, pointer->aim_mat);
+      copy_m4_m4(tw.view_mat_sent, aim_mat);
       /* The image of the window in VR follows the hand. */
       tw.redraw_pending = true;
     }
-    wm_xr_tool_window_cursor_move(state, xy, moved);
+    wm_xr_tool_window_cursor_move(state, xy, moved || is_pending);
+    if (is_pending) {
+      wm_xr_tool_window_pending_send(state);
+    }
     return;
   }
 
@@ -790,12 +887,8 @@ bool wm_xr_tool_window_mouse_button(wmXrSessionState *state,
                                     const short val)
 {
   wmXrToolWindowState &tw = state->tool_window;
-  if (!tw.win) {
-    return false;
-  }
-
   if (val == KM_RELEASE) {
-    if (!STREQ(tw.press_path, controller.subaction_path) || tw.press_type != type) {
+    if (!tw.win || !STREQ(tw.press_path, controller.subaction_path) || tw.press_type != type) {
       return false;
     }
     wm_event_add_xr_ui(tw.win,
@@ -810,12 +903,37 @@ bool wm_xr_tool_window_mouse_button(wmXrSessionState *state,
     return true;
   }
 
-  if (val != KM_PRESS || state->tools.mode != XR_TOOL_MODE_BLENDER) {
+  if (val != KM_PRESS || !controller.aim_active) {
     return false;
   }
-  if (tw.press_path[0] != '\0' || !controller.aim_active ||
-      wm_xr_tool_window_has_popup(tw.win))
-  {
+  if (type == RIGHTMOUSE && state->tools.teleport_next && !state->tools.teleport_running) {
+    /* Cancel. */
+    state->tools.teleport_next = false;
+    return true;
+  }
+  if (tw.win && tw.has_popup) {
+    /* Clicking outside of a menu closes it. */
+    wm_event_add_xr_ui(
+        tw.win, EVT_ESCKEY, KM_PRESS, tw.cursor_xy, wmEventModifierFlag(0), nullptr);
+    wm_event_add_xr_ui(
+        tw.win, EVT_ESCKEY, KM_RELEASE, tw.cursor_xy, wmEventModifierFlag(0), nullptr);
+    return true;
+  }
+  if (tw.press_path[0] != '\0' || wm_xr_tools_gesture_running(state)) {
+    return false;
+  }
+  if (type == LEFTMOUSE && (state->tools.teleport_next || !tw.is_active)) {
+    /* The trigger teleports or uses the tool in the hand. */
+    return false;
+  }
+  if (type == RIGHTMOUSE && (!tw.win || !tw.is_active)) {
+    /* Context menu with a hand tool: the view has to be at the controller first. */
+    if (tw.pending_type == 0) {
+      wm_xr_tool_window_pending_set(tw, type, 0, controller.subaction_path);
+    }
+    return true;
+  }
+  if (!tw.win) {
     return false;
   }
 
@@ -831,7 +949,8 @@ bool wm_xr_tool_window_mouse_button(wmXrSessionState *state,
     const wmWindowManager *wm = G_MAIN ? G_MAIN->wm.first() : nullptr;
     const Scene *scene = WM_window_get_active_scene(tw.win);
     if (wm && scene) {
-      wm_xr_tool_window_view_set(wm, state, nullptr, scene, v3d, region, controller, tw.depth);
+      wm_xr_tool_window_view_set(
+          wm, state, nullptr, scene, v3d, region, controller.aim_mat, tw.depth);
       copy_m4_m4(tw.view_mat, controller.aim_mat);
       copy_m4_m4(tw.view_mat_sent, controller.aim_mat);
       int xy[2];
@@ -869,8 +988,13 @@ bool wm_xr_tool_window_key_send(wmXrSessionState *state,
                                 const int modifier)
 {
   wmXrToolWindowState &tw = state->tool_window;
-  if (!tw.win) {
-    return false;
+  if (!tw.win || !tw.is_active) {
+    if (tw.pending_type != 0 || wm_xr_tools_gesture_running(state)) {
+      return false;
+    }
+    /* The right hand works, like with the hand tools. */
+    wm_xr_tool_window_pending_set(tw, type, modifier, "/user/hand/right");
+    return true;
   }
   ScrArea *area;
   ARegion *region;
@@ -896,9 +1020,7 @@ bool wm_xr_tool_window_key_send(wmXrSessionState *state,
 bool wm_xr_tool_window_wheel(wmXrSessionState *state, const int direction)
 {
   wmXrToolWindowState &tw = state->tool_window;
-  if (!tw.win || state->tools.mode != XR_TOOL_MODE_BLENDER || !tw.has_cursor ||
-      !wm_xr_tool_window_modal_running(tw.win))
-  {
+  if (!tw.win || !tw.has_cursor || !wm_xr_tool_window_modal_running(tw.win)) {
     return false;
   }
   wm_event_add_xr_ui(tw.win,
@@ -1087,7 +1209,7 @@ static void wm_xr_tool_window_brush_draw(const wmXrToolWindowState &tw)
 void wm_xr_tool_window_draw(const bContext *C, const wmXrSessionState *state)
 {
   const wmXrToolWindowState &tw = state->tool_window;
-  if (!tw.win || state->tools.mode != XR_TOOL_MODE_BLENDER) {
+  if (!tw.win || !tw.is_active) {
     return;
   }
   const wmWindowManager *wm = CTX_wm_manager(C);
