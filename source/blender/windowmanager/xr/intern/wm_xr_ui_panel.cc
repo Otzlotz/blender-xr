@@ -1273,6 +1273,7 @@ enum eXrUiRadialMenu {
   XR_UI_RADIAL_MENU_ROOT = 0,
   XR_UI_RADIAL_MENU_ADD,
   XR_UI_RADIAL_MENU_CONSTRAINT,
+  XR_UI_RADIAL_MENU_SNAP,
   XR_UI_RADIAL_MENU_KEYS,
   /** Tools of the toolbar for the current mode (opened with the left hand). */
   XR_UI_RADIAL_MENU_TOOLS,
@@ -1288,7 +1289,7 @@ enum eXrUiMenuItem {
   XR_UI_MENU_ITEM_BACK,
   XR_UI_MENU_ITEM_MORE,
   XR_UI_MENU_ITEM_TOOL_MODE,
-  XR_UI_MENU_ITEM_SNAP,
+  XR_UI_MENU_ITEM_SUBMENU_SNAP,
   XR_UI_MENU_ITEM_CONSTRAINT_SPACE,
   XR_UI_MENU_ITEM_WINDOWS,
   XR_UI_MENU_ITEM_SUBMENU_KEYS,
@@ -1300,10 +1301,27 @@ enum eXrUiMenuItem {
   XR_UI_MENU_ITEM_HAND_TOOL = 180,
   /** Constraint axes: the bit mask is added to this. */
   XR_UI_MENU_ITEM_AXES = 200,
+  /** Snapping: the index into #radial_snap_items is added to this. */
+  XR_UI_MENU_ITEM_SNAP = 250,
   /** Shortcut sent to the VR Tool View: the index into #radial_shortcuts is added to this. */
   XR_UI_MENU_ITEM_KEY = 300,
   /** Toolbar tool: the index into the mode's tool list is added to this. */
   XR_UI_MENU_ITEM_TOOL = 400,
+};
+
+/** The "Snap" radial menu: elements of the snap settings of the scene, "Off" disables it. */
+struct XrUiSnapItem {
+  const char *label;
+  eSnapMode mode;
+};
+static const XrUiSnapItem radial_snap_items[] = {
+    {"Off", SCE_SNAP_TO_NONE},
+    {"Increment", SCE_SNAP_TO_INCREMENT},
+    {"Vertex", SCE_SNAP_TO_VERTEX},
+    {"Edge", SCE_SNAP_TO_EDGE},
+    {"Face", SCE_SNAP_TO_FACE},
+    {"Edge Center", SCE_SNAP_TO_EDGE_MIDPOINT},
+    {"Face Center", SCE_SNAP_TO_FACE_MIDPOINT},
 };
 
 /**
@@ -1490,11 +1508,7 @@ static void wm_xr_ui_radial_build(wmXrSessionState *state)
           state->tool_window.win &&
               wm_xr_ui_panel_index_of_window(ui, state->tool_window.win) != -1);
       add(XR_UI_MENU_ITEM_SUBMENU_CONSTRAINT, "Axes...", tools.constraint_axes != 0);
-      add(XR_UI_MENU_ITEM_SNAP,
-          !tools.snap                                  ? "Snap: Off" :
-          (tools.snap_target == XR_SNAP_TARGET_VERTEX) ? "Snap: Vertex" :
-                                                         "Snap: Grid",
-          tools.snap);
+      add(XR_UI_MENU_ITEM_SUBMENU_SNAP, "Snap...", tools.snap);
       add(XR_UI_COMMAND_DUPLICATE, "Duplicate");
       add(XR_UI_COMMAND_DELETE, "Delete");
       add(XR_UI_COMMAND_UNDO, "Undo");
@@ -1535,6 +1549,17 @@ static void wm_xr_ui_radial_build(wmXrSessionState *state)
       add(XR_UI_MENU_ITEM_BACK, "Back");
       break;
     }
+    case XR_UI_RADIAL_MENU_SNAP:
+      STRNCPY(radial.title, "Snap");
+      for (const int i : IndexRange(ARRAY_SIZE(radial_snap_items))) {
+        const XrUiSnapItem &item = radial_snap_items[i];
+        add(XR_UI_MENU_ITEM_SNAP + i,
+            item.label,
+            (item.mode == SCE_SNAP_TO_NONE) ? !tools.snap :
+                                              tools.snap && (tools.snap_mode & item.mode));
+      }
+      add(XR_UI_MENU_ITEM_BACK, "Back");
+      break;
     case XR_UI_RADIAL_MENU_KEYS: {
       STRNCPY(radial.title, "Keys");
       const int page = ui.radial_page % radial_shortcuts_pages;
@@ -1695,6 +1720,20 @@ static bool wm_xr_ui_menu_item_exec(wmXrSessionState *state,
     }
     return false;
   }
+  if (id >= XR_UI_MENU_ITEM_SNAP) {
+    const int index = id - XR_UI_MENU_ITEM_SNAP;
+    if (index < int(ARRAY_SIZE(radial_snap_items))) {
+      const eSnapMode mode = radial_snap_items[index].mode;
+      const bool extend = (wm_xr_ui_panel_modifier_get(ui) & KM_SHIFT) != 0;
+      wm_xr_tools_command_add(
+          state,
+          (extend ? XR_UI_COMMAND_SNAP_EXTEND_FIRST : XR_UI_COMMAND_SNAP_SET_FIRST) + int(mode),
+          nullptr);
+      /* The command runs later, show the result in the menu now. */
+      wm_xr_tools_snap_settings_change(mode, extend, tools.snap, tools.snap_mode);
+    }
+    return true;
+  }
   if (id >= XR_UI_MENU_ITEM_AXES) {
     tools.constraint_axes = id - XR_UI_MENU_ITEM_AXES;
     return true;
@@ -1766,18 +1805,8 @@ static bool wm_xr_ui_menu_item_exec(wmXrSessionState *state,
       }
       return false;
     }
-    case XR_UI_MENU_ITEM_SNAP:
-      /* Off, increments (grid), vertices. */
-      if (!tools.snap) {
-        tools.snap = true;
-        tools.snap_target = XR_SNAP_TARGET_INCREMENT;
-      }
-      else if (tools.snap_target == XR_SNAP_TARGET_INCREMENT) {
-        tools.snap_target = XR_SNAP_TARGET_VERTEX;
-      }
-      else {
-        tools.snap = false;
-      }
+    case XR_UI_MENU_ITEM_SUBMENU_SNAP:
+      ui.radial_menu = XR_UI_RADIAL_MENU_SNAP;
       return true;
     case XR_UI_MENU_ITEM_CONSTRAINT_SPACE:
       tools.constraint_local = !tools.constraint_local;
@@ -1786,6 +1815,7 @@ static bool wm_xr_ui_menu_item_exec(wmXrSessionState *state,
       ui.panels_hidden = !ui.panels_hidden;
       return true;
     case XR_UI_MENU_ITEM_AXES:
+    case XR_UI_MENU_ITEM_SNAP:
     case XR_UI_MENU_ITEM_KEY:
     case XR_UI_MENU_ITEM_TOOL:
     case XR_UI_MENU_ITEM_HAND_TOOL:

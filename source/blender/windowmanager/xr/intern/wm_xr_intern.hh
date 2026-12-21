@@ -333,6 +333,13 @@ enum eXrUiCommand {
   XR_UI_COMMAND_MODE_POSE,
   /** Activate a tool of the toolbar: the index into the VR tool list is added to this. */
   XR_UI_COMMAND_TOOL_SET_FIRST = 1000,
+  /**
+   * Change the snap settings of the scene: the snap element (#eSnapMode) is added to this,
+   * #SCE_SNAP_TO_NONE turns snapping off.
+   */
+  XR_UI_COMMAND_SNAP_SET_FIRST = 10000,
+  /** Same, but add or remove the element (Shift-click on the desktop). */
+  XR_UI_COMMAND_SNAP_EXTEND_FIRST = 20000,
 };
 
 /** Maximum number of queued commands of the VR UI, see #wmXrToolsState. */
@@ -385,17 +392,6 @@ enum eXrHoverType {
   XR_HOVER_BONE,
 };
 
-/** What transforms snap to (#wmXrToolsState::snap_target). */
-enum eXrSnapTarget {
-  /** Increments: location, rotation and scale steps (see #WM_OT_xr_transform_grab). */
-  XR_SNAP_TARGET_INCREMENT = 0,
-  /**
-   * Vertices: the moved geometry (vertices, object origins, bone heads) closest to a vertex of
-   * the other geometry jumps onto it, only the location snaps (see `wm_xr_snap.cc`).
-   */
-  XR_SNAP_TARGET_VERTEX = 1,
-};
-
 /** Handles at the selection: for each axis an arrow (move), a ring (rotate) and a cube (scale). */
 enum eXrHandleType {
   XR_HANDLE_MOVE = 0,
@@ -430,8 +426,12 @@ struct wmXrDirectHandles {
   float center[3];
   /** Unit axes (global or local, see #wmXrToolsState::constraint_local). */
   float axes[3][3];
-  /** Size in world units. */
+  /** Size in world units, grows with the distance to the viewer. */
   float size;
+  /** Distances of the elements to #center, for each axis (`wm_xr_direct_handles_place()`). */
+  float dist_move[3];
+  float dist_scale[3];
+  float radius_rotate[3];
 };
 
 /** Settings of the VR tools (selection, transform), changed with the radial menu. */
@@ -442,12 +442,16 @@ struct wmXrToolsState {
   int constraint_axes;
   /** Constraint axes are the object's local axes instead of global ones. */
   bool constraint_local;
-  /** Snap transforms (the virtual Ctrl key inverts this). */
+  /**
+   * Copies of the snap settings of the scene for the menu (#ToolSettings::snap_flag and
+   * #ToolSettings::snap_mode), updated by #wm_xr_tools_update().
+   */
   bool snap;
-  /** What to snap to (#eXrSnapTarget). */
-  int snap_target;
-  /** Vertex snapping of a running grab: the snapped source and target (world space). */
+  eSnapMode snap_mode;
+  /** Geometry snapping of a running grab: the snapped source and target (world space). */
   bool snap_point_visible;
+  /** What it snapped to: #SCE_SNAP_TO_POINT, #SCE_SNAP_TO_EDGE or #SCE_SNAP_TO_FACE. */
+  eSnapMode snap_point_type;
   float snap_point_source[3];
   float snap_point_target[3];
   /** The active object is an armature (offers pose mode in the mode menu). */
@@ -995,24 +999,31 @@ void wm_xr_direct_operatortypes_register();
 
 /* `wm_xr_snap.cc` */
 
-/** Vertices to snap to, collected once at the start of a grab. */
+/** Objects to snap to, collected once at the start of a grab. */
 struct wmXrSnapTargets;
+/** Does \a mode have elements that #wm_xr_snap_targets_find() can find? */
+bool wm_xr_snap_mode_is_geometry(eSnapMode mode);
 /**
- * Collect the vertices of the visible objects (and origins of objects without geometry) to snap
- * to, in world space. Left out: \a exclude (moved objects, their children move along) and the
- * selected vertices of the mesh in edit mode (they move).
+ * Collect the visible objects to snap to, following the target options of the snap settings. Left
+ * out: \a exclude (moved objects, their children move along) and the elements with selected
+ * vertices of the mesh in edit mode (they move).
  */
 wmXrSnapTargets *wm_xr_snap_targets_create(bContext *C, Span<const Object *> exclude);
 void wm_xr_snap_targets_free(wmXrSnapTargets *targets);
 /**
- * The pair of a moved point (\a sources, world space) and a target within \a radius that are
- * closest to each other. \return False if there is none.
+ * The pair of a moved point (\a sources, world space) and a point on the elements in \a mode that
+ * are closest to each other within \a radius. Points (vertices, centers) are preferred over edges
+ * and edges over faces.
+ * \return What was found: #SCE_SNAP_TO_POINT, #SCE_SNAP_TO_EDGE, #SCE_SNAP_TO_FACE or
+ * #SCE_SNAP_TO_NONE.
  */
-bool wm_xr_snap_targets_find(const wmXrSnapTargets *targets,
-                             Span<float3> sources,
-                             float radius,
-                             int *r_source,
-                             float r_target[3]);
+eSnapMode wm_xr_snap_targets_find(bContext *C,
+                                  wmXrSnapTargets *targets,
+                                  eSnapMode mode,
+                                  Span<float3> sources,
+                                  float radius,
+                                  int *r_source,
+                                  float r_target[3]);
 /** Snap distance in world units (a few centimeters in real space). */
 float wm_xr_snap_radius(const wmWindowManager *wm, const wmXrSessionState *state);
 
@@ -1024,6 +1035,14 @@ float wm_xr_snap_radius(const wmWindowManager *wm, const wmXrSessionState *state
 bool wm_xr_tools_action_is_allowed(const wmXrSessionState *state,
                                    const wmXrAction *action,
                                    const wmXrController *controller);
+/**
+ * Choose the snap element \a mode like in the snap settings of the desktop: only it, or with
+ * \a extend add or remove it. #SCE_SNAP_TO_NONE turns snapping off.
+ */
+void wm_xr_tools_snap_settings_change(eSnapMode mode,
+                                      bool extend,
+                                      bool &r_snap,
+                                      eSnapMode &r_snap_mode);
 /** Queue a command of a VR-only button, \a location is in world space (may be null). */
 void wm_xr_tools_command_add(wmXrSessionState *state, int command, const float location[3]);
 /** Add an event to \a win that runs the queued commands (with a context), if needed. */

@@ -80,10 +80,19 @@ static const char *ot_idname_hand_tool = "WM_OT_xr_hand_tool";
 
 /** Touching: distance of the tip to an object or element. */
 static constexpr float direct_touch_radius = 0.035f;
-/** Ray picking of handles: distance of the ray to the handle. */
-static constexpr float direct_handle_pick = 0.03f;
-/** Length of the handle arrows. */
+/** Ray picking of bones: distance of the ray to the bone. */
+static constexpr float direct_bone_pick = 0.03f;
+/** Length of the handle arrows at small selections. */
 static constexpr float direct_handle_size = 0.15f;
+/**
+ * Farther away than this from the viewer the handles grow, to look (and be to hit) the same size
+ * like the gizmos of the desktop.
+ */
+static constexpr float direct_handle_distance = 0.6f;
+/** The handles are outside of selections up to this size (factor of the handle size). */
+static constexpr float direct_handle_extent_max = 3.0f;
+/** Ray picking of handles: distance of the ray to the handle (factor of the handle size). */
+static constexpr float direct_handle_pick = 0.2f;
 /** Length of the tools in the hand (the tip is this far in front of the aim pose). */
 static constexpr float direct_tool_length = 0.08f;
 /** Default and range of the selection brush radius. */
@@ -290,8 +299,7 @@ static bool wm_xr_direct_hover_handle(const wmXrDirectHandles &handles,
   if (!handles.visible) {
     return false;
   }
-  const float size = handles.size;
-  const float pick = direct_handle_pick * scale;
+  const float pick = direct_handle_pick * handles.size;
   const float touch = direct_touch_radius * scale;
   float best = FLT_MAX;
   int best_handle = -1;
@@ -303,7 +311,11 @@ static bool wm_xr_direct_hover_handle(const wmXrDirectHandles &handles,
     /* Arrow tip (move) and cube (scale) are points. */
     for (const int type : {XR_HANDLE_MOVE, XR_HANDLE_SCALE}) {
       float co[3];
-      madd_v3_v3v3fl(co, handles.center, ax, size * (type == XR_HANDLE_MOVE ? 1.0f : 0.6f));
+      madd_v3_v3v3fl(co,
+                     handles.center,
+                     ax,
+                     (type == XR_HANDLE_MOVE) ? handles.dist_move[axis] :
+                                                handles.dist_scale[axis]);
       const float d_touch = len_v3v3(co, tip);
       if (d_touch < touch && d_touch < best) {
         best = d_touch;
@@ -326,8 +338,9 @@ static bool wm_xr_direct_hover_handle(const wmXrDirectHandles &handles,
         }
       }
     }
-    /* Ring (rotate) around the axis. */
-    const float ring = size * 0.8f;
+    /* Ring (rotate) around the axis. It can cross the arrows and cubes of the other axes, these
+     * are smaller, so they are preferred there. */
+    const float ring = handles.radius_rotate[axis];
     {
       float rel[3];
       sub_v3_v3v3(rel, tip, handles.center);
@@ -335,8 +348,9 @@ static bool wm_xr_direct_hover_handle(const wmXrDirectHandles &handles,
       float in_plane[3];
       madd_v3_v3v3fl(in_plane, rel, ax, -h);
       const float d_touch = sqrtf(square_f(len_v3(in_plane) - ring) + square_f(h));
-      if (d_touch < touch && d_touch < best) {
-        best = d_touch;
+      const float d = d_touch + touch * 0.25f;
+      if (d_touch < touch && d < best) {
+        best = d;
         best_handle = XR_HANDLE_ROTATE * 3 + axis;
         best_touch = true;
         copy_v3_v3(best_loc, tip);
@@ -349,8 +363,9 @@ static bool wm_xr_direct_hover_handle(const wmXrDirectHandles &handles,
       float hit[3];
       madd_v3_v3v3fl(hit, origin, dir, lambda);
       const float d_ray = fabsf(len_v3v3(hit, handles.center) - ring);
-      if (d_ray < pick && d_ray + touch < best) {
-        best = d_ray + touch;
+      const float d = d_ray + pick * 0.25f + touch;
+      if (d_ray < pick && d < best) {
+        best = d;
         best_handle = XR_HANDLE_ROTATE * 3 + axis;
         best_touch = false;
         copy_v3_v3(best_loc, hit);
@@ -772,7 +787,7 @@ static bool wm_xr_direct_hover_bone(bContext *C,
                                     XrHoverResult &r_result)
 {
   const float touch = direct_touch_radius * scale;
-  const float pick = direct_handle_pick * scale;
+  const float pick = direct_bone_pick * scale;
   Object *best_ob = nullptr;
   bPoseChannel *best_pchan = nullptr;
   bool by_touch = false;
@@ -1014,6 +1029,31 @@ int wm_xr_direct_grab_select(bContext *C,
 /** \name Per Update: Hover and Handles
  * \{ */
 
+/**
+ * Place the elements of the handles so that they are outside of the selection.
+ * \param extent_min, extent_max: Extent of the selection along the axes, relative to the center.
+ */
+static void wm_xr_direct_handles_place(wmXrDirectHandles &handles,
+                                       const float extent_min[3],
+                                       const float extent_max[3])
+{
+  const float size = handles.size;
+  /* At big objects (e.g. a building) they stay in reach of the center. */
+  const float limit = size * direct_handle_extent_max;
+  float outside[3];
+  for (int axis = 0; axis < 3; axis++) {
+    const float extent = clamp_f(extent_max[axis], 0.0f, limit);
+    handles.dist_scale[axis] = max_ff(size * 0.6f, extent + size * 0.25f);
+    handles.dist_move[axis] = handles.dist_scale[axis] + size * 0.4f;
+    outside[axis] = max_ff(handles.dist_scale[axis],
+                           clamp_f(-extent_min[axis], 0.0f, limit) + size * 0.25f);
+  }
+  for (int axis = 0; axis < 3; axis++) {
+    handles.radius_rotate[axis] = max_ff(outside[(axis + 1) % 3], outside[(axis + 2) % 3]) +
+                                  size * 0.2f;
+  }
+}
+
 static void wm_xr_direct_handles_update(bContext *C, wmXrSessionState *state, const float scale)
 {
   wmXrDirectHandles &handles = state->tools.handles;
@@ -1022,43 +1062,64 @@ static void wm_xr_direct_handles_update(bContext *C, wmXrSessionState *state, co
     return;
   }
 
+  const bool is_pose = wm_xr_direct_pose_mode(C);
+  Object *obedit = is_pose ? nullptr : wm_xr_direct_edit_mesh_get(C);
+
+  unit_m3(handles.axes);
+  if (state->tools.constraint_local) {
+    const Object *ob_axes = obedit ? obedit : CTX_data_active_object(C);
+    const bPoseChannel *pchan_active = is_pose ? CTX_data_active_pose_bone(C) : nullptr;
+    if (ob_axes && pchan_active) {
+      float mat[4][4];
+      mul_m4_m4m4(mat, ob_axes->object_to_world().ptr(), pchan_active->pose_mat);
+      copy_m3_m4(handles.axes, mat);
+    }
+    else if (ob_axes) {
+      copy_m3_m4(handles.axes, ob_axes->object_to_world().ptr());
+    }
+    normalize_m3(handles.axes);
+  }
+
   float center[3] = {0.0f, 0.0f, 0.0f};
   int count = 0;
-  const Object *ob_axes = nullptr;
-  /* Pose mode: axes of the active bone. */
-  float bone_axes[3][3];
-  bool use_bone_axes = false;
-  if (wm_xr_direct_pose_mode(C)) {
+  /* Extent of the selection along the axes. */
+  float extent_min[3], extent_max[3];
+  copy_v3_fl(extent_min, FLT_MAX);
+  copy_v3_fl(extent_max, -FLT_MAX);
+  auto extent_add = [&](const float co[3]) {
+    for (int axis = 0; axis < 3; axis++) {
+      const float d = dot_v3v3(co, handles.axes[axis]);
+      extent_min[axis] = min_ff(extent_min[axis], d);
+      extent_max[axis] = max_ff(extent_max[axis], d);
+    }
+  };
+
+  if (is_pose) {
     for (Object *ob : wm_xr_direct_pose_objects(C)) {
       for (bPoseChannel &pchan : ob->pose->chanbase) {
         if ((pchan.flag & POSE_SELECTED) && wm_xr_direct_bone_selectable(ob, &pchan)) {
           float head[3], tail[3];
           wm_xr_direct_bone_world(ob, &pchan, head, tail);
           add_v3_v3(center, head);
+          extent_add(head);
+          extent_add(tail);
           count++;
         }
       }
     }
-    Object *obact = CTX_data_active_object(C);
-    if (bPoseChannel *pchan_active = CTX_data_active_pose_bone(C)) {
-      float mat[4][4];
-      mul_m4_m4m4(mat, obact->object_to_world().ptr(), pchan_active->pose_mat);
-      copy_m3_m4(bone_axes, mat);
-      use_bone_axes = true;
-    }
-    ob_axes = obact;
   }
-  else if (Object *obedit = wm_xr_direct_edit_mesh_get(C)) {
+  else if (obedit) {
     const float4x4 &obmat = obedit->object_to_world();
     BMIter iter;
     BMVert *v;
     BM_ITER_MESH (v, &iter, BKE_editmesh_from_object(obedit)->bm, BM_VERTS_OF_MESH) {
       if (BM_elem_flag_test(v, BM_ELEM_SELECT) && !BM_elem_flag_test(v, BM_ELEM_HIDDEN)) {
-        add_v3_v3(center, math::transform_point(obmat, float3(v->co)));
+        const float3 co = math::transform_point(obmat, float3(v->co));
+        add_v3_v3(center, co);
+        extent_add(co);
         count++;
       }
     }
-    ob_axes = obedit;
   }
   else if (!CTX_data_edit_object(C)) {
     Vector<PointerRNA> selected;
@@ -1066,26 +1127,32 @@ static void wm_xr_direct_handles_update(bContext *C, wmXrSessionState *state, co
     for (PointerRNA &ptr : selected) {
       const Object *ob = static_cast<const Object *>(ptr.data);
       add_v3_v3(center, ob->object_to_world().location());
+      extent_add(ob->object_to_world().location());
+      float corners[8][3];
+      if (wm_xr_direct_object_corners(ob, corners)) {
+        for (const float *co : corners) {
+          extent_add(co);
+        }
+      }
       count++;
     }
-    ob_axes = CTX_data_active_object(C);
   }
   if (count == 0) {
     return;
   }
   mul_v3_v3fl(handles.center, center, 1.0f / float(count));
-  if (state->tools.constraint_local && use_bone_axes) {
-    copy_m3_m3(handles.axes, bone_axes);
-    normalize_m3(handles.axes);
+  for (int axis = 0; axis < 3; axis++) {
+    const float center_axis = dot_v3v3(handles.center, handles.axes[axis]);
+    extent_min[axis] -= center_axis;
+    extent_max[axis] -= center_axis;
   }
-  else if (state->tools.constraint_local && ob_axes) {
-    copy_m3_m4(handles.axes, ob_axes->object_to_world().ptr());
-    normalize_m3(handles.axes);
-  }
-  else {
-    unit_m3(handles.axes);
-  }
+
   handles.size = direct_handle_size * scale;
+  if (state->is_view_data_set) {
+    const float distance = len_v3v3(state->viewer_pose.position, handles.center);
+    handles.size *= max_ff(1.0f, distance / (direct_handle_distance * scale));
+  }
+  wm_xr_direct_handles_place(handles, extent_min, extent_max);
   handles.visible = true;
 }
 
@@ -1932,7 +1999,7 @@ static void wm_xr_direct_handles_draw(const XrLineBatch &batch, const wmXrSessio
     };
     /* Move: arrow with a small cross as head. */
     float tip[3];
-    madd_v3_v3v3fl(tip, handles.center, ax, size);
+    madd_v3_v3v3fl(tip, handles.center, ax, handles.dist_move[axis]);
     wm_xr_direct_line(batch, handles.center, tip, color(XR_HANDLE_MOVE));
     for (const float *side : {ax_u, ax_v}) {
       for (const float sign : {-1.0f, 1.0f}) {
@@ -1943,10 +2010,11 @@ static void wm_xr_direct_handles_draw(const XrLineBatch &batch, const wmXrSessio
       }
     }
     /* Rotate: ring around the axis. */
-    wm_xr_direct_circle(batch, handles.center, ax_u, ax_v, size * 0.8f, color(XR_HANDLE_ROTATE));
+    wm_xr_direct_circle(
+        batch, handles.center, ax_u, ax_v, handles.radius_rotate[axis], color(XR_HANDLE_ROTATE));
     /* Scale: small cube on the axis. */
     float cube_center[3];
-    madd_v3_v3v3fl(cube_center, handles.center, ax, size * 0.6f);
+    madd_v3_v3v3fl(cube_center, handles.center, ax, handles.dist_scale[axis]);
     const float cube_size[3] = {size * 0.04f, size * 0.04f, size * 0.04f};
     wm_xr_direct_box(batch, cube_center, handles.axes, cube_size, color(XR_HANDLE_SCALE));
   }
@@ -2035,7 +2103,7 @@ static void wm_xr_direct_tool_draw(const XrLineBatch &batch,
   }
 }
 
-/** Vertex snapping of a running grab: a cross at the target and a line from the moved point. */
+/** Geometry snapping of a running grab: a cross at the target and a line from the moved point. */
 static void wm_xr_direct_snap_draw(const XrLineBatch &batch,
                                    const wmXrToolsState &tools,
                                    const float scale)
