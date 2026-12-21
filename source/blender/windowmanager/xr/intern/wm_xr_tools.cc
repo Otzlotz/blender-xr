@@ -1872,14 +1872,6 @@ static void wm_xr_tools_command_exec(bContext *C,
         });
       }
       break;
-    case XR_UI_COMMAND_MIRROR_X:
-      if (obedit && obedit->type == OB_MESH) {
-        Mesh *mesh = id_cast<Mesh *>(obedit->data);
-        mesh->symmetry = eMeshSymmetryType(mesh->symmetry ^ ME_SYMMETRY_X);
-        DEG_id_tag_update(&mesh->id, ID_RECALC_SYNC_TO_EVAL);
-        WM_event_add_notifier(C, NC_GEOM | ND_DATA, mesh);
-      }
-      break;
     case XR_UI_COMMAND_TOOL_WINDOW_OPEN:
       if (wmXrSessionState *state = wm_xr_tools_state_get(C)) {
         wm_xr_tool_window_open(C, state);

@@ -331,8 +331,6 @@ enum eXrUiCommand {
   /** Leave VR: save the window layout and stop the session (`wm.xr_mode_switch`). */
   XR_UI_COMMAND_DESKTOP,
   XR_UI_COMMAND_MODE_POSE,
-  /** Toggle the X mirror option of the edited mesh. */
-  XR_UI_COMMAND_MIRROR_X,
   /** Activate a tool of the toolbar: the index into the VR tool list is added to this. */
   XR_UI_COMMAND_TOOL_SET_FIRST = 1000,
 };
@@ -371,12 +369,8 @@ enum eXrHandTool {
   XR_HAND_TOOL_PLANE,
   /** Stamp: inset the face it touches, the distance moved sets the thickness. */
   XR_HAND_TOOL_STAMP,
-  /** Shaper: pull the surface around the touched point softly, the stick sets the radius. */
-  XR_HAND_TOOL_SHAPE,
-  /** Builder: draw a new box, cylinder or sphere from corner to corner. */
-  XR_HAND_TOOL_BUILD,
 };
-#define XR_HAND_TOOL_COUNT 8
+#define XR_HAND_TOOL_COUNT 6
 
 /** What a controller points at or touches in #XR_TOOL_MODE_DIRECT. */
 enum eXrHoverType {
@@ -466,18 +460,6 @@ struct wmXrToolsState {
   /** Radius of the selection brush in real meters. */
   float brush_radius;
   wmXrDirectHandles handles;
-  /** Influence radius of the shaper in real meters, 0 for the default. */
-  float shape_radius;
-  /** The shaper is pulling, at this point (world space). */
-  bool shape_active;
-  float shape_center[3];
-  /** Shape of the builder (`eXrBuildShape`). */
-  int build_shape;
-  /** The puller follows the hand freely instead of along the normal. */
-  bool pull_free;
-  /** X mirror option of the edited mesh, for the menu. */
-  bool mirror_x;
-
   /**
    * Commands from VR-only buttons (radial and wrist menu) that need a context, e.g. undo or adding
    * objects. They are queued while handling XR actions and run by #WM_OT_xr_ui_command.

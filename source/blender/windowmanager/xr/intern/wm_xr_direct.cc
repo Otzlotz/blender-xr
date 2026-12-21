@@ -14,9 +14,8 @@
  * - Handles at the selection move along, rotate around and scale along an axis when grabbed.
  * - The trigger uses the tool held in the hand (#eXrHandTool), see #WM_OT_xr_hand_tool: the hand
  *   selects, the brush paints a selection, the chisel cuts loops, the puller extrudes, the plane
- *   bevels, the stamp insets, the shaper pulls the surface softly and the builder draws new
- *   shapes. All of them change the real mesh while the trigger is held (see `wm_xr_model.cc`).
- *   The tools are drawn as simple line models.
+ *   bevels and the stamp insets. They run Blender's own operators on the real mesh while the
+ *   trigger is held (see `wm_xr_model.cc`). The tools are drawn as simple line models.
  *
  * The VR Tool View (`wm_xr_tool_window.cc`, #XR_TOOL_MODE_BLENDER) is the fallback for all other
  * Blender tools.
@@ -29,12 +28,10 @@
 #include "BLI_math_geom_c.hh"
 #include "BLI_math_matrix.hh"
 #include "BLI_math_matrix_c.hh"
-#include "BLI_math_quaternion.hh"
 #include "BLI_math_rotation_c.hh"
 #include "BLI_math_vector.hh"
 #include "BLI_math_vector_c.hh"
 #include "BLI_string.hh"
-#include "BLI_task.hh"
 #include "BLI_time.hh"
 #include "BLI_vector.hh"
 
@@ -51,7 +48,6 @@
 
 #include "DNA_action_types.h"
 #include "DNA_armature_types.h"
-#include "DNA_mesh_types.h"
 #include "DNA_object_types.h"
 #include "DNA_scene_types.h"
 #include "DNA_userdef_types.h"
@@ -99,18 +95,8 @@ static constexpr float direct_brush_radius_min = 0.005f;
 static constexpr float direct_brush_radius_max = 0.5f;
 /** Movement before the puller extrudes (so a tap doesn't create doubled geometry). */
 static constexpr float direct_pull_threshold = 0.01f;
-/** Movement before the builder creates a shape. */
-static constexpr float direct_build_threshold = 0.015f;
-/** Grid of the builder in scene units, the same steps as #WM_OT_xr_transform_grab. */
-static constexpr float direct_build_grid = 0.1f;
-/** Movement along the normal that the stamp ignores. */
-static constexpr float direct_stamp_dead_zone = 0.02f;
 /** A loop cut this close to the middle (0..1 along the edge) jumps to it. */
 static constexpr float direct_slide_magnet = 0.04f;
-/** Default and range of the influence radius of the shaper. */
-static constexpr float direct_shape_radius_default = 0.12f;
-static constexpr float direct_shape_radius_min = 0.01f;
-static constexpr float direct_shape_radius_max = 2.0f;
 /** Stick deflection that steps a count (cuts, segments) and the repeat time while held. */
 static constexpr float direct_stick_step = 0.6f;
 static constexpr double direct_stick_repeat = 0.3;
@@ -145,10 +131,6 @@ const char *wm_xr_direct_hand_tool_label(const int tool)
       return "Plane (Bevel)";
     case XR_HAND_TOOL_STAMP:
       return "Stamp (Inset)";
-    case XR_HAND_TOOL_SHAPE:
-      return "Shaper (Soft Pull)";
-    case XR_HAND_TOOL_BUILD:
-      return "Builder (New Shape)";
   }
   return "";
 }
@@ -283,11 +265,9 @@ static char wm_xr_direct_tool_elem_type(const int tool, const short selectmode)
       return BM_EDGE;
     case XR_HAND_TOOL_PULL:
     case XR_HAND_TOOL_STAMP:
-    case XR_HAND_TOOL_SHAPE:
       return BM_FACE;
     case XR_HAND_TOOL_HAND:
     case XR_HAND_TOOL_BRUSH:
-    case XR_HAND_TOOL_BUILD:
       break;
   }
   /* The most precise active selection mode, like clicking. */
@@ -433,40 +413,6 @@ static void wm_xr_direct_hover_elem_outline(wmXrHover &hover,
   }
 }
 
-struct XrNearest {
-  int index = -1;
-  float dist = FLT_MAX;
-};
-
-/** The index with the smallest distance below \a dist_max, -1 if there is none. */
-template<typename DistFn>
-static XrNearest wm_xr_direct_nearest(const int64_t num, const float dist_max, DistFn &&dist_fn)
-{
-  XrNearest init;
-  init.dist = dist_max;
-  return threading::parallel_reduce(
-      IndexRange(num),
-      8192,
-      init,
-      [&](const IndexRange range, XrNearest nearest) {
-        for (const int64_t i : range) {
-          const float dist = dist_fn(int(i));
-          if (dist < nearest.dist) {
-            nearest.dist = dist;
-            nearest.index = int(i);
-          }
-        }
-        return nearest;
-      },
-      [](const XrNearest &a, const XrNearest &b) {
-        /* The lower index for equal distances, so the result doesn't depend on the threads. */
-        if (a.dist == b.dist) {
-          return (b.index == -1 || (a.index != -1 && a.index < b.index)) ? a : b;
-        }
-        return (a.dist < b.dist) ? a : b;
-      });
-}
-
 /** Edit mode: the element (of the kind \a elem_type) touched by the tip or hit by the ray. */
 static bool wm_xr_direct_hover_edit_mesh(Object *obedit,
                                          const char elem_type,
@@ -485,68 +431,59 @@ static bool wm_xr_direct_hover_edit_mesh(Object *obedit,
   bool by_touch = false;
   float best_loc[3];
 
-  /* Touch: nearest element within reach of the tip. This runs for every controller on every
-   * update, so dense meshes are searched in parallel. */
+  /* Touch: nearest element within reach of the tip. */
   float best_dist = direct_touch_radius * scale;
+  BMIter iter;
   if (elem_type == BM_VERT) {
-    BM_mesh_elem_table_ensure(bm, BM_VERT);
-    const XrNearest nearest = wm_xr_direct_nearest(bm->totvert, best_dist, [&](const int i) {
-      const BMVert *v = BM_vert_at_index(bm, i);
+    BMVert *v;
+    BM_ITER_MESH (v, &iter, bm, BM_VERTS_OF_MESH) {
       if (BM_elem_flag_test(v, BM_ELEM_HIDDEN)) {
-        return FLT_MAX;
+        continue;
       }
       float co[3];
       wm_xr_direct_vert_world(obmat, v, co);
-      return len_v3v3(co, tip);
-    });
-    if (nearest.index != -1) {
-      BMVert *v = BM_vert_at_index(bm, nearest.index);
-      best = reinterpret_cast<BMElem *>(v);
-      wm_xr_direct_vert_world(obmat, v, best_loc);
+      const float d = len_v3v3(co, tip);
+      if (d < best_dist) {
+        best_dist = d;
+        best = reinterpret_cast<BMElem *>(v);
+        copy_v3_v3(best_loc, co);
+      }
     }
   }
   else if (elem_type == BM_EDGE) {
-    BM_mesh_elem_table_ensure(bm, BM_EDGE);
-    const XrNearest nearest = wm_xr_direct_nearest(bm->totedge, best_dist, [&](const int i) {
-      const BMEdge *e = BM_edge_at_index(bm, i);
+    BMEdge *e;
+    BM_ITER_MESH (e, &iter, bm, BM_EDGES_OF_MESH) {
       if (BM_elem_flag_test(e, BM_ELEM_HIDDEN)) {
-        return FLT_MAX;
+        continue;
       }
       float a[3], b[3];
       wm_xr_direct_vert_world(obmat, e->v1, a);
       wm_xr_direct_vert_world(obmat, e->v2, b);
-      return sqrtf(dist_squared_to_line_segment_v3(tip, a, b));
-    });
-    if (nearest.index != -1) {
-      BMEdge *e = BM_edge_at_index(bm, nearest.index);
-      best = reinterpret_cast<BMElem *>(e);
-      float a[3], b[3];
-      wm_xr_direct_vert_world(obmat, e->v1, a);
-      wm_xr_direct_vert_world(obmat, e->v2, b);
-      closest_to_line_segment_v3(best_loc, tip, a, b);
+      const float d = sqrtf(dist_squared_to_line_segment_v3(tip, a, b));
+      if (d < best_dist) {
+        best_dist = d;
+        best = reinterpret_cast<BMElem *>(e);
+        closest_to_line_segment_v3(best_loc, tip, a, b);
+      }
     }
   }
   else {
-    auto closest_on_tri = [&](const int i, float r_closest[3]) {
-      const std::array<BMLoop *, 3> &tri = em->looptris[i];
-      float a[3], b[3], c[3];
+    for (const std::array<BMLoop *, 3> &tri : em->looptris) {
+      BMFace *f = tri[0]->f;
+      if (BM_elem_flag_test(f, BM_ELEM_HIDDEN)) {
+        continue;
+      }
+      float a[3], b[3], c[3], closest[3];
       wm_xr_direct_vert_world(obmat, tri[0]->v, a);
       wm_xr_direct_vert_world(obmat, tri[1]->v, b);
       wm_xr_direct_vert_world(obmat, tri[2]->v, c);
-      closest_on_tri_to_point_v3(r_closest, tip, a, b, c);
-    };
-    const XrNearest nearest = wm_xr_direct_nearest(
-        em->looptris.size(), best_dist, [&](const int i) {
-          if (BM_elem_flag_test(em->looptris[i][0]->f, BM_ELEM_HIDDEN)) {
-            return FLT_MAX;
-          }
-          float closest[3];
-          closest_on_tri(i, closest);
-          return len_v3v3(closest, tip);
-        });
-    if (nearest.index != -1) {
-      best = reinterpret_cast<BMElem *>(em->looptris[nearest.index][0]->f);
-      closest_on_tri(nearest.index, best_loc);
+      closest_on_tri_to_point_v3(closest, tip, a, b, c);
+      const float d = len_v3v3(closest, tip);
+      if (d < best_dist) {
+        best_dist = d;
+        best = reinterpret_cast<BMElem *>(f);
+        copy_v3_v3(best_loc, closest);
+      }
     }
   }
   by_touch = (best != nullptr);
@@ -559,23 +496,23 @@ static bool wm_xr_direct_hover_edit_mesh(Object *obedit,
     copy_v3_v3(local_dir, dir);
     mul_mat3_m4_v3(imat, local_dir);
 
-    const XrNearest nearest = wm_xr_direct_nearest(em->looptris.size(), FLT_MAX, [&](const int i) {
-      const std::array<BMLoop *, 3> &tri = em->looptris[i];
-      float lambda, uv[2];
-      if (BM_elem_flag_test(tri[0]->f, BM_ELEM_HIDDEN) ||
-          !isect_ray_tri_v3(
-              local_origin, local_dir, tri[0]->v->co, tri[1]->v->co, tri[2]->v->co, &lambda, uv) ||
-          lambda <= 0.0f)
-      {
-        return FLT_MAX;
-      }
-      return lambda;
-    });
     BMFace *hit_face = nullptr;
     float hit_local[3];
-    if (nearest.index != -1) {
-      hit_face = em->looptris[nearest.index][0]->f;
-      madd_v3_v3v3fl(hit_local, local_origin, local_dir, nearest.dist);
+    float best_lambda = FLT_MAX;
+    for (const std::array<BMLoop *, 3> &tri : em->looptris) {
+      BMFace *f = tri[0]->f;
+      if (BM_elem_flag_test(f, BM_ELEM_HIDDEN)) {
+        continue;
+      }
+      float lambda, uv[2];
+      if (isect_ray_tri_v3(
+              local_origin, local_dir, tri[0]->v->co, tri[1]->v->co, tri[2]->v->co, &lambda, uv) &&
+          lambda > 0.0f && lambda < best_lambda)
+      {
+        best_lambda = lambda;
+        hit_face = f;
+        madd_v3_v3v3fl(hit_local, local_origin, local_dir, lambda);
+      }
     }
     if (!hit_face) {
       return false;
@@ -1118,32 +1055,12 @@ static void wm_xr_direct_handles_update(bContext *C, wmXrSessionState *state, co
   }
   else if (Object *obedit = wm_xr_direct_edit_mesh_get(C)) {
     const float4x4 &obmat = obedit->object_to_world();
-    BMesh *bm = BKE_editmesh_from_object(obedit)->bm;
-    if (bm->totvertsel > 0) {
-      struct Sum {
-        double3 co = double3(0.0);
-        int count = 0;
-      };
-      BM_mesh_elem_table_ensure(bm, BM_VERT);
-      const Sum sum = threading::parallel_reduce(
-          IndexRange(bm->totvert),
-          8192,
-          Sum(),
-          [&](const IndexRange range, Sum sum) {
-            for (const int64_t i : range) {
-              const BMVert *v = BM_vert_at_index(bm, int(i));
-              if (BM_elem_flag_test(v, BM_ELEM_SELECT) && !BM_elem_flag_test(v, BM_ELEM_HIDDEN)) {
-                sum.co += double3(float3(v->co));
-                sum.count++;
-              }
-            }
-            return sum;
-          },
-          [](const Sum &a, const Sum &b) { return Sum{a.co + b.co, a.count + b.count}; });
-      if (sum.count > 0) {
-        count = sum.count;
-        copy_v3_v3(center,
-                   math::transform_point(obmat, float3(sum.co / double(count))) * float(count));
+    BMIter iter;
+    BMVert *v;
+    BM_ITER_MESH (v, &iter, BKE_editmesh_from_object(obedit)->bm, BM_VERTS_OF_MESH) {
+      if (BM_elem_flag_test(v, BM_ELEM_SELECT) && !BM_elem_flag_test(v, BM_ELEM_HIDDEN)) {
+        add_v3_v3(center, math::transform_point(obmat, float3(v->co)));
+        count++;
       }
     }
     ob_axes = obedit;
@@ -1189,9 +1106,6 @@ void wm_xr_direct_update(bContext *C, wmXrSessionState *state)
     return;
   }
   wm_xr_direct_handles_update(C, state, scale);
-  const Object *obedit = wm_xr_direct_edit_mesh_get(C);
-  state->tools.mirror_x = obedit &&
-                          (id_cast<const Mesh *>(obedit->data)->symmetry & ME_SYMMETRY_X);
   if (state->tools.mode != XR_TOOL_MODE_DIRECT) {
     return;
   }
@@ -1210,7 +1124,6 @@ void wm_xr_direct_update(bContext *C, wmXrSessionState *state)
 void wm_xr_direct_free(wmXrSessionState *state)
 {
   wmXrToolsState &tools = state->tools;
-  tools.shape_active = false;
   tools.handles.visible = false;
 }
 
@@ -1227,22 +1140,16 @@ struct XrHandToolData {
   char user_path[64];
   /** Tip location at the start. */
   float3 tip_start;
-  /** Controller frame (location and rotation) at the start. */
-  float4x4 frame_start;
   Object *obedit = nullptr;
   /** Number of cuts (chisel) or segments (plane). */
   int count = 1;
   double stick_time = 0.0;
-  /** The stick was pushed sideways already, it has to go back before it counts again. */
-  bool stick_sideways = false;
-  double time_prev = 0.0;
 
   XrLiveRate rate;
   /** The mesh doesn't show the latest input yet (skipped by #rate). */
   bool is_dirty = false;
   /** Latest input, for the final update on release. */
   float3 tip;
-  float4x4 frame;
 
   /** Chisel, plane and stamp: the operator runs again on the start state. */
   XrLiveOperator live;
@@ -1254,15 +1161,12 @@ struct XrHandToolData {
   int cuts_applied = -1;
   XrLoopSlide slide;
 
-  /** World space normal of the face (puller, stamp). */
+  /** World space normal of the face (puller). */
   float3 normal = float3(0.0f);
   /** Stamp: limit for a single face, so that it doesn't turn inside out. */
   float thickness_max = FLT_MAX;
   /** Puller: the moved vertices, empty until the hand moved far enough. */
   XrMeshDeform pull;
-
-  XrShapeGrab shape;
-  XrBuild build;
 };
 
 static bool wm_xr_hand_tool_test_event(const wmOperator *op, const wmEvent *event)
@@ -1291,17 +1195,6 @@ static void wm_xr_hand_tool_tip(const wmXrSessionState *state,
                  direct_tool_length * wm_xr_direct_scale(wm, state));
 }
 
-/** Remember the latest pose of the controller. */
-static void wm_xr_hand_tool_input_store(const wmXrSessionState *state,
-                                        const wmWindowManager *wm,
-                                        const wmXrActionData *actiondata,
-                                        XrHandToolData *data)
-{
-  wm_xr_hand_tool_tip(state, wm, actiondata, data->tip);
-  quat_to_mat4(data->frame.ptr(), actiondata->controller_rot);
-  data->frame.location() = float3(actiondata->controller_loc);
-}
-
 /** Step a count with the thumbstick (up: more, down: less), with repeat while held. */
 static void wm_xr_hand_tool_stick_count(const wmXrController *controller,
                                         XrHandToolData *data,
@@ -1322,23 +1215,6 @@ static void wm_xr_hand_tool_stick_count(const wmXrController *controller,
   }
   data->count = clamp_i(data->count + (y > 0.0f ? 1 : -1), min, max);
   data->stick_time = now + direct_stick_repeat;
-}
-
-/** Stick pushed sideways: true once for each push. */
-static bool wm_xr_hand_tool_stick_sideways(const wmXrController *controller, XrHandToolData *data)
-{
-  const float x = controller ? controller->stick[0] : 0.0f;
-  if (fabsf(x) < direct_stick_step * 0.5f) {
-    data->stick_sideways = false;
-    return false;
-  }
-  if (data->stick_sideways || fabsf(x) < direct_stick_step ||
-      fabsf(controller->stick[1]) > fabsf(x))
-  {
-    return false;
-  }
-  data->stick_sideways = true;
-  return true;
 }
 
 /** Short pulse in the hand, e.g. when a tool takes hold or a count changes. */
@@ -1376,24 +1252,6 @@ static Vector<BMVert *> wm_xr_hand_tool_selected_verts(Object *obedit)
     }
   }
   return verts;
-}
-
-/** World space normal of the selected faces, zero without faces. */
-static float3 wm_xr_hand_tool_selected_normal(Object *obedit)
-{
-  float3 normal(0.0f);
-  if (const EditMesh *em = BKE_editmesh_from_object(obedit)) {
-    BMIter iter;
-    BMFace *f;
-    BM_ITER_MESH (f, &iter, em->bm, BM_FACES_OF_MESH) {
-      if (BM_elem_flag_test(f, BM_ELEM_SELECT) && !BM_elem_flag_test(f, BM_ELEM_HIDDEN)) {
-        normal += float3(f->no) * BM_face_calc_area(f);
-      }
-    }
-  }
-  /* Normals transform with the inverse transpose. */
-  return math::normalize(
-      math::transform_direction(math::transpose(obedit->world_to_object()), normal));
 }
 
 /** Chisel: cut the edge ring, a single cut follows the hand along the edge. */
@@ -1464,30 +1322,19 @@ static void wm_xr_hand_tool_plane_apply(bContext *C, XrHandToolData *data, const
   });
 }
 
-/**
- * Stamp: inset the selected faces. The movement along the surface is the thickness, pushing in or
- * pulling out is the depth (after a dead zone, to keep faces flat without a steady hand).
- */
-static void wm_xr_hand_tool_stamp_apply(bContext *C,
-                                        XrHandToolData *data,
-                                        const float precision,
-                                        const float scale)
+/** Stamp: inset the selected faces, the distance moved is the thickness. */
+static void wm_xr_hand_tool_stamp_apply(bContext *C, XrHandToolData *data, const float precision)
 {
-  const float3 moved = (data->tip - data->tip_start) * precision;
-  float depth = math::dot(moved, data->normal);
-  const float thickness_world = math::length(moved - data->normal * depth);
-  const float dead_zone = direct_stamp_dead_zone * scale * precision;
-  depth = (fabsf(depth) > dead_zone) ? depth - copysignf(dead_zone, depth) : 0.0f;
-
-  const float object_scale = wm_xr_hand_tool_object_scale(data->obedit);
-  const float thickness = min_ff(thickness_world / object_scale, data->thickness_max);
+  const float amount = math::distance(data->tip, data->tip_start) * precision;
+  const float thickness = min_ff(amount / wm_xr_hand_tool_object_scale(data->obedit),
+                                 data->thickness_max);
   if (thickness < 1e-6f) {
     data->live.restore(C);
     return;
   }
   data->live.run(C, "MESH_OT_inset", [&](PointerRNA &ptr) {
     RNA_float_set(&ptr, "thickness", thickness);
-    RNA_float_set(&ptr, "depth", depth / object_scale);
+    RNA_float_set(&ptr, "depth", 0.0f);
   });
 }
 
@@ -1525,11 +1372,9 @@ static void wm_xr_hand_tool_pull_apply(bContext *C,
                                        const float precision,
                                        const float scale)
 {
-  const float3 moved = (data->tip - data->tip_start) * precision;
-  const bool is_free = state->tools.pull_free;
-  const float dist = math::dot(moved, data->normal);
+  const float dist = math::dot(data->tip - data->tip_start, data->normal) * precision;
   if (data->pull.is_empty()) {
-    if ((is_free ? math::length(moved) : fabsf(dist)) <= direct_pull_threshold * scale) {
+    if (fabsf(dist) <= direct_pull_threshold * scale) {
       return;
     }
     if (!wm_xr_model_operator_call(C, "MESH_OT_extrude_region", nullptr)) {
@@ -1538,107 +1383,9 @@ static void wm_xr_hand_tool_pull_apply(bContext *C,
     data->pull.init(data->obedit, wm_xr_hand_tool_selected_verts(data->obedit));
     wm_xr_hand_tool_haptic(C, state, data->user_path);
   }
-  if (!data->pull.is_valid()) {
-    return;
-  }
-
-  const float4x4 obmat = data->obedit->object_to_world();
-  const float4x4 imat = data->obedit->world_to_object();
-  if (!is_free) {
-    const float3 offset = math::transform_direction(imat, data->normal * dist);
-    data->pull.apply(C, [&](const int i) { return data->pull.start[i] + offset; });
-    return;
-  }
-  /* Free: also turns with the hand, around the tip. */
-  const math::Quaternion rotation = math::interpolate(
-      math::Quaternion::identity(),
-      math::to_quaternion(float3x3(data->frame) * math::transpose(float3x3(data->frame_start))),
-      precision);
-  data->pull.apply(C, [&](const int i) {
-    const float3 co = math::transform_point(obmat, data->pull.start[i]);
-    return math::transform_point(
-        imat, data->tip_start + math::transform_point(rotation, co - data->tip_start) + moved);
-  });
-}
-
-/** Shaper: the surface around the grabbed point follows the hand. */
-static void wm_xr_hand_tool_shape_apply(bContext *C,
-                                        const wmXrSessionState *state,
-                                        XrHandToolData *data,
-                                        const float precision)
-{
-  const float3x3 rotation_mat = float3x3(data->frame) *
-                                math::transpose(float3x3(data->frame_start));
-  math::Quaternion rotation = math::interpolate(
-      math::Quaternion::identity(), math::to_quaternion(rotation_mat), precision);
-
-  /* Rigid movement of the grabbed point with the hand, it may be far away on the ray. */
-  const float3 hand_start = data->frame_start.location();
-  const float3 anchor_moved = data->frame.location() +
-                              math::transform_direction(rotation_mat,
-                                                        data->shape.anchor - hand_start);
-  float3 offset = (anchor_moved - data->shape.anchor) * precision;
-
-  /* Axis constraint of the transform tools: move along these axes only. */
-  const int axes = state->tools.constraint_axes;
-  if (axes) {
-    float3x3 basis = float3x3::identity();
-    if (state->tools.constraint_local) {
-      basis = math::normalize(float3x3(data->obedit->object_to_world()));
-    }
-    float3 constrained(0.0f);
-    for (int axis = 0; axis < 3; axis++) {
-      if (axes & (1 << axis)) {
-        constrained += basis[axis] * math::dot(offset, basis[axis]);
-      }
-    }
-    offset = constrained;
-    rotation = math::Quaternion::identity();
-  }
-  data->shape.apply(C, rotation, offset);
-}
-
-/** Builder: the shape fills the box between the start and the tip. */
-static void wm_xr_hand_tool_build_apply(bContext *C,
-                                        const wmXrSessionState *state,
-                                        XrHandToolData *data,
-                                        const bool uniform,
-                                        const bool snap,
-                                        const float scale)
-{
-  float3x3 axes = float3x3::identity();
-  if (data->obedit && state->tools.constraint_local) {
-    axes = math::normalize(float3x3(data->obedit->object_to_world()));
-  }
-  const float3x3 axes_inv = math::transpose(axes);
-  float3 a = math::transform_direction(axes_inv, data->tip_start);
-  float3 b = math::transform_direction(axes_inv, data->tip);
-  if (!data->build.is_created() && math::distance(a, b) < direct_build_threshold * scale) {
-    return;
-  }
-  if (snap) {
-    for (int axis = 0; axis < 3; axis++) {
-      a[axis] = roundf(a[axis] / direct_build_grid) * direct_build_grid;
-      b[axis] = roundf(b[axis] / direct_build_grid) * direct_build_grid;
-    }
-  }
-  float3 size = b - a;
-  if (uniform) {
-    const float size_max = math::reduce_max(math::abs(size));
-    for (int axis = 0; axis < 3; axis++) {
-      size[axis] = copysignf(size_max, size[axis]);
-    }
-  }
-  const float3 center = math::transform_direction(axes, a + size * 0.5f);
-  /* Never completely flat, that would be a broken mesh. */
-  const float size_min = snap ? direct_build_grid : 0.001f * scale;
-  size = math::max(math::abs(size), float3(size_min));
-
-  const bool was_created = data->build.is_created();
-  data->build.update(C, state->tools.build_shape, center, size, axes);
-  if (!was_created) {
-    wm_xr_hand_tool_haptic(C, state, data->user_path);
-  }
+  const float3 offset = math::transform_direction(data->obedit->world_to_object(),
+                                                  data->normal * dist);
+  data->pull.apply(C, [&](const int i) { return data->pull.start[i] + offset; });
 }
 
 /** Show the latest input on the mesh. */
@@ -1663,18 +1410,7 @@ static void wm_xr_hand_tool_apply(bContext *C, wmXrSessionState *state, XrHandTo
       wm_xr_hand_tool_plane_apply(C, data, precision);
       break;
     case XR_HAND_TOOL_STAMP:
-      wm_xr_hand_tool_stamp_apply(C, data, precision, scale);
-      break;
-    case XR_HAND_TOOL_SHAPE:
-      if (fabsf(state->tools.shape_radius * scale - data->shape.radius) >
-          data->shape.radius * 0.02f)
-      {
-        data->shape.radius_set(C, state->tools.shape_radius * scale);
-      }
-      wm_xr_hand_tool_shape_apply(C, state, data, precision);
-      break;
-    case XR_HAND_TOOL_BUILD:
-      wm_xr_hand_tool_build_apply(C, state, data, (modifier & KM_SHIFT) != 0, snap, scale);
+      wm_xr_hand_tool_stamp_apply(C, data, precision);
       break;
     case XR_HAND_TOOL_HAND:
     case XR_HAND_TOOL_BRUSH:
@@ -1683,11 +1419,8 @@ static void wm_xr_hand_tool_apply(bContext *C, wmXrSessionState *state, XrHandTo
   data->rate.end();
 }
 
-static void wm_xr_hand_tool_exit(bContext *C, wmOperator *op)
+static void wm_xr_hand_tool_exit(wmOperator *op)
 {
-  if (wmXrSessionState *state = wm_xr_direct_state_get(C)) {
-    state->tools.shape_active = false;
-  }
   MEM_delete(static_cast<XrHandToolData *>(op->customdata));
   op->customdata = nullptr;
 }
@@ -1718,10 +1451,8 @@ static wmOperatorStatus wm_xr_hand_tool_invoke(bContext *C, wmOperator *op, cons
   XrHandToolData *data = MEM_new<XrHandToolData>(__func__);
   data->tool = tool;
   STRNCPY(data->user_path, actiondata->user_path);
-  wm_xr_hand_tool_input_store(state, CTX_wm_manager(C), actiondata, data);
+  wm_xr_hand_tool_tip(state, CTX_wm_manager(C), actiondata, data->tip);
   data->tip_start = data->tip;
-  data->frame_start = data->frame;
-  data->time_prev = BLI_time_now_seconds();
   op->customdata = data;
 
   XrHoverResult result;
@@ -1745,16 +1476,10 @@ static wmOperatorStatus wm_xr_hand_tool_invoke(bContext *C, wmOperator *op, cons
     case XR_HAND_TOOL_BRUSH:
       /* Adds to the selection while held (see the modal callback). */
       break;
-    case XR_HAND_TOOL_BUILD:
-      /* Starts when the hand moved far enough. */
-      data->obedit = obedit;
-      data->build.init(obedit);
-      break;
     case XR_HAND_TOOL_CHISEL:
     case XR_HAND_TOOL_PULL:
     case XR_HAND_TOOL_PLANE:
-    case XR_HAND_TOOL_STAMP:
-    case XR_HAND_TOOL_SHAPE: {
+    case XR_HAND_TOOL_STAMP: {
       if (!obedit) {
         /* Object mode: touching a mesh with a modeling tool selects it and enters edit mode. */
         if (result.ob && result.ob->type == OB_MESH) {
@@ -1767,25 +1492,11 @@ static wmOperatorStatus wm_xr_hand_tool_invoke(bContext *C, wmOperator *op, cons
         break;
       }
       if (!result.elem) {
-        wm_xr_hand_tool_exit(C, op);
+        wm_xr_hand_tool_exit(op);
         return OPERATOR_CANCELLED;
       }
       data->obedit = obedit;
       BMesh *bm = BKE_editmesh_from_object(obedit)->bm;
-      if (tool == XR_HAND_TOOL_SHAPE) {
-        const float scale = wm_xr_direct_scale(CTX_wm_manager(C), state);
-        if (state->tools.shape_radius <= 0.0f) {
-          state->tools.shape_radius = direct_shape_radius_default;
-        }
-        data->shape.init(obedit,
-                         reinterpret_cast<BMFace *>(result.elem),
-                         float3(result.hover.location),
-                         state->tools.shape_radius * scale);
-        state->tools.shape_active = true;
-        copy_v3_v3(state->tools.shape_center, result.hover.location);
-        wm_xr_hand_tool_haptic(C, state, data->user_path);
-        break;
-      }
       if (tool == XR_HAND_TOOL_CHISEL) {
         BM_mesh_elem_index_ensure(bm, BM_EDGE);
         const BMEdge *e = reinterpret_cast<const BMEdge *>(result.elem);
@@ -1808,7 +1519,7 @@ static wmOperatorStatus wm_xr_hand_tool_invoke(bContext *C, wmOperator *op, cons
       if (!BM_elem_flag_test(result.elem, BM_ELEM_SELECT)) {
         wm_xr_direct_select(C, result, toggle, false);
       }
-      if (ELEM(tool, XR_HAND_TOOL_PULL, XR_HAND_TOOL_STAMP)) {
+      if (tool == XR_HAND_TOOL_PULL) {
         const BMFace *f = reinterpret_cast<const BMFace *>(result.elem);
         data->normal = math::normalize(
             math::transform_direction(math::transpose(obedit->world_to_object()), float3(f->no)));
@@ -1952,7 +1663,7 @@ static wmOperatorStatus wm_xr_hand_tool_modal(bContext *C, wmOperator *op, const
   XrHandToolData *data = static_cast<XrHandToolData *>(op->customdata);
   wmXrSessionState *state = wm_xr_direct_state_get(C);
   if (!state || !data) {
-    wm_xr_hand_tool_exit(C, op);
+    wm_xr_hand_tool_exit(op);
     return OPERATOR_CANCELLED;
   }
   wmXrController *controller = wm_xr_direct_controller_find(state, data->user_path);
@@ -1962,23 +1673,17 @@ static wmOperatorStatus wm_xr_hand_tool_modal(bContext *C, wmOperator *op, const
     if (data->is_dirty) {
       wm_xr_hand_tool_apply(C, state, data);
     }
-    const bool is_changed = data->tool != XR_HAND_TOOL_BUILD || data->build.is_created();
-    wm_xr_hand_tool_exit(C, op);
-    return is_changed ? OPERATOR_FINISHED : OPERATOR_CANCELLED;
+    wm_xr_hand_tool_exit(op);
+    return OPERATOR_FINISHED;
   }
 
   const float3 tip_prev = data->tip;
-  const float4x4 frame_prev = data->frame;
-  wm_xr_hand_tool_input_store(state, CTX_wm_manager(C), actiondata, data);
-  if (data->tip != tip_prev || data->frame != frame_prev) {
+  wm_xr_hand_tool_tip(state, CTX_wm_manager(C), actiondata, data->tip);
+  if (data->tip != tip_prev) {
     data->is_dirty = true;
   }
   const int modifier = state->ui_panel.modifier_once | state->ui_panel.modifier_locked;
-  const double now = BLI_time_now_seconds();
-  const float time_step = min_ff(float(now - data->time_prev), 0.1f);
-  data->time_prev = now;
-
-  /* Stick: size, count, or variant of the tool. */
+  /* Stick: size or count. */
   switch (eXrHandTool(data->tool)) {
     case XR_HAND_TOOL_HAND:
       return OPERATOR_RUNNING_MODAL;
@@ -2006,48 +1711,7 @@ static wmOperatorStatus wm_xr_hand_tool_modal(bContext *C, wmOperator *op, const
       }
       break;
     }
-    case XR_HAND_TOOL_PULL: {
-      /* Stick up: go on with a new segment from here. */
-      const int count_prev = data->count;
-      wm_xr_hand_tool_stick_count(controller, data, 0, INT_MAX);
-      if (data->count > count_prev && !data->pull.is_empty()) {
-        wm_xr_hand_tool_apply(C, state, data);
-        data->pull.clear();
-        data->tip_start = data->tip;
-        data->frame_start = data->frame;
-        const float3 normal = wm_xr_hand_tool_selected_normal(data->obedit);
-        if (!math::is_zero(normal)) {
-          data->normal = normal;
-        }
-        wm_xr_hand_tool_haptic(C, state, data->user_path);
-      }
-      /* Stick sideways: straight along the normal or free with the hand. */
-      if (wm_xr_hand_tool_stick_sideways(controller, data)) {
-        state->tools.pull_free = !state->tools.pull_free;
-        data->is_dirty = true;
-        wm_xr_hand_tool_haptic(C, state, data->user_path);
-      }
-      break;
-    }
-    case XR_HAND_TOOL_SHAPE:
-      /* Stick up/down: size of the influence, independent of the update rate. */
-      if (controller && fabsf(controller->stick[1]) > 0.3f) {
-        state->tools.shape_radius = clamp_f(state->tools.shape_radius *
-                                                expf(controller->stick[1] * 1.5f * time_step),
-                                            direct_shape_radius_min,
-                                            direct_shape_radius_max);
-        data->is_dirty = true;
-      }
-      break;
-    case XR_HAND_TOOL_BUILD:
-      /* Stick sideways: next shape. */
-      if (wm_xr_hand_tool_stick_sideways(controller, data)) {
-        const int step = (controller->stick[0] > 0.0f) ? 1 : XR_BUILD_SHAPE_COUNT - 1;
-        state->tools.build_shape = (state->tools.build_shape + step) % XR_BUILD_SHAPE_COUNT;
-        data->is_dirty = true;
-        wm_xr_hand_tool_haptic(C, state, data->user_path);
-      }
-      break;
+    case XR_HAND_TOOL_PULL:
     case XR_HAND_TOOL_STAMP:
       break;
   }
@@ -2063,9 +1727,9 @@ static wmOperatorStatus wm_xr_hand_tool_exec(bContext * /*C*/, wmOperator * /*op
   return OPERATOR_CANCELLED;
 }
 
-static void wm_xr_hand_tool_cancel(bContext *C, wmOperator *op)
+static void wm_xr_hand_tool_cancel(bContext * /*C*/, wmOperator *op)
 {
-  wm_xr_hand_tool_exit(C, op);
+  wm_xr_hand_tool_exit(op);
 }
 
 static bool wm_xr_hand_tool_poll(bContext *C)
@@ -2080,8 +1744,7 @@ static void WM_OT_xr_hand_tool(wmOperatorType *ot)
   ot->idname = ot_idname_hand_tool;
   ot->description =
       "Use the tool held in the VR controller: select by pointing or touching, paint a "
-      "selection, cut loops (chisel), extrude (puller), bevel (plane), inset (stamp), pull the "
-      "surface softly (shaper) or draw new shapes (builder)";
+      "selection, cut loops (chisel), extrude (puller), bevel (plane) or inset (stamp)";
 
   ot->invoke = wm_xr_hand_tool_invoke;
   ot->exec = wm_xr_hand_tool_exec;
@@ -2325,56 +1988,6 @@ static void wm_xr_direct_tool_draw(const XrLineBatch &batch,
       /* Handle with a disc at the tip, facing forward. */
       wm_xr_direct_line(batch, origin, tip, grey);
       wm_xr_direct_circle(batch, tip, right, up, len * 0.25f, orange, 24);
-      break;
-    }
-    case XR_HAND_TOOL_SHAPE: {
-      /* Two fingers that pinch the surface, and the influence around the grabbed point. */
-      float a[3], b[3];
-      madd_v3_v3v3fl(a, origin, right, len * 0.2f);
-      madd_v3_v3v3fl(b, origin, right, -len * 0.2f);
-      wm_xr_direct_line(batch, a, tip, orange);
-      wm_xr_direct_line(batch, b, tip, orange);
-      const wmXrToolsState &tools = state->tools;
-      const bool is_running = tools.shape_active && controller.gesture_action;
-      if (is_running || controller.hover.type == XR_HOVER_FACE) {
-        const float *center = is_running ? tools.shape_center : controller.hover.location;
-        const float radius = (tools.shape_radius > 0.0f ? tools.shape_radius :
-                                                          direct_shape_radius_default) *
-                             scale;
-        const float faint[4] = {UNPACK3(orange), 0.6f};
-        wm_xr_direct_circle(batch, center, right, up, radius, faint, 32);
-      }
-      break;
-    }
-    case XR_HAND_TOOL_BUILD: {
-      /* A pen with a small model of the shape at the tip. */
-      wm_xr_direct_line(batch, origin, tip, grey);
-      const float3x3 axes = float3x3::identity();
-      const float size = len * 0.12f;
-      switch (eXrBuildShape(state->tools.build_shape)) {
-        case XR_BUILD_BOX: {
-          const float box_size[3] = {size, size, size};
-          wm_xr_direct_box(batch, tip, axes.ptr(), box_size, orange);
-          break;
-        }
-        case XR_BUILD_CYLINDER: {
-          for (const float side : {-1.0f, 1.0f}) {
-            const float3 end = float3(tip) + axes.z_axis() * size * side;
-            wm_xr_direct_circle(batch, end, axes.x_axis(), axes.y_axis(), size, orange, 16);
-            const float3 rim = axes.x_axis() * size * side;
-            wm_xr_direct_line(batch,
-                              float3(tip) + rim - axes.z_axis() * size,
-                              float3(tip) + rim + axes.z_axis() * size,
-                              orange);
-          }
-          break;
-        }
-        case XR_BUILD_SPHERE:
-          wm_xr_direct_circle(batch, tip, axes.x_axis(), axes.y_axis(), size, orange, 16);
-          wm_xr_direct_circle(batch, tip, axes.x_axis(), axes.z_axis(), size, orange, 16);
-          wm_xr_direct_circle(batch, tip, axes.y_axis(), axes.z_axis(), size, orange, 16);
-          break;
-      }
       break;
     }
   }

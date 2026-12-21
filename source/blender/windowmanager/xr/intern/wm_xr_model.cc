@@ -9,38 +9,26 @@
  *
  * Building blocks of the hand tools (see `wm_xr_direct.cc`) that change the real mesh while the
  * trigger is held: moving vertices with partial updates, re-running mesh operators on a copy of
- * the start state, mirrored editing, and the shaper, loop slide and builder tools.
+ * the start state, mirrored editing and sliding a loop cut.
  */
 
 #include <cfloat>
 
 #include "BLI_bit_vector.hh"
-#include "BLI_listbase.hh"
 #include "BLI_map.hh"
 #include "BLI_math_matrix.hh"
-#include "BLI_math_quaternion.hh"
-#include "BLI_math_rotation_c.hh"
 #include "BLI_math_vector.hh"
 #include "BLI_math_vector_c.hh"
 #include "BLI_set.hh"
 #include "BLI_task.hh"
 #include "BLI_time.hh"
 
-#include "BKE_context.hh"
 #include "BKE_editmesh.hh"
-#include "BKE_lib_id.hh"
-#include "BKE_main.hh"
-#include "BKE_mesh.hh"
-#include "BKE_object.hh"
 
 #include "DEG_depsgraph.hh"
-#include "DEG_depsgraph_build.hh"
 
 #include "DNA_mesh_types.h"
 #include "DNA_object_types.h"
-#include "DNA_scene_types.h"
-
-#include "ED_object.hh"
 
 #include "RNA_access.hh"
 
@@ -328,141 +316,6 @@ bool wm_xr_model_mirror_find(Object *obedit,
 /** \} */
 
 /* -------------------------------------------------------------------- */
-/** \name Shaper
- * \{ */
-
-void XrShapeGrab::init(Object *obedit, BMFace *face, const float3 &anchor, const float radius)
-{
-  obedit_ = obedit;
-  this->anchor = anchor;
-  this->radius = radius;
-  seeds_.clear();
-  BMLoop *l_iter = face->l_first;
-  for (int i = 0; i < face->len; i++, l_iter = l_iter->next) {
-    seeds_.append(l_iter->v);
-  }
-  this->collect();
-}
-
-void XrShapeGrab::collect()
-{
-  const float4x4 &obmat = obedit_->object_to_world();
-  const float3 anchor_local = math::transform_point(obedit_->world_to_object(), this->anchor);
-  const Mesh *mesh = id_cast<const Mesh *>(obedit_->data);
-
-  /* Follow the surface from the grabbed face, so the back side of thin parts stays in place. */
-  Set<BMVert *> visited;
-  Vector<BMVert *> stack;
-  Vector<BMVert *> verts;
-  weights_.clear();
-  auto visit = [&](BMVert *v) {
-    if (BM_elem_flag_test(v, BM_ELEM_HIDDEN) || !visited.add(v)) {
-      return;
-    }
-    const float dist = math::distance(math::transform_point(obmat, float3(v->co)), this->anchor);
-    if (dist < this->radius) {
-      const float t = 1.0f - dist / this->radius;
-      stack.append(v);
-      verts.append(v);
-      weights_.append(t * t * (3.0f - 2.0f * t));
-    }
-  };
-  for (BMVert *v : seeds_) {
-    visit(v);
-  }
-  while (!stack.is_empty()) {
-    BMVert *v = stack.pop_last();
-    BMIter iter;
-    BMEdge *e;
-    BM_ITER_ELEM (e, &iter, v, BM_EDGES_OF_VERT) {
-      visit(BM_edge_other_vert(e, v));
-    }
-  }
-  if (verts.is_empty()) {
-    /* The face is larger than the radius: move all of it. */
-    for (BMVert *v : seeds_) {
-      verts.append(v);
-      weights_.append(1.0f);
-    }
-  }
-
-  flip_.clear();
-  on_plane_.clear();
-  if (wm_xr_model_mirror_enabled(obedit_)) {
-    /* Around the mirror plane both sides are in reach: keep the side of the hand, the other one
-     * follows mirrored. */
-    Vector<BMVert *> verts_side;
-    Vector<float> weights_side;
-    for (const int i : verts.index_range()) {
-      bool is_other_side = false;
-      for (int axis = 0; axis < 3; axis++) {
-        if ((mesh->symmetry & (ME_SYMMETRY_X << axis)) &&
-            verts[i]->co[axis] * (anchor_local[axis] < 0.0f ? -1.0f : 1.0f) < -1e-5f)
-        {
-          is_other_side = true;
-        }
-      }
-      if (!is_other_side) {
-        verts_side.append(verts[i]);
-        weights_side.append(weights_[i]);
-      }
-    }
-    Vector<XrMirrorVert> mirror;
-    if (!verts_side.is_empty() && wm_xr_model_mirror_find(obedit_, verts_side, on_plane_, mirror))
-    {
-      verts = std::move(verts_side);
-      weights_ = std::move(weights_side);
-      flip_.append_n_times(0, verts.size());
-      for (const XrMirrorVert &item : mirror) {
-        verts.append(item.vert);
-        weights_.append(weights_[item.source]);
-        flip_.append(item.flip);
-        on_plane_.append(on_plane_[item.source]);
-      }
-    }
-  }
-  if (flip_.is_empty()) {
-    flip_.append_n_times(0, verts.size());
-    on_plane_.clear();
-    on_plane_.append_n_times(0, verts.size());
-  }
-  deform_.init(obedit_, verts);
-}
-
-void XrShapeGrab::radius_set(bContext *C, const float radius)
-{
-  if (!deform_.is_valid()) {
-    return;
-  }
-  deform_.apply(C, [&](const int i) { return deform_.start[i]; });
-  this->radius = radius;
-  this->collect();
-}
-
-void XrShapeGrab::apply(bContext *C, const math::Quaternion &rotation, const float3 &offset)
-{
-  if (!deform_.is_valid()) {
-    return;
-  }
-  const float4x4 obmat = obedit_->object_to_world();
-  const float4x4 imat = obedit_->world_to_object();
-  deform_.apply(C, [&](const int i) {
-    /* Mirrored vertices: calculate on the side of the hand, then flip back. */
-    const float3 co = math::transform_point(obmat,
-                                            wm_xr_model_mirror_co(deform_.start[i], flip_[i], 0));
-    const float weight = weights_[i];
-    const math::Quaternion rotation_weighted = math::interpolate(
-        math::Quaternion::identity(), rotation, weight);
-    const float3 moved = this->anchor +
-                         math::transform_point(rotation_weighted, co - this->anchor) +
-                         offset * weight;
-    return wm_xr_model_mirror_co(math::transform_point(imat, moved), flip_[i], on_plane_[i]);
-  });
-}
-
-/** \} */
-
-/* -------------------------------------------------------------------- */
 /** \name Loop Slide
  * \{ */
 
@@ -571,132 +424,6 @@ void XrLoopSlide::init(Object *obedit, const float3 &co_a, const float3 &co_b)
 void XrLoopSlide::apply(bContext *C, const float factor)
 {
   deform_.apply(C, [&](const int i) { return math::interpolate(side_a_[i], side_b_[i], factor); });
-}
-
-/** \} */
-
-/* -------------------------------------------------------------------- */
-/** \name Builder
- * \{ */
-
-static Object *wm_xr_model_object_find(bContext *C, const uint session_uid)
-{
-  for (Object &ob : CTX_data_main(C)->objects) {
-    if (ob.id.session_uid == session_uid) {
-      return &ob;
-    }
-  }
-  return nullptr;
-}
-
-void XrBuild::init(Object *obedit)
-{
-  obedit_ = obedit;
-  if (obedit) {
-    live_.init(obedit);
-  }
-}
-
-void XrBuild::update(
-    bContext *C, const int shape, const float3 &center, const float3 &size, const float3x3 &axes)
-{
-  if (obedit_ && !live_.is_valid()) {
-    return;
-  }
-  if (shape != shape_) {
-    /* Primitive of size one at the world origin. */
-    const char *idname = (shape == XR_BUILD_CYLINDER) ? "MESH_OT_primitive_cylinder_add" :
-                         (shape == XR_BUILD_SPHERE)   ? "MESH_OT_primitive_uv_sphere_add" :
-                                                        "MESH_OT_primitive_cube_add";
-    auto set_props = [&](PointerRNA &ptr) {
-      const float zero[3] = {0.0f, 0.0f, 0.0f};
-      RNA_float_set_array(&ptr, "location", zero);
-      RNA_float_set_array(&ptr, "rotation", zero);
-      RNA_boolean_set(&ptr, "enter_editmode", false);
-      if (shape == XR_BUILD_BOX) {
-        RNA_float_set(&ptr, "size", 1.0f);
-      }
-      else {
-        RNA_float_set(&ptr, "radius", 0.5f);
-      }
-      if (shape == XR_BUILD_CYLINDER) {
-        RNA_float_set(&ptr, "depth", 1.0f);
-      }
-    };
-    unit_.clear();
-    deform_.clear();
-    if (obedit_) {
-      if (!live_.run(C, idname, set_props)) {
-        shape_ = -1;
-        return;
-      }
-      const float4x4 &obmat = obedit_->object_to_world();
-      Vector<BMVert *> verts;
-      BMIter iter;
-      BMVert *v;
-      BM_ITER_MESH (v, &iter, BKE_editmesh_from_object(obedit_)->bm, BM_VERTS_OF_MESH) {
-        if (BM_elem_flag_test(v, BM_ELEM_SELECT)) {
-          verts.append(v);
-          unit_.append(math::transform_point(obmat, float3(v->co)));
-        }
-      }
-      deform_.init(obedit_, verts);
-    }
-    else {
-      if (shape_ != -1) {
-        /* Replace the object of the previous shape. */
-        if (Object *ob = wm_xr_model_object_find(C, object_uid_)) {
-          Main *bmain = CTX_data_main(C);
-          ID *data = static_cast<ID *>(ob->data);
-          ed::object::base_free_and_unlink(bmain, CTX_data_scene(C), ob);
-          if (data && data->us == 0) {
-            BKE_id_delete(bmain, data);
-          }
-          DEG_relations_tag_update(bmain);
-        }
-        shape_ = -1;
-      }
-      if (!wm_xr_model_operator_call(C, idname, set_props)) {
-        return;
-      }
-      const Object *ob = CTX_data_active_object(C);
-      if (!ob || ob->type != OB_MESH) {
-        return;
-      }
-      object_uid_ = ob->id.session_uid;
-      unit_.extend(id_cast<const Mesh *>(ob->data)->vert_positions());
-    }
-    shape_ = shape;
-  }
-
-  if (obedit_) {
-    const float4x4 imat = obedit_->world_to_object();
-    deform_.apply(C, [&](const int i) {
-      return math::transform_point(imat,
-                                   center + math::transform_direction(axes, unit_[i] * size));
-    });
-    return;
-  }
-
-  /* The size goes into the mesh, so the object keeps a scale of one. */
-  Object *ob = wm_xr_model_object_find(C, object_uid_);
-  Mesh *mesh = (ob && ob->type == OB_MESH && ob->mode == OB_MODE_OBJECT) ?
-                   id_cast<Mesh *>(ob->data) :
-                   nullptr;
-  if (!mesh || mesh->verts_num != unit_.size()) {
-    return;
-  }
-  MutableSpan<float3> positions = mesh->vert_positions_for_write();
-  for (const int64_t i : positions.index_range()) {
-    positions[i] = unit_[i] * size;
-  }
-  mesh->tag_positions_changed();
-  copy_v3_v3(ob->loc, center);
-  mat3_to_eul(ob->rot, axes.ptr());
-  DEG_id_tag_update(&mesh->id, ID_RECALC_GEOMETRY);
-  DEG_id_tag_update(&ob->id, ID_RECALC_TRANSFORM | ID_RECALC_GEOMETRY);
-  WM_event_add_notifier(C, NC_GEOM | ND_DATA, mesh);
-  WM_event_add_notifier(C, NC_OBJECT | ND_TRANSFORM, ob);
 }
 
 /** \} */

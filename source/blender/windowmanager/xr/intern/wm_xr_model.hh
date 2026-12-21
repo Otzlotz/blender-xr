@@ -13,7 +13,6 @@
 
 #include "BLI_function_ref.hh"
 #include "BLI_math_matrix_types.hh"
-#include "BLI_math_quaternion_types.hh"
 #include "BLI_math_vector_types.hh"
 #include "BLI_span.hh"
 #include "BLI_vector.hh"
@@ -24,7 +23,6 @@ namespace blender {
 
 struct BMPartialUpdate;
 struct BMVert;
-struct BMFace;
 struct bContext;
 struct EditMesh;
 struct Mesh;
@@ -161,39 +159,8 @@ float3 wm_xr_model_mirror_co(float3 co, int flip, int on_plane);
 /** \} */
 
 /* -------------------------------------------------------------------- */
-/** \name Tools
+/** \name Loop Slide
  * \{ */
-
-/** Shaper: pulls the surface around a point softly along with the hand. */
-class XrShapeGrab {
- private:
-  Object *obedit_ = nullptr;
-  XrMeshDeform deform_;
-  /** Per vertex of #deform_: influence, flipped axes and mirror plane bits. */
-  Vector<float> weights_;
-  Vector<int> flip_;
-  Vector<int> on_plane_;
-  /** Vertices of the grabbed face, to find the surface again when the radius changes. */
-  Vector<BMVert *> seeds_;
-
- public:
-  /** World space. */
-  float3 anchor = float3(0.0f);
-  float radius = 0.0f;
-
-  void init(Object *obedit, BMFace *face, const float3 &anchor, float radius);
-  /** Change the radius during the grab, the surface is put back first. */
-  void radius_set(bContext *C, float radius);
-  /** Rotate by \a rotation around the anchor and move by \a offset (world space). */
-  void apply(bContext *C, const math::Quaternion &rotation, const float3 &offset);
-  bool is_valid() const
-  {
-    return deform_.is_valid();
-  }
-
- private:
-  void collect();
-};
 
 /** Slides a new single loop cut along the edges it crosses. */
 class XrLoopSlide {
@@ -215,41 +182,6 @@ class XrLoopSlide {
     return deform_.is_valid();
   }
   void apply(bContext *C, float factor);
-};
-
-/** Shapes of the builder. */
-enum eXrBuildShape {
-  XR_BUILD_BOX = 0,
-  XR_BUILD_CYLINDER,
-  XR_BUILD_SPHERE,
-};
-#define XR_BUILD_SHAPE_COUNT 3
-
-/**
- * Builder: a primitive that fills the box between two points. A new object in object mode, new
- * geometry of the edited mesh in edit mode.
- */
-class XrBuild {
- private:
-  /** Edit mode. */
-  Object *obedit_ = nullptr;
-  XrLiveOperator live_;
-  XrMeshDeform deform_;
-  /** Object mode: no pointer, since the object can be deleted at any time. */
-  uint object_uid_ = 0;
-  /** Locations for a box of size one around the origin, along the axes of the box. */
-  Vector<float3> unit_;
-  int shape_ = -1;
-
- public:
-  void init(Object *obedit);
-  bool is_created() const
-  {
-    return shape_ != -1;
-  }
-  /** Create or update the shape, \a axes are the unit axes of the box (world space). */
-  void update(
-      bContext *C, int shape, const float3 &center, const float3 &size, const float3x3 &axes);
 };
 
 /** \} */

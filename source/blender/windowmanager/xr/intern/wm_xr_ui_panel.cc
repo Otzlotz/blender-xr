@@ -1584,15 +1584,6 @@ static void wm_xr_ui_radial_build(wmXrSessionState *state)
     case XR_UI_RADIAL_MENU_HAND_TOOLS: {
       /* The tool goes to the other hand: the left hand chooses, the right hand works. */
       const int hand = 1 - wm_xr_direct_hand_index(ui.radial_path);
-      if (tools.ctx_mode == CTX_MODE_EDIT_MESH && ui.radial_page == 1) {
-        STRNCPY(radial.title, "Edit Mesh");
-        add(XR_UI_COMMAND_SELECT_MODE_VERT, "Vertex");
-        add(XR_UI_COMMAND_SELECT_MODE_EDGE, "Edge");
-        add(XR_UI_COMMAND_SELECT_MODE_FACE, "Face");
-        add(XR_UI_COMMAND_MIRROR_X, "Mirror X", tools.mirror_x);
-        add(XR_UI_MENU_ITEM_MORE, "Hand Tools...");
-        break;
-      }
       STRNCPY(radial.title, hand == 1 ? "Right Hand" : "Left Hand");
       for (int tool = 0; tool < XR_HAND_TOOL_COUNT; tool++) {
         /* Pose mode: the modeling tools don't work on bones. */
@@ -1604,7 +1595,9 @@ static void wm_xr_ui_radial_build(wmXrSessionState *state)
             tools.hand_tool[hand] == tool);
       }
       if (tools.ctx_mode == CTX_MODE_EDIT_MESH) {
-        add(XR_UI_MENU_ITEM_MORE, "Vertex, Edge...");
+        add(XR_UI_COMMAND_SELECT_MODE_VERT, "Vertex");
+        add(XR_UI_COMMAND_SELECT_MODE_EDGE, "Edge");
+        add(XR_UI_COMMAND_SELECT_MODE_FACE, "Face");
       }
       add(XR_UI_MENU_ITEM_SUBMENU_MODES, "Mode...");
       add(XR_UI_MENU_ITEM_SUBMENU_TOOLS, "Blender Tools...");
