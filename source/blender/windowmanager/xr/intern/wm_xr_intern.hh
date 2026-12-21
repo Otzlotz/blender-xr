@@ -14,7 +14,11 @@
 #include "GHOST_IXrContext.hh"
 #include "GHOST_Types.hh"
 
+#include "BLI_math_vector_types.hh"
+#include "BLI_span.hh"
+
 #include "DNA_listBase.h"
+#include "DNA_vec_types.h"
 #include "DNA_xr_types.h"
 
 #include "wm_xr.hh"
@@ -30,6 +34,7 @@ struct wmWindow;
 struct wmWindowManager;
 struct wmXrActionSet;
 struct wmXrController;
+struct wmXrAction;
 struct wmXrData;
 
 namespace gpu {
@@ -80,8 +85,544 @@ struct wmXrViewfinderState {
   static constexpr float xr_ui_unit_fac = 0.05f;
 };
 
+/* -------------------------------------------------------------------- */
+/** \name VR UI (experimental)
+ *
+ * Regular Blender windows shown as floating panels inside VR and operated with the controllers
+ * (`wm_xr_ui_panel.cc`), plus small VR-only widgets drawn next to them, such as the panel
+ * toolbar and the virtual keyboard (`wm_xr_ui_surface.cc`).
+ * \{ */
+
+/** Maximum number of buttons of a #wmXrUiSurface. */
+#define XR_UI_SURFACE_BUTTONS_MAX 64
+/** Maximum number of windows shown in VR at the same time. */
+#define XR_UI_PANELS_MAX 8
+
+enum eXrUiButtonFlag {
+  /** Toggled on (e.g. a virtual modifier key that applies to the next click). */
+  XR_UI_BUTTON_ACTIVE = (1 << 0),
+  /** Toggled on permanently (e.g. a locked virtual modifier key). */
+  XR_UI_BUTTON_LOCKED = (1 << 1),
+  /** Text only, can't be pressed. */
+  XR_UI_BUTTON_LABEL = (1 << 2),
+};
+
+struct wmXrUiButton {
+  /** Meaning is defined by the owner of the surface. */
+  int id;
+  /** Location in surface pixels, origin at the bottom left. */
+  rcti rect;
+  char label[32];
+  /** #eXrUiButtonFlag. */
+  int flag;
+};
+
+/**
+ * A flat VR-only widget: buttons with text labels, drawn with the regular 2D drawing code into an
+ * off-screen texture whenever they change, and shown as a quad in VR. Used for the panel toolbar,
+ * the virtual keyboard and the diagnostics line; meant as the base for further VR tools (radial
+ * menus, wrist menus).
+ */
+struct wmXrUiSurface {
+  /** Size in pixels. */
+  int size_px[2];
+  /** Base space units per pixel. */
+  float px_size;
+  /** Transform in base space (without navigation), origin at the center. */
+  float mat_base[4][4];
+  bool is_visible;
+  /**
+   * Radial (pie) menu: the buttons are drawn as ring sectors around the center, in order and
+   * clockwise starting at the top, their rectangles are ignored.
+   */
+  bool is_radial;
+  /** Text in the center of a radial menu. */
+  char title[32];
+  /** The buttons changed, #offscreen needs to be redrawn. */
+  bool is_dirty;
+
+  wmXrUiButton buttons[XR_UI_SURFACE_BUTTONS_MAX];
+  int buttons_len;
+  /** Index into #buttons, -1 if none. */
+  int hover_button;
+  int press_button;
+
+  GPUOffScreen *offscreen;
+};
+
+enum eXrUiPanelAnchor {
+  /** The panel stays at its place in the room (tracking space), it moves along when navigating. */
+  XR_UI_PANEL_ANCHOR_ROOM = 0,
+  /** The panel stays at its place in the scene, navigation moves the viewer away from it. */
+  XR_UI_PANEL_ANCHOR_WORLD = 1,
+  /** The panel follows a controller (like a tablet held in the hand). */
+  XR_UI_PANEL_ANCHOR_HAND = 2,
+};
+
+/** One window shown in VR. */
+struct wmXrUiPanel {
+  /** The mirrored window, null if this slot is unused. May be closed at any time. */
+  wmWindow *win;
+  /** Copy of the window contents, updated whenever the window is redrawn. */
+  GPUOffScreen *offscreen;
+  /** Size of #offscreen (window size in pixels) when it was last updated. */
+  int win_size[2];
+
+  /** Whether #mat_base is set, the panel is placed lazily once the viewer pose is known. */
+  bool is_placed;
+  /**
+   * Placement relative to the viewer for the lazy placement (from a VR layout template):
+   * #placement_yaw (degrees, positive is to the left), height offset and distance. Without it,
+   * panels are placed next to each other in front of the viewer.
+   */
+  bool has_placement;
+  float placement_yaw;
+  float placement_height;
+  float placement_distance;
+  /** Panel transform in base space (without navigation), origin at the panel center. */
+  float mat_base[4][4];
+  /** Physical size factor (changed with the resize handle). */
+  float scale;
+  /** Panel size in base space units. */
+  float size[2];
+
+  /** #eXrUiPanelAnchor. */
+  int anchor;
+  /** Controller (OpenXR user path) the panel follows with #XR_UI_PANEL_ANCHOR_HAND. */
+  char anchor_path[64]; /* #XR_MAX_USER_PATH_LENGTH. */
+  /** Panel transform relative to the grip pose of the anchor controller. */
+  float anchor_offset[4][4];
+  /** Panel transform in world space with #XR_UI_PANEL_ANCHOR_WORLD. */
+  float anchor_mat_world[4][4];
+
+  /** Controller that holds the panel to move it, empty if none. */
+  char grab_path[64];
+  /** Panel transform relative to the grabbing controller. */
+  float grab_offset[4][4];
+
+  /** Controller that drags the resize handle, empty if none. */
+  char resize_path[64];
+  float resize_start_dist;
+  float resize_start_scale;
+
+  /** Controller that is pressing a mouse button on the window, empty if none. */
+  char press_path[64];
+  /** #LEFTMOUSE or #RIGHTMOUSE. */
+  int press_type;
+  /** Virtual modifier keys at the time of the press, used until the release. */
+  int press_modifier;
+  /** Cursor position of the press, the cursor stays there until the ray moved far enough. */
+  int press_xy[2];
+  /** Ray hit (window pixels, not snapped to buttons) at the time of the press. */
+  int press_raw_xy[2];
+  /** The press turned into a drag (e.g. dragging a number field). */
+  bool press_is_drag;
+
+  /** Controller that last moved the cursor. */
+  char pointer_path[64];
+  /** Last cursor position sent to the window (window pixel coordinates). */
+  int cursor_xy[2];
+  bool has_cursor;
+  /** Last cursor position inside the window, key presses of the virtual keyboard go there. */
+  int last_inside_xy[2];
+
+  /** Buttons below the panel (virtual modifier keys, keyboard, pin, close, ...). */
+  wmXrUiSurface toolbar;
+};
+
+/** State of all VR UI panels. */
+struct wmXrUiPanelState {
+  wmXrUiPanel panels[XR_UI_PANELS_MAX];
+
+  /** Virtual modifier keys (#wmEventModifierFlag) that apply to the next click or key only. */
+  int modifier_once;
+  /** Virtual modifier keys (#wmEventModifierFlag) that stay active until turned off. */
+  int modifier_locked;
+
+  /** Virtual keyboard, shown below the panel that edits text (or where it was opened). */
+  wmXrUiSurface keyboard;
+  /** Index of the panel the keyboard belongs to, -1 if hidden. */
+  int keyboard_panel;
+  /** The keyboard was opened with the toolbar button (and is not only shown for text editing). */
+  bool keyboard_forced;
+  bool keyboard_shift;
+
+  /** All panels are hidden (toggled with the wrist menu), widgets of the hands stay. */
+  bool panels_hidden;
+
+  /**
+   * Temporary windows (preferences, render result, file browser, ...) that were already checked
+   * for showing in VR automatically. Only compared, never dereferenced (may be closed).
+   */
+  const wmWindow *auto_seen[16];
+  int auto_seen_len;
+
+  /** Radial menu (#eXrUiRadialMenu), opened at the controller #radial_path. */
+  wmXrUiSurface radial;
+  int radial_menu;
+  int radial_page;
+  /** Controller that opened the radial menu, its ray selects while the button is held. */
+  char radial_path[64];
+  /** The menu was opened by holding the radial button: releasing it selects the hovered item. */
+  bool radial_held;
+  /** The radial button is down (modal actions repeat the press every update). */
+  bool radial_button_down;
+  /** Time (seconds) the radial menu was opened, a short tap keeps it open for trigger clicks. */
+  double radial_open_time;
+  /**
+   * Item chosen with the thumbstick of the opening controller (-1 if none): pushing the stick
+   * towards an item selects it, letting the stick go back to the center activates it.
+   */
+  int radial_stick_button;
+
+  /** Wrist menu on the left hand (undo, redo, save, hide windows). */
+  wmXrUiSurface wrist;
+
+  /** Diagnostics (runtime and controller types), shown above the panel #info_panel. */
+  wmXrUiSurface info;
+  int info_panel;
+  /** Time (seconds) of the next update of the diagnostics text. */
+  double info_update_time;
+
+  /* Constants. */
+  /** Blender orange (#E87D0D), for the pressed cursor, the grab frame and the ray. */
+  static constexpr float accent_color[4] = {0.91f, 0.49f, 0.05f, 1.0f};
+  /** Light Blender orange (#FFA028), for the hover cursor and buttons under the ray. */
+  static constexpr float hover_color[4] = {1.0f, 0.63f, 0.16f, 1.0f};
+  /** Ray color while pointing at VR-only widgets (toolbar, keyboard). */
+  static constexpr float widget_color[4] = {0.95f, 0.95f, 0.95f, 1.0f};
+  /** Ray color while pointing at a handle (resize corner) or moving a panel. */
+  static constexpr float handle_color[4] = {1.0f, 0.86f, 0.3f, 1.0f};
+};
+
+/** Commands of VR-only buttons that are run with a context (see #WM_OT_xr_ui_command). */
+enum eXrUiCommand {
+  XR_UI_COMMAND_NONE = 0,
+  XR_UI_COMMAND_UNDO,
+  XR_UI_COMMAND_REDO,
+  XR_UI_COMMAND_SAVE,
+  /** Reset the navigation scale (was on A/X, now used for undo/redo). */
+  XR_UI_COMMAND_NAV_RESET_SCALE,
+  XR_UI_COMMAND_DELETE,
+  XR_UI_COMMAND_DUPLICATE,
+  XR_UI_COMMAND_ADD_CUBE,
+  XR_UI_COMMAND_ADD_SPHERE,
+  XR_UI_COMMAND_ADD_CYLINDER,
+  XR_UI_COMMAND_ADD_PLANE,
+  XR_UI_COMMAND_ADD_CONE,
+  XR_UI_COMMAND_ADD_TORUS,
+  XR_UI_COMMAND_ADD_MONKEY,
+  XR_UI_COMMAND_ADD_LIGHT_POINT,
+  XR_UI_COMMAND_ADD_LIGHT_AREA,
+  XR_UI_COMMAND_ADD_LIGHT_SUN,
+  XR_UI_COMMAND_ADD_CAMERA,
+  XR_UI_COMMAND_ADD_EMPTY,
+  /** Open the VR Tool View window (see `wm_xr_tool_window.cc`). */
+  XR_UI_COMMAND_TOOL_WINDOW_OPEN,
+  XR_UI_COMMAND_MODE_OBJECT,
+  XR_UI_COMMAND_MODE_EDIT,
+  XR_UI_COMMAND_MODE_SCULPT,
+  XR_UI_COMMAND_MODE_VERTEX_PAINT,
+  XR_UI_COMMAND_MODE_WEIGHT_PAINT,
+  XR_UI_COMMAND_MODE_TEXTURE_PAINT,
+  XR_UI_COMMAND_SELECT_MODE_VERT,
+  XR_UI_COMMAND_SELECT_MODE_EDGE,
+  XR_UI_COMMAND_SELECT_MODE_FACE,
+  /** Leave VR: save the window layout and stop the session (`wm.xr_mode_switch`). */
+  XR_UI_COMMAND_DESKTOP,
+  XR_UI_COMMAND_MODE_POSE,
+  /** Activate a tool of the toolbar: the index into the VR tool list is added to this. */
+  XR_UI_COMMAND_TOOL_SET_FIRST = 1000,
+};
+
+/** Maximum number of queued commands of the VR UI, see #wmXrToolsState. */
+#define XR_UI_COMMANDS_MAX 16
+
+enum eXrToolMode {
+  /**
+   * Direct editing in the scene (default): the controllers point at or touch objects (mesh
+   * elements in edit mode), the trigger uses the tool in the hand (#eXrHandTool), the grip grabs,
+   * handles at the selection move, rotate and scale it (see `wm_xr_direct.cc`).
+   */
+  XR_TOOL_MODE_DIRECT = 0,
+  /**
+   * Fallback for everything else: trigger and B/Y are the mouse buttons of a 3D viewport whose
+   * view follows the controller ray, so the active Blender tool and all shortcuts work in VR (see
+   * `wm_xr_tool_window.cc`).
+   */
+  XR_TOOL_MODE_BLENDER = 1,
+  /** Trigger teleports. */
+  XR_TOOL_MODE_TELEPORT = 2,
+};
+
+/** Tool held in a hand in #XR_TOOL_MODE_DIRECT, used with the trigger. */
+enum eXrHandTool {
+  /** Select by pointing or touching (tap), grab with the grip. */
+  XR_HAND_TOOL_HAND = 0,
+  /** Select everything inside a sphere at the tip while the trigger is held. */
+  XR_HAND_TOOL_BRUSH,
+  /** Chisel: loop cut at the edge it touches, the stick sets the number of cuts. */
+  XR_HAND_TOOL_CHISEL,
+  /** Puller: extrude the face it touches by pulling it out. */
+  XR_HAND_TOOL_PULL,
+  /** Plane: bevel the edge it touches, the distance moved sets the width. */
+  XR_HAND_TOOL_PLANE,
+  /** Stamp: inset the face it touches, the distance moved sets the thickness. */
+  XR_HAND_TOOL_STAMP,
+};
+#define XR_HAND_TOOL_COUNT 6
+
+/** What a controller points at or touches in #XR_TOOL_MODE_DIRECT. */
+enum eXrHoverType {
+  XR_HOVER_NONE = 0,
+  XR_HOVER_OBJECT,
+  XR_HOVER_VERT,
+  XR_HOVER_EDGE,
+  XR_HOVER_FACE,
+  /** A transform handle of the selection, see #wmXrDirectHandles. */
+  XR_HOVER_HANDLE,
+  /** A bone in pose mode. */
+  XR_HOVER_BONE,
+};
+
+/** What transforms snap to (#wmXrToolsState::snap_target). */
+enum eXrSnapTarget {
+  /** Increments: location, rotation and scale steps (see #WM_OT_xr_transform_grab). */
+  XR_SNAP_TARGET_INCREMENT = 0,
+  /**
+   * Vertices: the moved geometry (vertices, object origins, bone heads) closest to a vertex of
+   * the other geometry jumps onto it, only the location snaps (see `wm_xr_snap.cc`).
+   */
+  XR_SNAP_TARGET_VERTEX = 1,
+};
+
+/** Handles at the selection: for each axis an arrow (move), a ring (rotate) and a cube (scale). */
+enum eXrHandleType {
+  XR_HANDLE_MOVE = 0,
+  XR_HANDLE_ROTATE = 1,
+  XR_HANDLE_SCALE = 2,
+};
+
+#define XR_HOVER_POINTS_MAX 32
+
+/** Hover state of a controller, recomputed on every update (only locations, no pointers). */
+struct wmXrHover {
+  /** #eXrHoverType. */
+  int type;
+  /** Found by touching with the tip of the controller (otherwise with the ray). */
+  bool by_touch;
+  /** Element is selected already. */
+  bool is_selected;
+  /** Handle: `type * 3 + axis` (#eXrHandleType). */
+  int handle;
+  /** Hit location (world space). */
+  float location[3];
+  /** Outline for drawing (world space): a loop for faces and objects, a segment for edges. */
+  float points[XR_HOVER_POINTS_MAX][3];
+  int points_len;
+  /** Draw the outline as separate segments (pairs of points) instead of a loop. */
+  bool points_are_segments;
+};
+
+/** Transform handles at the selection in #XR_TOOL_MODE_DIRECT. */
+struct wmXrDirectHandles {
+  bool visible;
+  float center[3];
+  /** Unit axes (global or local, see #wmXrToolsState::constraint_local). */
+  float axes[3][3];
+  /** Size in world units. */
+  float size;
+};
+
+/** Settings of the VR tools (selection, transform), changed with the radial menu. */
+struct wmXrToolsState {
+  /** #eXrToolMode. */
+  int mode;
+  /** Axes the transform tool is constrained to (bit 0: X, bit 1: Y, bit 2: Z), 0 for none. */
+  int constraint_axes;
+  /** Constraint axes are the object's local axes instead of global ones. */
+  bool constraint_local;
+  /** Snap transforms (the virtual Ctrl key inverts this). */
+  bool snap;
+  /** What to snap to (#eXrSnapTarget). */
+  int snap_target;
+  /** Vertex snapping of a running grab: the snapped source and target (world space). */
+  bool snap_point_visible;
+  float snap_point_source[3];
+  float snap_point_target[3];
+  /** The active object is an armature (offers pose mode in the mode menu). */
+  bool active_is_armature;
+  /** Object mode of the context (#eContextObjectMode) at the last update, for the tool menu. */
+  int ctx_mode;
+
+  /** #XR_TOOL_MODE_DIRECT: tool held by the left and right hand (#eXrHandTool). */
+  int hand_tool[2];
+  /** Radius of the selection brush in real meters. */
+  float brush_radius;
+  wmXrDirectHandles handles;
+  /** Preview lines of a running hand tool (world space pairs), e.g. the bevel width. */
+  float preview_lines[64][2][3];
+  int preview_lines_len;
+  /** Preview of the loop cut of the chisel (`EditMesh_PreSelEdgeRing`), object space. */
+  void *preview_edgering;
+  float preview_edgering_mat[4][4];
+  bool preview_edgering_visible;
+
+  /**
+   * Commands from VR-only buttons (radial and wrist menu) that need a context, e.g. undo or adding
+   * objects. They are queued while handling XR actions and run by #WM_OT_xr_ui_command.
+   */
+  int commands[XR_UI_COMMANDS_MAX];
+  /** World space location for each command (e.g. where to add an object). */
+  float command_locations[XR_UI_COMMANDS_MAX][3];
+  int commands_len;
+  /** An event that runs the queued commands was added already. */
+  bool command_event_added;
+};
+
+/**
+ * The VR Tool View: a window with a 3D viewport whose view follows the controller ray, it receives
+ * the mouse and key events of the VR tool mode #XR_TOOL_MODE_BLENDER (see `wm_xr_tool_window.cc`).
+ */
+struct wmXrToolWindowState {
+  /** The window, null if not open. May be closed at any time. */
+  wmWindow *win;
+  /** An #XR_UI_COMMAND_TOOL_WINDOW_OPEN command is queued. */
+  bool open_requested;
+  /** Show the window as VR panel on the next update. */
+  bool panel_requested;
+
+  /** Controller that moves the cursor. */
+  char pointer_path[64];
+  /** Controller that holds a mouse button, empty if none. */
+  char press_path[64];
+  /** #LEFTMOUSE or #RIGHTMOUSE. */
+  int press_type;
+  /** Virtual modifier keys at the time of the press, used until the release. */
+  int press_modifier;
+
+  /** The view doesn't follow the controller (button held or modal operator running). */
+  bool is_frozen;
+  /** Updates to keep the view frozen after a click or key, until the started operator runs. */
+  int hold_updates;
+  /** Distance along the ray (world space) to what the ray pointed at when the view was set. */
+  float depth;
+  /** Aim pose (world space) of the current view. */
+  float view_mat[4][4];
+  /** Aim pose for which the last mouse move was sent. */
+  float view_mat_sent[4][4];
+
+  /** Last cursor position sent to the window (window pixel coordinates). */
+  int cursor_xy[2];
+  bool has_cursor;
+
+  /** Where the tool acts in the scene (world space), for the overlays drawn in VR. */
+  float overlay_location[3];
+  /** Surface normal at #overlay_location, valid if #overlay_hit. */
+  float overlay_normal[3];
+  /** #overlay_location is on a surface (not just a point on the ray). */
+  bool overlay_hit;
+
+  /** The active tool is a brush of a paint mode: its circle is drawn in VR. */
+  bool has_brush;
+  /** Brush radius in world units, kept while the distance to the surface changes. */
+  float brush_radius_world;
+  /** Radius (world units) the brush acts with at #overlay_location, for its circle in VR. */
+  float brush_radius_draw;
+  /**
+   * Brush that #brush_radius_world belongs to and the paint settings it was used with. Only
+   * accessed after checking that they still exist (see #wm_xr_tool_window_brush_restore).
+   */
+  const void *brush_key;
+  const void *brush_paint;
+  /** Pixel diameter last set for the brush, a different size was set by the user. */
+  int brush_size_sent;
+  /**
+   * Pixel diameter of the brush before VR adjusted it (the user's size), restored when the brush
+   * is no longer used in VR. 0 if the size was not changed.
+   */
+  int brush_size_orig;
+
+  /** The view moved since the window was last redrawn. */
+  bool redraw_pending;
+  /** Time of the last redraw requested for a moved view. */
+  double redraw_time;
+};
+
+/**
+ * Controller gestures for running tools (see `wm_xr_gestures.cc`): undo/redo on A/X, axis
+ * switching with the thumbstick, rotating with the wrist and scaling with both hands while a
+ * transform runs in the VR Tool View.
+ */
+struct wmXrGesturesState {
+  /** Controller that holds the undo/redo button, empty if none. */
+  char undo_path[64];
+  /** Time (seconds) the undo/redo button was pressed. */
+  double undo_press_time;
+  /** Time (seconds) of the next redo step while the button is held. */
+  double redo_next_time;
+  /** Redo was done while holding, so the release doesn't undo. */
+  bool redo_done;
+
+  /** A transform operator runs in the VR Tool View (updated every actions update). */
+  bool transform_running;
+  /** Any modal operator runs in the VR Tool View. */
+  bool modal_running;
+  /** Axis constraint chosen with the thumbstick (0..2: X..Z), -1 if none. */
+  int axis_index;
+  /** The thumbstick was pushed sideways (-1 or 1) and not let go yet, 0 if centered. */
+  int axis_stick_dir;
+
+  /** Rotating with the wrist: controller and its orientation when the rotation started. */
+  bool wrist_active;
+  char wrist_path[64];
+  float wrist_quat_start[4];
+  /** Angle and distance (region pixels) of the cursor around the rotation center at the start. */
+  float wrist_cursor_angle;
+  float wrist_cursor_radius;
+
+  /** Scaling with both grips: S was sent, waiting for the transform to switch to resize. */
+  bool scale_pending;
+  /** The transform was switched to resize by the gesture (so its scale starts at 1). */
+  bool scale_switched;
+  int scale_pending_updates;
+  /** Both grips are held while a transform runs. */
+  bool scale_hands;
+  /**
+   * The hands scale the transform. Stays set after the grips are let go: the cursor stays where
+   * the hands left it until the transform ends (or switches to another mode).
+   */
+  bool scale_active;
+  /** Distance between the hands and scale value when the two-handed scaling started. */
+  float scale_hands_dist;
+  float scale_value_start;
+  /** Direction (normalized) of the cursor from the center, in region pixels. */
+  float scale_dir[2];
+  /** Cursor (region pixels) set by the gesture, kept after the grips were let go. */
+  float scale_cursor[2];
+};
+
+/** What a controller's aim ray points at, for the ray color and input handling. */
+enum eXrUiRayTarget {
+  XR_UI_RAY_TARGET_NONE = 0,
+  /** Empty part of a mirrored window. */
+  XR_UI_RAY_TARGET_WINDOW,
+  /** Interactive button of a mirrored window (or the cursor snapped to one). */
+  XR_UI_RAY_TARGET_WINDOW_BUTTON,
+  /** VR-only widget (toolbar, keyboard). */
+  XR_UI_RAY_TARGET_WIDGET,
+  /** Resize handle of a panel. */
+  XR_UI_RAY_TARGET_HANDLE,
+};
+
+/** \} */
+
 struct wmXrSessionState {
   bool is_started;
+
+  wmXrToolsState tools;
+  wmXrToolWindowState tool_window;
+  wmXrGesturesState gestures;
 
   /** Last known viewer pose (centroid of eyes, in world space) stored for queries. */
   GHOST_XrPose viewer_pose;
@@ -92,6 +633,7 @@ struct wmXrSessionState {
   float focal_len;
 
   wmXrViewfinderState viewfinder;
+  wmXrUiPanelState ui_panel;
 
   /**
    * Copy of XrSessionSettings.base_pose_ data to detect changes that need
@@ -219,6 +761,48 @@ struct wmXrController {
 
   /** Controller model. */
   gpu::Batch *model;
+
+  /** Whether the aim ray points at (or is used by) the VR UI, see #ui_ray_target. */
+  bool ui_panel_hit;
+  /** #eXrUiRayTarget. */
+  int ui_ray_target;
+  /** Index of the panel the ray points at (window, toolbar or resize handle), -1 if none. */
+  int ui_panel_index;
+  /** VR-only widget the ray points at, null if none. */
+  wmXrUiSurface *ui_surface;
+  /** Button of #ui_surface under the ray, -1 if none. */
+  int ui_surface_button;
+  /** VR-only widget on which this controller pressed a button, null if none. */
+  wmXrUiSurface *ui_press_surface;
+  /** Hit location on the window of #ui_panel_index (0..1 from the bottom left), smoothed. */
+  float ui_panel_uv[2];
+  /** Panel for which #ui_panel_uv holds the value of the previous update (for smoothing). */
+  int ui_panel_uv_index;
+  /** Scrolling direction while the scroll action is held (1: up, -1: down, 0: none). */
+  int ui_panel_scroll_dir;
+  /** Time (seconds) of the next repeated scroll step. */
+  double ui_panel_scroll_next_time;
+  /** Hit location in world space. */
+  float ui_panel_hit_loc[3];
+
+  /**
+   * Modal XR action that is running for this controller (e.g. navigation grab). While a gesture
+   * runs, no other action of this controller starts, see #wm_xr_session_events_dispatch().
+   */
+  const wmXrAction *gesture_action;
+
+  /** The aim ray hits a selected object (or the edited object), grabbing transforms it. */
+  bool tool_grab_hit;
+  /** What the controller points at or touches (#XR_TOOL_MODE_DIRECT). */
+  wmXrHover hover;
+  /** Tip of the controller (or of the tool it holds), world space. */
+  float tip[3];
+  /** Last value of the trigger (VR UI click action), 0 if unknown. */
+  float trigger_value;
+  /** Thumbstick (or trackpad) position, -1..1 (VR UI radial stick action). */
+  float stick[2];
+  /** The grip (VR UI grab action) is held. */
+  bool grip_held;
 };
 
 struct wmXrAction {
@@ -338,6 +922,214 @@ bool wm_xr_passthrough_enabled(void *customdata);
  * It's assigned to Ghost-XR as a callback (see GHOST_XrDisablePassthroughFunc()).
  */
 void wm_xr_disable_passthrough(void *customdata);
+
+/* `wm_xr_ui_surface.cc` */
+
+/** Remove all buttons and set the size (pixels) and scale (base space units per pixel). */
+void wm_xr_ui_surface_reset(wmXrUiSurface &surface, int width, int height, float px_size);
+/** \return Index of the new button, -1 if the surface is full. */
+int wm_xr_ui_surface_button_add(
+    wmXrUiSurface &surface, int id, const rcti &rect, const char *label, int flag = 0);
+/** Index of the button with \a id, -1 if none. */
+int wm_xr_ui_surface_button_find_id(const wmXrUiSurface &surface, int id);
+/** Change the flags of a button, tags the surface for redraw if they changed. */
+void wm_xr_ui_surface_button_flag_set(wmXrUiSurface &surface, int index, int flag);
+void wm_xr_ui_surface_hover_set(wmXrUiSurface &surface, int index);
+void wm_xr_ui_surface_press_set(wmXrUiSurface &surface, int index);
+/** Free GPU data, needs an active GPU context. */
+void wm_xr_ui_surface_free(wmXrUiSurface &surface);
+/**
+ * Intersect a controller aim ray (base space) with the surface.
+ * \param r_xy: Hit location in surface pixels.
+ * \param r_dist: Distance along the ray.
+ */
+bool wm_xr_ui_surface_ray_hit(const wmXrUiSurface &surface,
+                              const float aim_mat_base[4][4],
+                              float r_xy[2],
+                              float r_hit_base[3],
+                              float *r_dist);
+/** Place the labels of a radial surface (call after adding all buttons). */
+void wm_xr_ui_surface_radial_layout(wmXrUiSurface &surface);
+/** Index of the pressable button at \a xy (surface pixels), -1 if none. */
+int wm_xr_ui_surface_button_at(const wmXrUiSurface &surface, const float xy[2]);
+/** Redraw the off-screen texture if needed. Needs an active GPU context (not the XR one). */
+void wm_xr_ui_surface_render(wmXrUiSurface &surface);
+/** Draw the surface as quad in VR (inside the XR view drawing). */
+void wm_xr_ui_surface_draw(const wmXrUiSurface &surface, const float nav_mat[4][4]);
+/**
+ * Drawing helper for custom surfaces such as radial menus: a filled ring sector in pixel space,
+ * angles in degrees (counter-clockwise, 0 is the positive X axis).
+ */
+void wm_xr_ui_draw_ring_sector(float center_x,
+                               float center_y,
+                               float radius_inner,
+                               float radius_outer,
+                               float angle_start,
+                               float angle_sweep,
+                               const float color[4]);
+
+/* `wm_xr_tools.cc` */
+
+void wm_xr_tools_operatortypes_register();
+/** Per update, before dispatching actions: find out what each controller's ray points at. */
+void wm_xr_tools_update(bContext *C, wmXrSessionState *state);
+/* `wm_xr_direct.cc` */
+
+void wm_xr_direct_update(bContext *C, wmXrSessionState *state);
+/** World units per real meter (the VR world can be scaled with two-handed navigation). */
+float wm_xr_direct_scale(const wmWindowManager *wm, const wmXrSessionState *state);
+void wm_xr_direct_draw(const bContext *C, wmXrSessionState *state);
+void wm_xr_direct_free(wmXrSessionState *state);
+/** Index of the hand (0: left, 1: right) of a controller sub-action path. */
+int wm_xr_direct_hand_index(const char *subaction_path);
+const char *wm_xr_direct_hand_tool_label(int tool);
+/**
+ * Select what the controller points at or touches, before grabbing it (#XR_TOOL_MODE_DIRECT).
+ * \return The hover type that was found.
+ */
+int wm_xr_direct_grab_select(bContext *C,
+                             wmXrSessionState *state,
+                             const char *subaction_path,
+                             bool toggle);
+void wm_xr_direct_operatortypes_register();
+
+/* `wm_xr_snap.cc` */
+
+/** Vertices to snap to, collected once at the start of a grab. */
+struct wmXrSnapTargets;
+/**
+ * Collect the vertices of the visible objects (and origins of objects without geometry) to snap
+ * to, in world space. Left out: \a exclude (moved objects, their children move along) and the
+ * selected vertices of the mesh in edit mode (they move).
+ */
+wmXrSnapTargets *wm_xr_snap_targets_create(bContext *C, Span<const Object *> exclude);
+void wm_xr_snap_targets_free(wmXrSnapTargets *targets);
+/**
+ * The pair of a moved point (\a sources, world space) and a target within \a radius that are
+ * closest to each other. \return False if there is none.
+ */
+bool wm_xr_snap_targets_find(const wmXrSnapTargets *targets,
+                             Span<float3> sources,
+                             float radius,
+                             int *r_source,
+                             float r_target[3]);
+/** Snap distance in world units (a few centimeters in real space). */
+float wm_xr_snap_radius(const wmWindowManager *wm, const wmXrSessionState *state);
+
+/**
+ * Whether an action may start for this controller with the current tool settings, e.g. the
+ * trigger either selects or teleports, and the grip either transforms the object the ray points
+ * at or navigates.
+ */
+bool wm_xr_tools_action_is_allowed(const wmXrSessionState *state,
+                                   const wmXrAction *action,
+                                   const wmXrController *controller);
+/** Queue a command of a VR-only button, \a location is in world space (may be null). */
+void wm_xr_tools_command_add(wmXrSessionState *state, int command, const float location[3]);
+/** Add an event to \a win that runs the queued commands (with a context), if needed. */
+void wm_xr_tools_command_event_ensure(wmXrSessionState *state, wmWindow *win);
+
+/* `wm_xr_ui_panel.cc` */
+
+void wm_xr_ui_panel_operatortypes_register();
+void wm_xr_ui_panel_free(wmXrSessionState *state);
+/** Update which controllers point at the panel and move the window's cursor accordingly. */
+void wm_xr_ui_panel_actions_update(const wmWindowManager *wm, wmXrSessionState *state);
+/**
+ * Handle an event of the panel's own XR actions (click, grab, scroll), which are processed
+ * directly instead of running their operators. Returns false if \a action is not one of them.
+ * \param is_repeat: \a val is #KM_PRESS because the button is still held (modal actions report
+ * a press on every update), not because it was just pressed.
+ */
+bool wm_xr_ui_panel_action_handle(const wmWindowManager *wm,
+                                  wmXrSessionState *state,
+                                  const wmXrAction *action,
+                                  const char *subaction_path,
+                                  short val,
+                                  bool is_repeat);
+/**
+ * Whether the controller is currently used for the panel. Other actions of this controller are
+ * not started then, so e.g. the trigger does not teleport while clicking a button.
+ */
+bool wm_xr_ui_panel_controller_is_captured(const wmXrSessionState *state,
+                                           const char *subaction_path);
+void wm_xr_ui_panel_draw(const wmXrSessionState *state);
+/** Show a window as VR panel if not shown already. \return The panel index, -1 if all are used. */
+int wm_xr_ui_panel_window_show(wmXrSessionState *state, wmWindow *win, float ui_scale);
+
+/**
+ * Tools of the toolbar offered in the VR "Tools" radial menu for an object mode
+ * (#eContextObjectMode). \return The number of tools.
+ */
+int wm_xr_tools_toolbar_count(int ctx_mode);
+/**
+ * Tool \a index of the mode's list. \return Index into the list of all tools (used for the
+ * #XR_UI_COMMAND_TOOL_SET_FIRST command), -1 if out of range.
+ */
+int wm_xr_tools_toolbar_get(int ctx_mode, int index, const char **r_idname, const char **r_label);
+
+/* `wm_xr_tool_window.cc` */
+
+wmWindow *wm_xr_tool_window_get(const wmWindowManager *wm, wmXrSessionState *state);
+void wm_xr_tool_window_open(bContext *C, wmXrSessionState *state);
+/** Per actions update: view and cursor of the tool window follow the pointing controller. */
+void wm_xr_tool_window_update(bContext *C, wmXrSessionState *state);
+/**
+ * Mouse button of a controller whose ray points into the scene (not at the VR UI).
+ * \return True if the tool window handled it.
+ */
+bool wm_xr_tool_window_mouse_button(wmXrSessionState *state,
+                                    wmXrController &controller,
+                                    int type,
+                                    short val);
+/** Send a key press and release (shortcut) to the tool window at the cursor. */
+bool wm_xr_tool_window_key_send(wmXrSessionState *state,
+                                int type,
+                                int modifier);
+/** Mouse wheel step for the operator running in the tool window. \return True if sent. */
+bool wm_xr_tool_window_wheel(wmXrSessionState *state, int direction);
+/** Cursor of the tool window if \a win is the tool window, for keys of the virtual keyboard. */
+bool wm_xr_tool_window_cursor_get(const wmXrSessionState *state,
+                                  const wmWindow *win,
+                                  int r_xy[2]);
+/** Draw 3D overlays (gizmos, operator drawing) of the tool window in VR. */
+void wm_xr_tool_window_draw(const bContext *C, const wmXrSessionState *state);
+
+/* `wm_xr_gestures.cc` */
+
+void wm_xr_gestures_operatortypes_register();
+/**
+ * Handle an event of the gesture XR actions (undo/redo), processed directly like the VR UI
+ * actions. Also tracks the grip of each controller. Returns false if \a action was not consumed.
+ */
+bool wm_xr_gestures_action_handle(wmXrSessionState *state,
+                                  const wmXrAction *action,
+                                  const char *subaction_path,
+                                  short val,
+                                  bool is_repeat);
+/** Actions that are not started while a gesture uses their input (fly, navigation grab). */
+bool wm_xr_gestures_action_is_blocked(const wmXrSessionState *state, const wmXrAction *action);
+/** Per actions update, before the tool window update: undo/redo repeat, axis switching. */
+void wm_xr_gestures_update(const wmWindowManager *wm, wmXrSessionState *state);
+/**
+ * Cursor of the tool window set by a gesture (wrist rotation, two-handed scaling) instead of the
+ * ray, while the view is frozen. \return True if \a r_xy (window pixels) was set.
+ */
+bool wm_xr_gestures_tool_window_cursor(wmXrSessionState *state,
+                                       wmWindow *win,
+                                       const ARegion *region,
+                                       const wmXrController &pointer,
+                                       int r_xy[2]);
+
+/* `wm_xr_session.cc` */
+
+/**
+ * Interaction profile (controller type) currently used for \a subaction_path, empty if unknown.
+ */
+void wm_xr_session_interaction_profile_get(const wmXrData *xr,
+                                           const char *subaction_path,
+                                           char *r_profile,
+                                           size_t r_profile_maxncpy);
 
 /* `wm_xr_location_scouting.cc` */
 

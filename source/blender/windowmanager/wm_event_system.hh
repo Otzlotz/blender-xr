@@ -166,6 +166,18 @@ void wm_event_add_ghostevent(wmWindowManager *wm,
                              const uint64_t event_time_ms);
 #ifdef WITH_XR_OPENXR
 void wm_event_add_xrevent(wmWindow *win, wmXrActionData *actiondata, short val);
+/**
+ * Add a mouse or keyboard event to \a win as if it came from the OS (for the VR UI panel).
+ * \param xy: Cursor position in window coordinates, null to keep the current one.
+ * \param modifier: Extra modifier keys for this event only (virtual modifier keys in VR).
+ * \param utf8: Text input of a key press, may be null.
+ */
+void wm_event_add_xr_ui(wmWindow *win,
+                        wmEventType type,
+                        short val,
+                        const int xy[2],
+                        wmEventModifierFlag modifier,
+                        const char *utf8);
 #endif
 
 void wm_event_do_depsgraph(bContext *C, bool is_after_open_file);

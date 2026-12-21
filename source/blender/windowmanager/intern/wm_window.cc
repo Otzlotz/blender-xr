@@ -762,7 +762,7 @@ void WM_window_dpi_set_userdef(const wmWindow *win)
    * while Windows and Linux use DPI 96. GHOST assumes a default 96 so we
    * remap the DPI to Blender's convention. */
   auto_dpi *= ghost_window->getNativePixelSize();
-  U.dpi = auto_dpi * U.ui_scale * (72.0 / 96.0f);
+  U.dpi = auto_dpi * U.ui_scale * win->runtime->xr_ui_scale * (72.0 / 96.0f);
 
   /* Automatically set larger pixel size for high DPI. */
   int pixelsize = max_ii(1, (U.dpi / 64));

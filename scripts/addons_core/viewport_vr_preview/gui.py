@@ -54,6 +54,10 @@ class VIEW3D_PT_vr_session(VRButtonsPanel, Panel):
 
         layout.operator("wm.xr_session_toggle", text=toggle_info[0],
                         translate=False, icon=toggle_info[1])
+        # One button: VR with the windows of the last session, or back to the desktop.
+        layout.operator("wm.xr_mode_switch",
+                        text=iface_("Back to Desktop") if is_session_running else iface_("Switch to VR"),
+                        translate=False, icon='WINDOW' if is_session_running else 'VIEW_CAMERA')
 
         row = layout.box().row()
         row.alignment = 'CENTER'
@@ -74,6 +78,58 @@ class VIEW3D_PT_vr_session(VRButtonsPanel, Panel):
 
         col = layout.column(align=True, heading="Actions")
         col.prop(scene, "vr_actions_enable")
+
+
+# Windows shown in VR and saved window layouts ("VR workspaces").
+def vr_ui_layout_names():
+    import os
+    dirpath = bpy.utils.user_resource('CONFIG', path="vr_layouts")
+    if not os.path.isdir(dirpath):
+        return []
+    return sorted(
+        os.path.splitext(filename)[0]
+        for filename in os.listdir(dirpath)
+        if filename.endswith(".txt")
+    )
+
+
+class VIEW3D_PT_vr_ui_windows(VRButtonsPanel, Panel):
+    bl_label = "Windows in VR"
+    bl_parent_id = "VIEW3D_PT_vr_session"
+    bl_options = {'DEFAULT_CLOSED'}
+
+    def draw(self, context):
+        layout = self.layout
+        wm = context.window_manager
+
+        layout.operator("wm.xr_ui_panel_toggle", text="Toggle This Window in VR")
+
+        layout.label(text="Save Layout")
+        row = layout.row(align=True)
+        row.prop(wm, "vr_ui_layout_name", text="")
+        props = row.operator("wm.xr_ui_layout_save", text="", icon='FILE_TICK')
+        props.name = wm.vr_ui_layout_name
+
+        layout.label(text="Templates")
+        flow = layout.grid_flow(columns=2, even_columns=True, align=True)
+        from .vr_mode import LAYOUT_TEMPLATES
+        for identifier, name, _description in LAYOUT_TEMPLATES:
+            flow.operator("wm.xr_ui_layout_template", text=name).template = identifier
+
+        addon = context.preferences.addons.get(__package__)
+        if addon and addon.preferences:
+            layout.prop(addon.preferences, "start_windows", text="On Start")
+
+        layout.label(text="Saved Layouts")
+        names = vr_ui_layout_names()
+        if not names:
+            col = layout.column()
+            col.active = False
+            col.label(text="No saved layouts")
+        col = layout.column(align=True)
+        for name in names:
+            props = col.operator("wm.xr_ui_layout_load", text=name, icon='WINDOW')
+            props.name = name
 
 
 # View.
@@ -360,6 +416,7 @@ class VIEW3D_PT_vr_info(VRButtonsPanel, Panel):
 
 classes = (
     VIEW3D_PT_vr_session,
+    VIEW3D_PT_vr_ui_windows,
     VIEW3D_PT_vr_session_view,
     VIEW3D_PT_vr_session_view_object_type_visibility,
     VIEW3D_PT_vr_location_scouting,
@@ -379,6 +436,12 @@ classes = (
 def register():
     for cls in classes:
         bpy.utils.register_class(cls)
+
+    bpy.types.WindowManager.vr_ui_layout_name = bpy.props.StringProperty(
+        name="Layout Name",
+        description="Name under which the VR window layout is saved",
+        default="Default",
+    )
 
     # View3DShading is the only per 3D-View struct with custom property
     # support, so "abusing" that to get a per 3D-View option.
@@ -404,6 +467,7 @@ def unregister():
     for cls in classes:
         bpy.utils.unregister_class(cls)
 
+    del bpy.types.WindowManager.vr_ui_layout_name
     del bpy.types.View3DShading.vr_show_virtual_camera
     del bpy.types.View3DShading.vr_show_controllers
     del bpy.types.View3DShading.vr_show_landmarks

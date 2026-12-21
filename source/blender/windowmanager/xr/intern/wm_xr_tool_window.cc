@@ -1,0 +1,1132 @@
+/* SPDX-FileCopyrightText: 2026 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup wm
+ *
+ * \name Window-Manager XR Tool Window (experimental)
+ *
+ * Makes all regular Blender tools and 3D viewport shortcuts usable in VR, without porting them
+ * one by one: the controller ray is turned into the mouse of a real 3D viewport.
+ *
+ * The "VR Tool View" is a small window with a single 3D viewport (opened when the VR tool mode
+ * #XR_TOOL_MODE_BLENDER is used). Its view is placed at the aim pose of the pointing controller,
+ * looking along the ray, so the center of its main region is exactly where the ray points. Mouse
+ * events at that location are sent to the window: the active tool of the toolbar (select box,
+ * extrude, knife, loop cut, sculpt and paint brushes, ...), gizmos, and every shortcut of the
+ * 3D viewport key-map work as on the desktop, in every mode.
+ *
+ * While a mouse button is held or a modal operator runs in the window (e.g. a transform started
+ * with G, a sculpt stroke, box select), the view stays frozen and the cursor follows the
+ * projection of the ray (at the depth of what it pointed at when the gesture started) into the
+ * frozen view. So mouse movement based operators follow the hand. The trigger value is passed
+ * as tablet pressure (sculpt and paint brushes).
+ *
+ * The window is also shown as a panel in VR: its header (mode, tool settings) and toolbar are
+ * the tool palette, and menus opened in the window (context menu, Shift-A, F3 search, pie menus)
+ * appear there. 3D overlays of the window (gizmos of the active tool, knife and other operator
+ * drawing) are drawn in VR as well, and so are its 2D overlays: gestures (box, circle, lasso, lines)
+ * on the plane at the gesture depth, and the circle of a paint brush on the surface the ray points
+ * at. Paint brushes keep their size in world units while the distance to the surface changes.
+ * While the view moves with the hand, the window is redrawn a limited number of times a second,
+ * so its image in VR follows the hand.
+ */
+
+#include "BLI_kdopbvh.hh"
+#include "BLI_listbase.hh"
+#include "BLI_math_constants.hh"
+#include "BLI_math_matrix_c.hh"
+#include "BLI_math_vector_c.hh"
+#include "BLI_math_vector_types.hh"
+#include "BLI_rect.hh"
+#include "BLI_span.hh"
+#include "BLI_string.hh"
+#include "BLI_time.hh"
+#include "BLI_vector.hh"
+
+#include "BKE_brush.hh"
+#include "BKE_context.hh"
+#include "BKE_global.hh"
+#include "BKE_main.hh"
+#include "BKE_paint.hh"
+#include "BKE_paint_types.hh"
+#include "BKE_screen.hh"
+#include "BKE_wm_runtime.hh"
+
+#include "DEG_depsgraph.hh"
+
+#include "DNA_brush_types.h"
+#include "DNA_object_types.h"
+#include "DNA_screen_types.h"
+#include "DNA_space_types.h"
+#include "DNA_userdef_types.h"
+#include "DNA_view3d_types.h"
+
+#include "ED_screen.hh"
+#include "ED_space_api.hh"
+#include "ED_transform_snap_object_context.hh"
+#include "ED_view3d.hh"
+
+#include "GPU_immediate.hh"
+#include "GPU_state.hh"
+#include "GPU_viewport.hh"
+
+#include "WM_api.hh"
+#include "WM_toolsystem.hh"
+#include "WM_types.hh"
+
+#include "wm_event_system.hh"
+#include "wm_window.hh"
+#include "wm_xr_intern.hh"
+
+namespace blender {
+
+/** Size of the tool window (desktop pixels, before the VR UI scale). */
+static constexpr int tool_window_size[2] = {960, 720};
+/** UI scale of the tool window while shown in VR. */
+static constexpr float tool_window_ui_scale = 1.5f;
+/** Focal length (mm) of the tool view, wide enough that the cursor stays in view while moving. */
+static constexpr float tool_window_lens = 18.0f;
+/** Depth (meters, scaled with the navigation) when the ray hits nothing. */
+static constexpr float tool_window_default_depth = 1.0f;
+/** Updates the view stays frozen after a click or key, until the started operator is running. */
+static constexpr int tool_window_hold_updates = 4;
+/** Redraws per second of the tool view while it moves with the hand (image of its VR panel). */
+static constexpr double tool_window_redraw_rate = 30.0;
+/** Trigger value at which the press starts (action threshold), mapped to the lowest pressure. */
+static constexpr float tool_window_trigger_threshold = 0.3f;
+
+/* -------------------------------------------------------------------- */
+/** \name Utilities
+ * \{ */
+
+static bool wm_xr_tool_window_is_valid(const wmWindowManager *wm, const wmWindow *win)
+{
+  return win && (BLI_findindex(&wm->windows, win) != -1);
+}
+
+wmWindow *wm_xr_tool_window_get(const wmWindowManager *wm, wmXrSessionState *state)
+{
+  wmXrToolWindowState &tw = state->tool_window;
+  if (tw.win && !wm_xr_tool_window_is_valid(wm, tw.win)) {
+    /* Closed by the user. */
+    tw = wmXrToolWindowState{};
+  }
+  return tw.win;
+}
+
+/** The 3D viewport of the tool window and its main region, false if the layout was changed. */
+static bool wm_xr_tool_window_view_get(wmWindow *win,
+                                       ScrArea **r_area,
+                                       ARegion **r_region,
+                                       View3D **r_v3d)
+{
+  bScreen *screen = WM_window_get_active_screen(win);
+  if (!screen) {
+    return false;
+  }
+  ScrArea *area = screen->areabase.first();
+  if (!area || area->spacetype != SPACE_VIEW3D || !area->spacedata.first_) {
+    return false;
+  }
+  ARegion *region = BKE_area_find_region_type(area, RGN_TYPE_WINDOW);
+  if (!region || !region->regiondata || region->winx < 16 || region->winy < 16) {
+    return false;
+  }
+  *r_area = area;
+  *r_region = region;
+  *r_v3d = static_cast<View3D *>(area->spacedata.first_);
+  return true;
+}
+
+/** Pop-up regions (menus, pie menus, popovers, search) are open in the window. */
+static bool wm_xr_tool_window_has_popup(wmWindow *win)
+{
+  bScreen *screen = WM_window_get_active_screen(win);
+  return screen && !BLI_listbase_is_empty(&screen->regionbase);
+}
+
+/** A modal operator (transform, stroke, box select, knife, gizmo tweak, ...) runs in the window. */
+static bool wm_xr_tool_window_modal_running(wmWindow *win)
+{
+  for (wmEventHandler &handler : win->runtime->modalhandlers) {
+    if (handler.type == WM_HANDLER_TYPE_OP) {
+      const wmEventHandler_Op *op_handler = reinterpret_cast<const wmEventHandler_Op *>(&handler);
+      if (op_handler->op) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+static wmXrController *wm_xr_tool_window_controller_find(wmXrSessionState *state,
+                                                         const char *subaction_path)
+{
+  if (subaction_path[0] == '\0') {
+    return nullptr;
+  }
+  return static_cast<wmXrController *>(BLI_findstring(
+      &state->controllers, subaction_path, offsetof(wmXrController, subaction_path)));
+}
+
+/** Virtual modifier keys of the VR UI. */
+static wmEventModifierFlag wm_xr_tool_window_modifier_get(const wmXrSessionState *state)
+{
+  return wmEventModifierFlag(state->ui_panel.modifier_once | state->ui_panel.modifier_locked);
+}
+
+static void wm_xr_tool_window_modifier_once_clear(wmXrSessionState *state)
+{
+  wmXrUiPanelState &ui = state->ui_panel;
+  if (ui.modifier_once != 0) {
+    ui.modifier_once = 0;
+    for (wmXrUiPanel &panel : ui.panels) {
+      panel.toolbar.is_dirty = true;
+    }
+  }
+}
+
+/** Trigger value as tablet pressure of the window, so brushes with pressure follow the trigger. */
+static void wm_xr_tool_window_pressure_set(wmWindow *win, const float trigger_value)
+{
+  wmTabletData &tablet = win->runtime->eventstate->tablet;
+  if (trigger_value < 0.0f) {
+    tablet.active = EVT_TABLET_NONE;
+    tablet.pressure = 1.0f;
+    return;
+  }
+  const float fac = (trigger_value - tool_window_trigger_threshold) /
+                    (1.0f - tool_window_trigger_threshold);
+  tablet.active = EVT_TABLET_STYLUS;
+  tablet.pressure = 0.1f + 0.9f * clamp_f(fac, 0.0f, 1.0f);
+}
+
+/** Center of the main region in window coordinates. */
+static void wm_xr_tool_window_region_center(const ARegion *region, int r_xy[2])
+{
+  r_xy[0] = BLI_rcti_cent_x(&region->winrct);
+  r_xy[1] = BLI_rcti_cent_y(&region->winrct);
+}
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name View
+ * \{ */
+
+/** Place the view of the tool window at the aim pose of a controller (world space). */
+static void wm_xr_tool_window_view_set(const wmWindowManager *wm,
+                                       const wmXrSessionState *state,
+                                       const Depsgraph *depsgraph,
+                                       const Scene *scene,
+                                       View3D *v3d,
+                                       ARegion *region,
+                                       const wmXrController &controller,
+                                       const float depth)
+{
+  RegionView3D *rv3d = static_cast<RegionView3D *>(region->regiondata);
+
+  float mat[4][4];
+  copy_m4_m4(mat, controller.aim_mat);
+  normalize_m4(mat);
+
+  const float dist = max_ff(depth, 1e-3f);
+  ED_view3d_from_m4(mat, rv3d->ofs, rv3d->viewquat, &dist, 0.0f);
+  rv3d->dist = dist;
+  rv3d->persp = RV3D_PERSP;
+  rv3d->view = RV3D_VIEW_USER;
+  rv3d->camzoom = 0.0f;
+
+  /* Nothing may override the view. */
+  v3d->camera = nullptr;
+  v3d->ob_center = nullptr;
+  v3d->ob_center_cursor = false;
+  v3d->lens = tool_window_lens;
+  const XrSessionSettings &settings = wm->xr.session_settings;
+  const float scale = max_ff(state->viewer_scale, 1e-4f);
+  v3d->clip_start = max_ff(settings.clip_start * scale, 1e-4f);
+  v3d->clip_end = max_ff(settings.clip_end * scale, v3d->clip_start * 10.0f);
+
+  /* Operators use the matrices of the last redraw, the window is not redrawn for this. */
+  ED_view3d_update_viewmat(depsgraph, scene, v3d, region, nullptr, nullptr, nullptr, false);
+}
+
+/**
+ * Distance along a ray to the first surface, or a default distance.
+ * \param r_location, r_normal: The surface hit (world space), only set if true is returned.
+ */
+static bool wm_xr_tool_window_ray_cast(bContext *C,
+                                       const wmXrSessionState *state,
+                                       const float origin[3],
+                                       const float direction[3],
+                                       float *r_depth,
+                                       float r_location[3],
+                                       float r_normal[3])
+{
+  *r_depth = tool_window_default_depth * max_ff(state->viewer_scale, 1e-4f);
+  Depsgraph *depsgraph = CTX_data_depsgraph_pointer(C);
+  if (!depsgraph) {
+    return false;
+  }
+  float dir[3];
+  copy_v3_v3(dir, direction);
+  if (normalize_v3(dir) < 1e-6f) {
+    return false;
+  }
+
+  ed::transform::SnapObjectContext *sctx = ed::transform::snap_object_context_create();
+  ed::transform::SnapObjectParams params{};
+  params.snap_target_select = SCE_SNAP_TARGET_ALL;
+  /* Also hit the edited mesh (as it is drawn). */
+  params.edit_mode_type = ed::transform::SNAP_GEOM_EDIT;
+  float ray_dist = BVH_RAYCAST_DIST_MAX;
+  const bool hit = ed::transform::snap_object_project_ray(
+      sctx, depsgraph, nullptr, &params, origin, dir, &ray_dist, r_location, r_normal);
+  ed::transform::snap_object_context_destroy(sctx);
+  if (hit) {
+    *r_depth = ray_dist;
+  }
+  return hit;
+}
+
+/** Point at \a depth along the aim ray of \a aim_mat. */
+static void wm_xr_tool_window_ray_point(const float aim_mat[4][4],
+                                        const float depth,
+                                        float r_point[3])
+{
+  float dir[3];
+  negate_v3_v3(dir, aim_mat[2]);
+  normalize_v3(dir);
+  madd_v3_v3v3fl(r_point, aim_mat[3], dir, depth);
+}
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Context of the Tool Window
+ * \{ */
+
+/** Window, area and region of the context, to restore them after #wm_xr_tool_window_context_set. */
+struct XrToolWindowContextPrev {
+  wmWindow *win;
+  ScrArea *area;
+  ARegion *region;
+};
+
+/**
+ * Use the context of the tool window (e.g. for the active tool of its 3D viewport). Not with a copy
+ * of the context: Python callbacks keep the context they ran with as the Python context, a freed
+ * copy would be used later.
+ */
+static XrToolWindowContextPrev wm_xr_tool_window_context_set(bContext *C,
+                                                             wmWindow *win,
+                                                             ScrArea *area,
+                                                             ARegion *region)
+{
+  XrToolWindowContextPrev prev{CTX_wm_window(C), CTX_wm_area(C), CTX_wm_region(C)};
+  CTX_wm_window_set(C, win);
+  CTX_wm_area_set(C, area);
+  CTX_wm_region_set(C, region);
+  return prev;
+}
+
+static void wm_xr_tool_window_context_restore(bContext *C, const XrToolWindowContextPrev &prev)
+{
+  CTX_wm_window_set(C, prev.win);
+  CTX_wm_area_set(C, prev.area);
+  CTX_wm_region_set(C, prev.region);
+}
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Brush Size in World Units
+ *
+ * Brush sizes in pixels are sizes in the tool view, which is at the controller: the same size
+ * would act larger on a surface far away from the hand. So while the ray points at a surface, the
+ * pixel size is set such that the brush keeps its size in world units. A size changed by the user
+ * (header, F) is taken over at the current distance. Brushes with the radius unit "Scene" already
+ * have a size in world units and are left alone.
+ * \{ */
+
+/** Brush of the active tool in the tool window context, null if the tool is no paint brush. */
+static Brush *wm_xr_tool_window_brush_get(const bContext *C_tool, Paint **r_paint)
+{
+  const Object *ob = CTX_data_active_object(C_tool);
+  if (!ob || (ob->mode & OB_MODE_ALL_PAINT) == 0) {
+    return nullptr;
+  }
+  Paint *paint = BKE_paint_get_active_from_context(C_tool);
+  Brush *brush = paint ? BKE_paint_brush(paint) : nullptr;
+  if (!brush || !WM_toolsystem_active_tool_is_brush(C_tool)) {
+    return nullptr;
+  }
+  *r_paint = paint;
+  return brush;
+}
+
+/**
+ * Give the brush adjusted for VR its size from before back (pixel sizes are what the brush has on
+ * the desktop). Not if the size was changed by the user since it was last set.
+ */
+static void wm_xr_tool_window_brush_restore(const bContext *C, wmXrToolWindowState &tw)
+{
+  const int size_orig = tw.brush_size_orig;
+  const void *brush_key = tw.brush_key;
+  const void *paint_key = tw.brush_paint;
+  tw.brush_size_orig = 0;
+  tw.brush_key = nullptr;
+  tw.brush_paint = nullptr;
+  if (size_orig <= 0 || !brush_key || !paint_key) {
+    return;
+  }
+  Main *bmain = CTX_data_main(C);
+  Scene *scene = CTX_data_scene(C);
+  if (!bmain || !scene || BLI_findindex(&bmain->brushes, brush_key) == -1) {
+    return;
+  }
+  Paint *paint = nullptr;
+  for (int mode = 0; mode < int(PaintMode::Invalid); mode++) {
+    Paint *candidate = BKE_paint_get_active_from_paintmode(scene, PaintMode(mode));
+    if (candidate && candidate == paint_key) {
+      paint = candidate;
+      break;
+    }
+  }
+  if (!paint) {
+    return;
+  }
+  Brush *brush = static_cast<Brush *>(const_cast<void *>(brush_key));
+  if (BKE_brush_size_get(paint, brush) == tw.brush_size_sent) {
+    BKE_brush_size_set(paint, brush, size_orig);
+  }
+}
+
+/**
+ * Update the brush radius to draw in VR and, if \a adjust_size is set,
+ * the pixel size of the brush for the distance to #wmXrToolWindowState.overlay_location.
+ */
+static void wm_xr_tool_window_brush_update(const bContext *C_tool,
+                                           wmXrToolWindowState &tw,
+                                           const RegionView3D *rv3d,
+                                           const bool adjust_size)
+{
+  Paint *paint = nullptr;
+  Brush *brush = wm_xr_tool_window_brush_get(C_tool, &paint);
+  tw.has_brush = brush != nullptr;
+  if (!brush) {
+    wm_xr_tool_window_brush_restore(C_tool, tw);
+    return;
+  }
+  if (BKE_brush_use_locked_size(paint, brush)) {
+    wm_xr_tool_window_brush_restore(C_tool, tw);
+    tw.brush_radius_draw = BKE_brush_unprojected_radius_get(paint, brush);
+    const Object *ob = CTX_data_active_object(C_tool);
+    if (ob->mode == OB_MODE_SCULPT) {
+      /* Sculpt mode uses the size in object space. */
+      tw.brush_radius_draw *= mat4_to_scale(ob->object_to_world().ptr());
+    }
+    return;
+  }
+
+  /* World size of one pixel of the tool view at the surface. */
+  const float pixel_size = ED_view3d_pixel_size_no_ui_scale(rv3d, tw.overlay_location);
+  if (!(pixel_size > 1e-8f)) {
+    tw.has_brush = false;
+    return;
+  }
+  const int size = BKE_brush_size_get(paint, brush);
+  if (!adjust_size || !tw.overlay_hit) {
+    /* The size the brush acts with now. */
+    tw.brush_radius_draw = float(size) * 0.5f * pixel_size;
+    return;
+  }
+  if (tw.brush_key != brush || size != tw.brush_size_sent) {
+    /* Other brush, or the size was changed by the user: keep it at the current distance. */
+    if (tw.brush_key != brush) {
+      /* The previous brush gets its size back (with a unified size this is the size of the new
+       * one too, so read it again). */
+      wm_xr_tool_window_brush_restore(C_tool, tw);
+    }
+    const int size_user = BKE_brush_size_get(paint, brush);
+    tw.brush_key = brush;
+    tw.brush_paint = paint;
+    tw.brush_size_orig = size_user;
+    tw.brush_radius_world = float(size_user) * 0.5f * pixel_size;
+  }
+  const int size_new = int(roundf(tw.brush_radius_world * 2.0f / pixel_size));
+  if (size_new != BKE_brush_size_get(paint, brush)) {
+    BKE_brush_size_set(paint, brush, size_new);
+  }
+  tw.brush_size_sent = BKE_brush_size_get(paint, brush);
+  /* Rounded and clamped: show what the brush does. */
+  tw.brush_radius_draw = float(tw.brush_size_sent) * 0.5f * pixel_size;
+}
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Opening and Closing
+ * \{ */
+
+void wm_xr_tool_window_open(bContext *C, wmXrSessionState *state)
+{
+  wmXrToolWindowState &tw = state->tool_window;
+  tw.open_requested = false;
+  wmWindowManager *wm = CTX_wm_manager(C);
+  if (wm_xr_tool_window_get(wm, state)) {
+    return;
+  }
+
+  wmWindow *win_prev = CTX_wm_window(C);
+  ScrArea *area_prev = CTX_wm_area(C);
+  ARegion *region_prev = CTX_wm_region(C);
+  if (!win_prev) {
+    return;
+  }
+
+  const rcti rect = {0, tool_window_size[0], 0, tool_window_size[1]};
+  wmWindow *win = WM_window_open(C,
+                                 "VR Tool View",
+                                 &rect,
+                                 SPACE_VIEW3D,
+                                 false,
+                                 false,
+                                 true,
+                                 WIN_ALIGN_PARENT_CENTER,
+                                 nullptr,
+                                 nullptr);
+
+  /* #WM_window_open makes the new window active in the context. */
+  CTX_wm_window_set(C, win_prev);
+  CTX_wm_area_set(C, area_prev);
+  CTX_wm_region_set(C, region_prev);
+
+  if (!win) {
+    return;
+  }
+  tw = wmXrToolWindowState{};
+  tw.win = win;
+
+  bScreen *screen = WM_window_get_active_screen(win);
+  ScrArea *area = screen ? screen->areabase.first() : nullptr;
+  if (area && area->spacetype == SPACE_VIEW3D && area->spacedata.first_) {
+    View3D *v3d = static_cast<View3D *>(area->spacedata.first_);
+    /* The navigation gizmo would catch clicks in the corner of the view. */
+    v3d->gizmo_flag |= V3D_GIZMO_HIDE_NAVIGATE;
+    v3d->lens = tool_window_lens;
+  }
+
+  /* Header, tool settings and toolbar of the window are the tool palette in VR. */
+  tw.panel_requested = true;
+}
+
+void wm_xr_tool_window_close(bContext *C, wmWindowManager *wm)
+{
+  if (!wm->xr.runtime) {
+    return;
+  }
+  wmXrSessionState *state = &wm->xr.runtime->session_state;
+  wmWindow *win = wm_xr_tool_window_get(wm, state);
+  /* The brush gets its desktop size back. */
+  wm_xr_tool_window_brush_restore(C, state->tool_window);
+  state->tool_window = wmXrToolWindowState{};
+  if (win) {
+    wm_window_close(C, wm, win);
+  }
+}
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Input
+ * \{ */
+
+/** Send a mouse move to the window if the cursor changed. */
+static void wm_xr_tool_window_cursor_move(wmXrSessionState *state,
+                                          const int xy[2],
+                                          const bool force)
+{
+  wmXrToolWindowState &tw = state->tool_window;
+  if (!force && tw.has_cursor && xy[0] == tw.cursor_xy[0] && xy[1] == tw.cursor_xy[1]) {
+    return;
+  }
+  const wmEventModifierFlag modifier = tw.press_path[0] ?
+                                           wmEventModifierFlag(tw.press_modifier) :
+                                           wm_xr_tool_window_modifier_get(state);
+  wm_event_add_xr_ui(tw.win, MOUSEMOVE, KM_NOTHING, xy, modifier, nullptr);
+  copy_v2_v2_int(tw.cursor_xy, xy);
+  tw.has_cursor = true;
+}
+
+/** Whether any controller operates the tool window through its panel in VR (menus, header). */
+static bool wm_xr_tool_window_panel_in_use(const wmXrSessionState *state)
+{
+  const wmXrToolWindowState &tw = state->tool_window;
+  const wmXrUiPanelState &ui = state->ui_panel;
+  for (int i = 0; i < XR_UI_PANELS_MAX; i++) {
+    const wmXrUiPanel &panel = ui.panels[i];
+    if (panel.win != tw.win) {
+      continue;
+    }
+    if (panel.press_path[0] != '\0') {
+      return true;
+    }
+    for (const wmXrController &controller : state->controllers) {
+      if (controller.ui_panel_index == i &&
+          ELEM(controller.ui_ray_target,
+               XR_UI_RAY_TARGET_WINDOW,
+               XR_UI_RAY_TARGET_WINDOW_BUTTON))
+      {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/** Update the brush for the overlays in VR, with the context of the tool window. */
+static void wm_xr_tool_window_overlay_update(bContext *C,
+                                             wmXrToolWindowState &tw,
+                                             wmWindow *win,
+                                             ScrArea *area,
+                                             ARegion *region,
+                                             const bool adjust_brush_size)
+{
+  const XrToolWindowContextPrev prev = wm_xr_tool_window_context_set(C, win, area, region);
+  wm_xr_tool_window_brush_update(
+      C, tw, static_cast<const RegionView3D *>(region->regiondata), adjust_brush_size);
+  wm_xr_tool_window_context_restore(C, prev);
+}
+
+/** Whether the tool window is shown as a panel in VR. */
+static bool wm_xr_tool_window_panel_shown(const wmXrSessionState *state)
+{
+  for (const wmXrUiPanel &panel : state->ui_panel.panels) {
+    if (panel.win && panel.win == state->tool_window.win) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Redraw the view of the tool window after it moved, so its image in VR follows the hand. Limited
+ * to #tool_window_redraw_rate times a second, drawing the view costs as much as a viewport.
+ */
+static void wm_xr_tool_window_redraw_update(wmXrSessionState *state, ARegion *region)
+{
+  wmXrToolWindowState &tw = state->tool_window;
+  if (!tw.redraw_pending) {
+    return;
+  }
+  if (!wm_xr_tool_window_panel_shown(state)) {
+    tw.redraw_pending = false;
+    return;
+  }
+  const double now = BLI_time_now_seconds();
+  if (now - tw.redraw_time < 1.0 / tool_window_redraw_rate) {
+    return;
+  }
+  tw.redraw_pending = false;
+  tw.redraw_time = now;
+  ED_region_tag_redraw_no_rebuild(region);
+}
+
+void wm_xr_tool_window_update(bContext *C, wmXrSessionState *state)
+{
+  wmWindowManager *wm = CTX_wm_manager(C);
+  wmXrToolWindowState &tw = state->tool_window;
+  wmWindow *win = wm_xr_tool_window_get(wm, state);
+
+  if (state->tools.mode != XR_TOOL_MODE_BLENDER) {
+    /* The Blender tools are not used: the brush gets its desktop size back. */
+    wm_xr_tool_window_brush_restore(C, tw);
+    tw.has_brush = false;
+    if (win && tw.press_path[0] != '\0') {
+      /* Mode changed while pressing: don't leave the button held. */
+      wm_event_add_xr_ui(win,
+                         wmEventType(tw.press_type),
+                         KM_RELEASE,
+                         tw.cursor_xy,
+                         wmEventModifierFlag(tw.press_modifier),
+                         nullptr);
+      wm_xr_tool_window_pressure_set(win, -1.0f);
+      tw.press_path[0] = '\0';
+    }
+    return;
+  }
+
+  if (!win) {
+    /* Opened with a context by #WM_OT_xr_ui_command. */
+    if (!tw.open_requested) {
+      wm_xr_tools_command_add(state, XR_UI_COMMAND_TOOL_WINDOW_OPEN, nullptr);
+      tw.open_requested = true;
+    }
+    return;
+  }
+
+  ScrArea *area;
+  ARegion *region;
+  View3D *v3d;
+  if (!wm_xr_tool_window_view_get(win, &area, &region, &v3d)) {
+    return;
+  }
+
+  wm_xr_tool_window_redraw_update(state, region);
+
+  /* Menus opened in the window are only visible (and usable) in its VR panel. */
+  const bool has_popup = wm_xr_tool_window_has_popup(win);
+  if (tw.panel_requested || has_popup) {
+    tw.panel_requested = false;
+    wm_xr_ui_panel_window_show(state, win, tool_window_ui_scale);
+  }
+
+  /* The controller that moves the cursor: the pressing one, else the last one that clicked in
+   * the scene (so pointing at a menu with the other hand doesn't move the cursor). */
+  wmXrController *pointer = wm_xr_tool_window_controller_find(state, tw.press_path);
+  if (!pointer) {
+    pointer = wm_xr_tool_window_controller_find(state, tw.pointer_path);
+  }
+  if (!pointer) {
+    pointer = wm_xr_tool_window_controller_find(state, "/user/hand/right");
+    if (!pointer) {
+      pointer = state->controllers.first();
+    }
+    if (pointer) {
+      STRNCPY(tw.pointer_path, pointer->subaction_path);
+    }
+  }
+  if (!pointer || !pointer->aim_active) {
+    return;
+  }
+
+  const bool is_pressed = tw.press_path[0] != '\0';
+  if (tw.hold_updates > 0) {
+    tw.hold_updates--;
+  }
+  const bool frozen = is_pressed || tw.hold_updates > 0 || wm_xr_tool_window_modal_running(win);
+
+  if (has_popup || wm_xr_tool_window_panel_in_use(state)) {
+    /* The window is operated through its VR panel, leave the cursor alone. */
+    tw.is_frozen = frozen;
+    return;
+  }
+
+  if (!frozen) {
+    if (pointer->ui_ray_target != XR_UI_RAY_TARGET_NONE) {
+      /* Pointing at the VR UI: keep the last location in the scene (e.g. for keys of the radial
+       * menu). The brush doesn't act there. */
+      tw.has_brush = false;
+      return;
+    }
+    Scene *scene = CTX_data_scene(C);
+    Depsgraph *depsgraph = CTX_data_depsgraph_pointer(C);
+    float dir[3];
+    negate_v3_v3(dir, pointer->aim_mat[2]);
+    tw.overlay_hit = wm_xr_tool_window_ray_cast(C,
+                                                state,
+                                                pointer->aim_mat[3],
+                                                dir,
+                                                &tw.depth,
+                                                tw.overlay_location,
+                                                tw.overlay_normal);
+    if (!tw.overlay_hit) {
+      wm_xr_tool_window_ray_point(pointer->aim_mat, tw.depth, tw.overlay_location);
+    }
+    wm_xr_tool_window_view_set(wm, state, depsgraph, scene, v3d, region, *pointer, tw.depth);
+    copy_m4_m4(tw.view_mat, pointer->aim_mat);
+    tw.is_frozen = false;
+    wm_xr_tool_window_overlay_update(C, tw, win, area, region, true);
+
+    int xy[2];
+    wm_xr_tool_window_region_center(region, xy);
+    /* The view moved, so the scene under the cursor changed even if the cursor did not: always
+     * send the move (pre-selection highlight, gizmo highlight). */
+    const bool moved = !equals_m4m4(tw.view_mat_sent, pointer->aim_mat);
+    if (moved) {
+      copy_m4_m4(tw.view_mat_sent, pointer->aim_mat);
+      /* The image of the window in VR follows the hand. */
+      tw.redraw_pending = true;
+    }
+    wm_xr_tool_window_cursor_move(state, xy, moved);
+    return;
+  }
+
+  int gesture_xy[2];
+  if (wm_xr_gestures_tool_window_cursor(state, win, region, *pointer, gesture_xy)) {
+    /* Frozen view, the cursor follows a gesture: rotating with the wrist, scaling with both
+     * hands. */
+    tw.is_frozen = true;
+    wm_xr_tool_window_cursor_move(state, gesture_xy, false);
+    return;
+  }
+
+  /* Frozen view: the cursor follows the projection of the ray at the gesture depth. */
+  tw.is_frozen = true;
+  float point[3];
+  wm_xr_tool_window_ray_point(pointer->aim_mat, tw.depth, point);
+  /* The surface is not hit again while the view is frozen (a stroke changes the mesh all the time,
+   * which would rebuild the ray cast data every update): the overlays follow the ray. */
+  copy_v3_v3(tw.overlay_location, point);
+  wm_xr_tool_window_overlay_update(C, tw, win, area, region, false);
+
+  float co[2];
+  if (ED_view3d_project_float_global(region, point, co, V3D_PROJ_TEST_NOP) != V3D_PROJ_RET_OK) {
+    return;
+  }
+  const int xy[2] = {region->winrct.xmin + int(co[0]), region->winrct.ymin + int(co[1])};
+  if (is_pressed) {
+    wm_xr_tool_window_pressure_set(win, pointer->trigger_value);
+  }
+  wm_xr_tool_window_cursor_move(state, xy, false);
+}
+
+bool wm_xr_tool_window_mouse_button(wmXrSessionState *state,
+                                    wmXrController &controller,
+                                    const int type,
+                                    const short val)
+{
+  wmXrToolWindowState &tw = state->tool_window;
+  if (!tw.win) {
+    return false;
+  }
+
+  if (val == KM_RELEASE) {
+    if (!STREQ(tw.press_path, controller.subaction_path) || tw.press_type != type) {
+      return false;
+    }
+    wm_event_add_xr_ui(tw.win,
+                       wmEventType(type),
+                       KM_RELEASE,
+                       tw.cursor_xy,
+                       wmEventModifierFlag(tw.press_modifier),
+                       nullptr);
+    wm_xr_tool_window_pressure_set(tw.win, -1.0f);
+    tw.press_path[0] = '\0';
+    tw.hold_updates = tool_window_hold_updates;
+    return true;
+  }
+
+  if (val != KM_PRESS || state->tools.mode != XR_TOOL_MODE_BLENDER) {
+    return false;
+  }
+  if (tw.press_path[0] != '\0' || !controller.aim_active ||
+      wm_xr_tool_window_has_popup(tw.win))
+  {
+    return false;
+  }
+
+  ScrArea *area;
+  ARegion *region;
+  View3D *v3d;
+  if (!wm_xr_tool_window_view_get(tw.win, &area, &region, &v3d)) {
+    return false;
+  }
+
+  if (!STREQ(tw.pointer_path, controller.subaction_path) && !tw.is_frozen) {
+    /* The other hand clicks: move the view to it first (keeping the depth of the other ray). */
+    const wmWindowManager *wm = G_MAIN ? G_MAIN->wm.first() : nullptr;
+    const Scene *scene = WM_window_get_active_scene(tw.win);
+    if (wm && scene) {
+      wm_xr_tool_window_view_set(wm, state, nullptr, scene, v3d, region, controller, tw.depth);
+      copy_m4_m4(tw.view_mat, controller.aim_mat);
+      copy_m4_m4(tw.view_mat_sent, controller.aim_mat);
+      int xy[2];
+      wm_xr_tool_window_region_center(region, xy);
+      wm_xr_tool_window_cursor_move(state, xy, true);
+    }
+  }
+  STRNCPY(tw.pointer_path, controller.subaction_path);
+
+  if (!tw.has_cursor) {
+    int xy[2];
+    wm_xr_tool_window_region_center(region, xy);
+    wm_xr_tool_window_cursor_move(state, xy, true);
+  }
+
+  tw.press_type = type;
+  tw.press_modifier = wm_xr_tool_window_modifier_get(state);
+  STRNCPY(tw.press_path, controller.subaction_path);
+  tw.is_frozen = true;
+  if (type == LEFTMOUSE) {
+    wm_xr_tool_window_pressure_set(tw.win, controller.trigger_value);
+  }
+  wm_event_add_xr_ui(tw.win,
+                     wmEventType(type),
+                     KM_PRESS,
+                     tw.cursor_xy,
+                     wmEventModifierFlag(tw.press_modifier),
+                     nullptr);
+  wm_xr_tool_window_modifier_once_clear(state);
+  return true;
+}
+
+bool wm_xr_tool_window_key_send(wmXrSessionState *state,
+                                const int type,
+                                const int modifier)
+{
+  wmXrToolWindowState &tw = state->tool_window;
+  if (!tw.win) {
+    return false;
+  }
+  ScrArea *area;
+  ARegion *region;
+  View3D *v3d;
+  if (!wm_xr_tool_window_view_get(tw.win, &area, &region, &v3d)) {
+    return false;
+  }
+  if (!tw.has_cursor) {
+    int xy[2];
+    wm_xr_tool_window_region_center(region, xy);
+    wm_xr_tool_window_cursor_move(state, xy, true);
+  }
+  const wmEventModifierFlag all_modifier = wmEventModifierFlag(
+      modifier | wm_xr_tool_window_modifier_get(state));
+  wm_event_add_xr_ui(tw.win, wmEventType(type), KM_PRESS, tw.cursor_xy, all_modifier, nullptr);
+  wm_event_add_xr_ui(tw.win, wmEventType(type), KM_RELEASE, tw.cursor_xy, all_modifier, nullptr);
+  wm_xr_tool_window_modifier_once_clear(state);
+  /* Keep the view until the operator started by the key runs (e.g. G: transform). */
+  tw.hold_updates = tool_window_hold_updates;
+  return true;
+}
+
+bool wm_xr_tool_window_wheel(wmXrSessionState *state, const int direction)
+{
+  wmXrToolWindowState &tw = state->tool_window;
+  if (!tw.win || state->tools.mode != XR_TOOL_MODE_BLENDER || !tw.has_cursor ||
+      !wm_xr_tool_window_modal_running(tw.win))
+  {
+    return false;
+  }
+  wm_event_add_xr_ui(tw.win,
+                     (direction > 0) ? WHEELUPMOUSE : WHEELDOWNMOUSE,
+                     KM_PRESS,
+                     tw.cursor_xy,
+                     wm_xr_tool_window_modifier_get(state),
+                     nullptr);
+  return true;
+}
+
+bool wm_xr_tool_window_cursor_get(const wmXrSessionState *state,
+                                  const wmWindow *win,
+                                  int r_xy[2])
+{
+  const wmXrToolWindowState &tw = state->tool_window;
+  if (!tw.win || tw.win != win || !tw.has_cursor) {
+    return false;
+  }
+  copy_v2_v2_int(r_xy, tw.cursor_xy);
+  return true;
+}
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Drawing in VR
+ * \{ */
+
+/** Lines of the 2D overlays in VR: a dark outline under a light line, visible on any background. */
+static void wm_xr_tool_window_lines_draw(const Span<float3> points,
+                                         const bool closed,
+                                         const float color[4])
+{
+  const int segments_num = points.size() - (closed ? 0 : 1);
+  if (points.size() < 2 || segments_num < 1) {
+    return;
+  }
+  const float outline_color[4] = {0.0f, 0.0f, 0.0f, 0.6f * color[3]};
+  const float widths[2] = {4.0f, 2.0f};
+  const float *colors[2] = {outline_color, color};
+
+  GPUVertFormat *format = immVertexFormat();
+  const uint pos = GPU_vertformat_attr_add(format, "pos", gpu::VertAttrType::SFLOAT_32_32_32);
+  immBindBuiltinProgram(GPU_SHADER_3D_POLYLINE_UNIFORM_COLOR);
+  float viewport[4];
+  GPU_viewport_size_get_f(viewport);
+  immUniform2fv("viewportSize", &viewport[2]);
+  for (int pass = 0; pass < 2; pass++) {
+    immUniform1f("lineWidth", widths[pass] * U.pixelsize);
+    immUniformColor4fv(colors[pass]);
+    immBegin(GPU_PRIM_LINES, segments_num * 2);
+    for (int i = 0; i < segments_num; i++) {
+      immVertex3fv(pos, points[i]);
+      immVertex3fv(pos, points[(i + 1) % points.size()]);
+    }
+    immEnd();
+  }
+  immUnbindProgram();
+}
+
+/** Circle in world space around \a center, facing \a normal. */
+static void wm_xr_tool_window_circle_points(const float center[3],
+                                            const float normal[3],
+                                            const float radius,
+                                            Vector<float3> &r_points)
+{
+  constexpr int segments = 48;
+  float ax_u[3], ax_v[3], nor[3];
+  copy_v3_v3(nor, normal);
+  if (normalize_v3(nor) < 1e-6f) {
+    return;
+  }
+  ortho_basis_v3v3_v3(ax_u, ax_v, nor);
+  for (int i = 0; i < segments; i++) {
+    const float angle = float(i) / float(segments) * 2.0f * float(M_PI);
+    float3 co;
+    copy_v3_v3(co, center);
+    madd_v3_v3fl(co, ax_u, cosf(angle) * radius);
+    madd_v3_v3fl(co, ax_v, sinf(angle) * radius);
+    r_points.append(co);
+  }
+}
+
+/**
+ * Gestures of the window (box, circle, lasso, lines) are drawn in its view, in pixels: in VR they
+ * are drawn on the plane at the gesture depth, facing the (frozen) view. Seen from the hand they
+ * cover exactly what the gesture selects.
+ */
+static void wm_xr_tool_window_gestures_draw(const wmXrToolWindowState &tw,
+                                            wmWindow *win,
+                                            const View3D *v3d,
+                                            const ARegion *region)
+{
+  if (BLI_listbase_is_empty(&win->runtime->gesture)) {
+    return;
+  }
+  float depth_pt[3];
+  wm_xr_tool_window_ray_point(tw.view_mat, tw.depth, depth_pt);
+
+  /* Gesture coordinates are relative to the gesture rectangle. */
+  auto to_3d = [&](const wmGesture &gt, const float x, const float y) {
+    const float mval[2] = {x + float(gt.winrct.xmin - region->winrct.xmin),
+                           y + float(gt.winrct.ymin - region->winrct.ymin)};
+    float3 co;
+    ED_view3d_win_to_3d(v3d, region, depth_pt, mval, co);
+    return co;
+  };
+
+  const float color[4] = {1.0f, 1.0f, 1.0f, 0.9f};
+  for (const wmGesture &gt : win->runtime->gesture) {
+    Vector<float3> points;
+    bool closed = true;
+    const rcti *rect = static_cast<const rcti *>(gt.customdata);
+    switch (gt.type) {
+      case WM_GESTURE_RECT:
+      case WM_GESTURE_CROSS_RECT:
+        if (!rect || (gt.type == WM_GESTURE_CROSS_RECT && !gt.is_active)) {
+          break;
+        }
+        points.append(to_3d(gt, rect->xmin, rect->ymin));
+        points.append(to_3d(gt, rect->xmax, rect->ymin));
+        points.append(to_3d(gt, rect->xmax, rect->ymax));
+        points.append(to_3d(gt, rect->xmin, rect->ymax));
+        break;
+      case WM_GESTURE_CIRCLE: {
+        if (!rect) {
+          break;
+        }
+        /* (xmin, ymin) is the center, xmax the radius. */
+        const float3 center = to_3d(gt, rect->xmin, rect->ymin);
+        const float3 edge = to_3d(gt, rect->xmin + rect->xmax, rect->ymin);
+        float normal[3];
+        negate_v3_v3(normal, tw.view_mat[2]);
+        wm_xr_tool_window_circle_points(center, normal, len_v3v3(center, edge), points);
+        break;
+      }
+      case WM_GESTURE_LASSO:
+      case WM_GESTURE_LINES:
+        closed = gt.type == WM_GESTURE_LASSO;
+        for (const float2 &point : gt.lasso_points) {
+          points.append(to_3d(gt, point.x, point.y));
+        }
+        break;
+      case WM_GESTURE_STRAIGHTLINE:
+        if (!rect) {
+          break;
+        }
+        closed = false;
+        points.append(to_3d(gt, rect->xmin, rect->ymin));
+        points.append(to_3d(gt, rect->xmax, rect->ymax));
+        break;
+      case WM_GESTURE_POLYLINE:
+        for (const short2 &point : gt.polyline_points) {
+          points.append(to_3d(gt, point.x, point.y));
+        }
+        points.append(to_3d(gt, gt.mval.x, gt.mval.y));
+        break;
+      default:
+        break;
+    }
+    wm_xr_tool_window_lines_draw(points, closed, color);
+  }
+}
+
+/** Circle of the paint brush on the surface the ray points at, at the size the brush acts with. */
+static void wm_xr_tool_window_brush_draw(const wmXrToolWindowState &tw)
+{
+  if (!tw.has_brush || !(tw.brush_radius_draw > 0.0f)) {
+    return;
+  }
+  float normal[3];
+  if (tw.overlay_hit) {
+    copy_v3_v3(normal, tw.overlay_normal);
+  }
+  else {
+    /* Facing the hand. */
+    negate_v3_v3(normal, tw.view_mat[2]);
+  }
+  Vector<float3> points;
+  wm_xr_tool_window_circle_points(tw.overlay_location, normal, tw.brush_radius_draw, points);
+  const float color[4] = {1.0f, 1.0f, 1.0f, 0.8f};
+  wm_xr_tool_window_lines_draw(points, true, color);
+}
+
+void wm_xr_tool_window_draw(const bContext *C, const wmXrSessionState *state)
+{
+  const wmXrToolWindowState &tw = state->tool_window;
+  if (!tw.win || state->tools.mode != XR_TOOL_MODE_BLENDER) {
+    return;
+  }
+  const wmWindowManager *wm = CTX_wm_manager(C);
+  if (!wm_xr_tool_window_is_valid(wm, tw.win)) {
+    return;
+  }
+  ScrArea *area;
+  ARegion *region;
+  View3D *v3d;
+  if (!wm_xr_tool_window_view_get(tw.win, &area, &region, &v3d)) {
+    return;
+  }
+
+  /* Draw with the context of the tool window, the matrices of the VR view are set already. */
+  bContext *C_tool = const_cast<bContext *>(C);
+  const XrToolWindowContextPrev prev = wm_xr_tool_window_context_set(
+      C_tool, tw.win, area, region);
+
+  /* Operator drawing in 3D (knife cuts, ruler, ...). */
+  ED_region_draw_cb_draw(C_tool, region, REGION_DRAW_POST_VIEW);
+  /* Gizmos of the active tool (transform, extrude, spin, ...). They are sized for the tool view,
+   * which is at the controller: so they appear at a size relative to the distance from the hand.
+   */
+  if (region->runtime->gizmo_map && (v3d->gizmo_flag & V3D_GIZMO_HIDE) == 0) {
+    WM_gizmomap_draw(region->runtime->gizmo_map, C_tool, WM_GIZMOMAP_DRAWSTEP_3D);
+  }
+
+  wm_xr_tool_window_context_restore(C_tool, prev);
+
+  /* 2D overlays of the view (box, lasso, circle select, brush circle), on top of the scene. */
+  const GPUDepthTest depth_test_prev = GPU_depth_test_get();
+  GPU_depth_test(GPU_DEPTH_NONE);
+  GPU_blend(GPU_BLEND_ALPHA);
+  wm_xr_tool_window_gestures_draw(tw, tw.win, v3d, region);
+  wm_xr_tool_window_brush_draw(tw);
+  GPU_blend(GPU_BLEND_NONE);
+  GPU_depth_test(depth_test_prev);
+}
+
+/** \} */
+
+}  // namespace blender

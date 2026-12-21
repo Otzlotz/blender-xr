@@ -12,6 +12,7 @@
 #include "DNA_object_types.h"
 #include "DNA_scene_types.h"
 
+#include "BLI_math_vector.hh"
 #include "BLI_math_vector_c.hh"
 #include "BLI_string.hh"
 #include "BLI_utildefines.hh"
@@ -507,6 +508,57 @@ static wmOperatorStatus transform_modal(bContext *C, wmOperator *op, const wmEve
   }
 
   return exit_code;
+}
+
+/** The transform data of \a op if it is a running transform (or a macro running one). */
+static TransInfo *transform_modal_get(const wmOperator *op)
+{
+  if (op && op->opm) {
+    /* Macro (e.g. extrude and move): its running step. */
+    op = op->opm;
+  }
+  if (!op || !op->type || op->type->modal != transform_modal || !op->customdata) {
+    return nullptr;
+  }
+  TransInfo *t = static_cast<TransInfo *>(op->customdata);
+  if (ELEM(t->state, TRANS_CONFIRM, TRANS_CANCEL)) {
+    return nullptr;
+  }
+  return t;
+}
+
+bool modal_mouse_input_get(const wmOperator *op, ModalMouseInput &r_input)
+{
+  const TransInfo *t = transform_modal_get(op);
+  if (!t) {
+    return false;
+  }
+  r_input.mode = t->mode;
+  r_input.center = t->mouse.center;
+  r_input.factor = t->mouse.factor;
+  return true;
+}
+
+bool modal_mouse_input_start_set(const wmOperator *op, const float2 &mval)
+{
+  TransInfo *t = transform_modal_get(op);
+  if (!t) {
+    return false;
+  }
+  MouseInput *mi = &t->mouse;
+  if (t->mode == TFM_ROTATION) {
+    /* The angle continues from the new position (no rotation is measured around the center
+     * point itself, so a rotation started there would never begin). */
+    mi->angle_data.mval_prev = double2(mval);
+    return true;
+  }
+  mi->imval = mval;
+  mi->factor = math::distance(mi->center, mval);
+  if (mi->factor == 0.0f) {
+    mi->factor = 1.0f;
+  }
+  transform_input_virtual_mval_reset(t);
+  return true;
 }
 
 static void transform_cancel(bContext *C, wmOperator *op)
