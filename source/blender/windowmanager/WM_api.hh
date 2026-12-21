@@ -2435,6 +2435,14 @@ bool WM_region_use_viewport(ScrArea *area, ARegion *region);
 bool WM_platform_associate_set(bool do_register, bool all_users, char **r_error_msg);
 
 #ifdef WITH_XR_OPENXR
+/* `wm_xr_brush.cc` */
+
+/**
+ * Where a VR controller holds the running brush stroke in the 3D view \a region (world space), for
+ * brushes that move the surface with the hand. \return False if \a region isn't used in VR.
+ */
+bool WM_xr_brush_point_get(const ARegion *region, float r_point[3]);
+
 /* `wm_xr_session.cc` */
 
 /**

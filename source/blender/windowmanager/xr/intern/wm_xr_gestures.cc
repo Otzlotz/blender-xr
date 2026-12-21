@@ -324,8 +324,7 @@ void wm_xr_gestures_update(const wmWindowManager *wm, wmXrSessionState *state)
     }
   }
 
-  wmWindow *win = (state->tools.mode == XR_TOOL_MODE_BLENDER) ? wm_xr_tool_window_get(wm, state) :
-                                                                nullptr;
+  wmWindow *win = wm_xr_tool_window_in_use(state) ? wm_xr_tool_window_get(wm, state) : nullptr;
   ed::transform::ModalMouseInput input;
   bool modal_running = false;
   const bool transform_running = win && wm_xr_gestures_transform_get(win, input, modal_running);
