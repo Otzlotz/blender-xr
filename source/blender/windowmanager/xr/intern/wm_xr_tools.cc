@@ -14,8 +14,9 @@
  * - #WM_OT_xr_transform_grab: grab the selection with the controller and move/rotate it, with both
  *   hands also scale it. Based on `xr-dev` (commit 5370da566e), extended with a precision mode
  *   (virtual Shift, the movement is damped), axis constraints and snapping to increments or
- *   vertices (virtual Ctrl or the snap toggle of the radial menu, see `wm_xr_snap.cc`). In pose
- *   mode it moves the selected bones, connected bones turn towards the hand.
+ *   geometry with the snap settings of the scene (virtual Ctrl inverts them, the radial menu
+ *   changes them, see `wm_xr_snap.cc`). In pose mode it moves the selected bones, connected bones
+ * turn towards the hand.
  * - #WM_OT_xr_ui_command: runs commands of VR-only buttons that need a context (undo, save, add
  *   objects, ...), queued by the radial and wrist menus (see `wm_xr_ui_panel.cc`).
  *
@@ -31,6 +32,7 @@
 
 #include <optional>
 
+#include "BLI_bounds.hh"
 #include "BLI_kdopbvh.hh"
 #include "BLI_listbase.hh"
 #include "BLI_math_base.hh"
@@ -201,6 +203,10 @@ void wm_xr_tools_update(bContext *C, wmXrSessionState *state)
   const Object *obact = CTX_data_active_object(C);
   tools.active_is_armature = obact && obact->type == OB_ARMATURE;
   tools.hand_tools_supported = wm_xr_tools_mode_supported(C);
+  if (const Scene *scene = CTX_data_scene(C)) {
+    tools.snap = (scene->toolsettings->snap_flag & SCE_SNAP) != 0;
+    tools.snap_mode = scene->toolsettings->snap_mode;
+  }
 
   const int ctx_mode = CTX_data_mode_enum(C);
   const wmWindow *win = CTX_wm_window(C);
@@ -684,7 +690,7 @@ struct XrTransformData {
   /** Controller location at the start of the handle grab. */
   float handle_loc_start[3];
 
-  /* Vertex snapping (#XR_SNAP_TARGET_VERTEX), collected when first needed. */
+  /* Geometry snapping (see `wm_xr_snap.cc`), collected when first needed. */
   bool snap_init = false;
   wmXrSnapTargets *snap_targets = nullptr;
   /** Moved points: in the space of their item (object, bone), world space in edit mode. */
@@ -693,8 +699,9 @@ struct XrTransformData {
   Vector<int> snap_source_items;
 
   /* What the controller vibrated for, to notice when the selection snaps to something else. */
-  /** Snapped to a vertex, at this location. */
+  /** Snapped to geometry of this type (#eSnapMode), at this location. */
   bool haptic_snapped = false;
+  int haptic_snap_type = 0;
   float3 haptic_target;
   /** Incremental snapping: matrix of the first item. */
   std::optional<float4x4> haptic_increment;
@@ -1129,10 +1136,10 @@ static void wm_xr_transform_handle_delta(wmOperator *op,
   }
 }
 
-/** Upper limit of moved points tested for vertex snapping (per update). */
+/** Upper limit of moved points tested for geometry snapping (per update). */
 static constexpr int tools_snap_sources_max = 4096;
 
-/** Collect the moved points and the vertices to snap to, at the first use in a grab. */
+/** Collect the moved points and the objects to snap to, at the first use in a grab. */
 static void wm_xr_transform_snap_init(bContext *C, XrTransformData *data)
 {
   data->snap_init = true;
@@ -1186,59 +1193,119 @@ static void wm_xr_transform_snap_init(bContext *C, XrTransformData *data)
 }
 
 /**
- * Vertex snapping: the offset (world space) that moves the moved point closest to a vertex onto
- * it, for the items at \a ends. \return False if no vertex is close enough.
+ * The points that may snap, for the items at \a ends: all moved points, or one point following
+ * the "Snap Base" setting of the scene.
  */
-static bool wm_xr_transform_snap_vertex(bContext *C,
-                                        wmXrSessionState *state,
-                                        XrTransformData *data,
-                                        Span<float4x4> ends,
-                                        float r_offset[3])
+static Vector<float3> wm_xr_transform_snap_points(bContext *C,
+                                                  const XrTransformData *data,
+                                                  const Span<float4x4> ends)
+{
+  Vector<float3> points;
+  const eSnapSourceOP source = CTX_data_scene(C)->toolsettings->snap_target;
+  if (source == SCE_SNAP_SOURCE_CLOSEST) {
+    points.resize(data->snap_sources.size());
+    for (const int i : points.index_range()) {
+      const int item = data->snap_source_items[i];
+      points[i] = data->obedit ? math::transform_point(ends[0], data->vert_start[item]) :
+                                 math::transform_point(ends[item], data->snap_sources[i]);
+    }
+    return points;
+  }
+
+  if (data->obedit) {
+    for (const float3 &co : data->vert_start) {
+      points.append(math::transform_point(ends[0], co));
+    }
+  }
+  else {
+    const Object *obact = CTX_data_active_object(C);
+    const bPoseChannel *pchan_active = CTX_data_active_pose_bone(C);
+    for (const int i : ends.index_range()) {
+      if (!data->pchans.is_empty() && data->pchan_connected[i]) {
+        continue;
+      }
+      const float3 co = ends[i].location();
+      if (source == SCE_SNAP_SOURCE_ACTIVE &&
+          (data->pchans.is_empty() ? data->objects[i] == obact : data->pchans[i] == pchan_active))
+      {
+        return {co};
+      }
+      points.append(co);
+    }
+  }
+  if (points.is_empty()) {
+    return points;
+  }
+  if (source == SCE_SNAP_SOURCE_CENTER) {
+    return {bounds::min_max(points.as_span())->center()};
+  }
+  /* Median, also when nothing active is moved. */
+  float3 center(0.0f);
+  for (const float3 &co : points) {
+    center += co;
+  }
+  return {center / float(points.size())};
+}
+
+/**
+ * Geometry snapping: the offset (world space) that moves the moved point closest to an element in
+ * \a mode onto it, for the items at \a ends. \return False if nothing is close enough.
+ */
+static bool wm_xr_transform_snap_geometry(bContext *C,
+                                          wmXrSessionState *state,
+                                          XrTransformData *data,
+                                          const eSnapMode mode,
+                                          Span<float4x4> ends,
+                                          float r_offset[3])
 {
   if (!data->snap_init) {
     wm_xr_transform_snap_init(C, data);
   }
-  Vector<float3> points(data->snap_sources.size());
-  for (int i = 0; i < points.size(); i++) {
-    const int item = data->snap_source_items[i];
-    points[i] = data->obedit ? math::transform_point(ends[0], data->vert_start[item]) :
-                               math::transform_point(ends[item], data->snap_sources[i]);
-  }
+  const Vector<float3> points = wm_xr_transform_snap_points(C, data, ends);
   int source;
   float target[3];
-  if (!wm_xr_snap_targets_find(data->snap_targets,
-                               points,
-                               wm_xr_snap_radius(CTX_wm_manager(C), state),
-                               &source,
-                               target))
-  {
+  const eSnapMode type = wm_xr_snap_targets_find(C,
+                                                 data->snap_targets,
+                                                 mode,
+                                                 points,
+                                                 wm_xr_snap_radius(CTX_wm_manager(C), state),
+                                                 &source,
+                                                 target);
+  if (type == SCE_SNAP_TO_NONE) {
     return false;
   }
   sub_v3_v3v3(r_offset, target, points[source]);
   copy_v3_v3(state->tools.snap_point_source, points[source]);
   copy_v3_v3(state->tools.snap_point_target, target);
+  state->tools.snap_point_type = type;
   return true;
 }
 
-/** Vibrate when the selection snaps to another vertex or to the next increment. */
+/** Vibrate when the selection snaps to something else or to the next increment. */
 static void wm_xr_transform_snap_haptic(bContext *C,
                                         const wmXrSessionState *state,
                                         XrTransformData *data,
                                         const wmXrActionData *actiondata,
                                         const Span<float4x4> ends,
-                                        const bool snapped_vertex,
-                                        const bool snap_increment)
+                                        const bool snapped_geometry,
+                                        const bool snapped_increment)
 {
   bool changed = false;
-  if (snapped_vertex) {
+  if (snapped_geometry) {
     const float3 target(state->tools.snap_point_target);
-    const float epsilon = 1e-4f * max_ff(state->viewer_scale, 1e-4f);
-    changed = !data->haptic_snapped || math::distance(target, data->haptic_target) > epsilon;
+    const int type = state->tools.snap_point_type;
+    changed = !data->haptic_snapped || type != data->haptic_snap_type;
+    /* On edges and faces the target slides along with the hand. */
+    if (!ELEM(type, SCE_SNAP_TO_EDGE, SCE_SNAP_TO_FACE)) {
+      const float epsilon = 1e-4f * max_ff(state->viewer_scale, 1e-4f);
+      changed |= math::distance(target, data->haptic_target) > epsilon;
+    }
     data->haptic_target = target;
+    data->haptic_snap_type = type;
   }
-  data->haptic_snapped = snapped_vertex;
+  data->haptic_snapped = snapped_geometry;
 
-  if (snap_increment && !ends.is_empty()) {
+  if (snapped_increment && !ends.is_empty()) {
     changed |= data->haptic_increment &&
                !math::is_equal(*data->haptic_increment, ends[0], 1e-4f);
     data->haptic_increment = ends[0];
@@ -1256,38 +1323,42 @@ static void wm_xr_transform_snap_haptic(bContext *C,
   }
 }
 
-static void wm_xr_transform_apply(bContext *C,
-                                  wmOperator *op,
-                                  XrTransformData *data,
-                                  const wmXrActionData *actiondata)
+/**
+ * World space matrices of the moved items for the pose of the controllers, with the axis
+ * constraints and optionally snapped to increments.
+ * \param r_axis_mask, r_axes: Axes the geometry snapping offset is limited to.
+ * \param r_can_snap_location: False when the location doesn't change (rotate and scale handles).
+ */
+static void wm_xr_transform_ends_calc(bContext *C,
+                                      wmOperator *op,
+                                      const wmXrSessionState *state,
+                                      XrTransformData *data,
+                                      const wmXrActionData *actiondata,
+                                      const bool snap_increment,
+                                      MutableSpan<float4x4> r_ends,
+                                      int &r_axis_mask,
+                                      float r_axes[3][3],
+                                      bool &r_can_snap_location)
 {
-  wmXrSessionState *state = wm_xr_tools_state_get(C);
   const int modifier = state ? wm_xr_tools_modifier_get(state) : 0;
-  const bool snap = (state ? state->tools.snap : false) != ((modifier & KM_CTRL) != 0);
-  /* Vertex snapping moves only (no rotation or scale increments). */
-  bool snap_vertex = snap && state && state->tools.snap_target == XR_SNAP_TARGET_VERTEX;
-  const bool snap_increment = snap && !snap_vertex;
-
-  const int items_num = wm_xr_transform_items_num(data);
-  Vector<float4x4> ends(items_num);
-  /* Axes the vertex snapping offset is limited to. */
-  int axis_mask = 0;
-  float axes[3][3];
-  unit_m3(axes);
+  const int items_num = r_ends.size();
+  r_axis_mask = 0;
+  unit_m3(r_axes);
+  r_can_snap_location = true;
 
   if (data->handle != -1) {
     float delta[4][4];
     wm_xr_transform_handle_delta(
         op, data, actiondata, snap_increment, (modifier & KM_SHIFT) != 0, delta);
     for (int i = 0; i < items_num; i++) {
-      ends[i] = float4x4(delta) * wm_xr_transform_item_start(data, i);
+      r_ends[i] = float4x4(delta) * wm_xr_transform_item_start(data, i);
     }
     if (data->handle / 3 == XR_HANDLE_MOVE) {
-      axis_mask = 1;
-      copy_v3_v3(axes[0], data->handle_axis);
+      r_axis_mask = 1;
+      copy_v3_v3(r_axes[0], data->handle_axis);
     }
     else {
-      snap_vertex = false;
+      r_can_snap_location = false;
     }
   }
   else {
@@ -1342,9 +1413,9 @@ static void wm_xr_transform_apply(bContext *C,
       float start_inv[4][4], vert_delta[4][4];
       invert_m4_m4(start_inv, start);
       mul_m4_m4m4(vert_delta, end_constrained, start_inv);
-      ends[0] = float4x4(vert_delta);
+      r_ends[0] = float4x4(vert_delta);
       if (settings.local) {
-        copy_m3_m3(axes, basis);
+        copy_m3_m3(r_axes, basis);
       }
     }
     else {
@@ -1374,39 +1445,76 @@ static void wm_xr_transform_apply(bContext *C,
         }
         copy_m3_m4(basis, start.ptr());
         wm_xr_transform_constrain(settings, start.ptr(), end, basis, end_constrained);
-        ends[i] = float4x4(end_constrained);
+        r_ends[i] = float4x4(end_constrained);
         if (i == 0 && settings.local) {
-          copy_m3_m3(axes, basis);
+          copy_m3_m3(r_axes, basis);
         }
       }
     }
-    axis_mask = settings.axes;
+    r_axis_mask = settings.axes;
   }
+}
+
+static void wm_xr_transform_apply(bContext *C,
+                                  wmOperator *op,
+                                  XrTransformData *data,
+                                  const wmXrActionData *actiondata)
+{
+  wmXrSessionState *state = wm_xr_tools_state_get(C);
+  const int modifier = state ? wm_xr_tools_modifier_get(state) : 0;
+  /* The snap settings of the scene, shared with the desktop transform. */
+  const ToolSettings *ts = CTX_data_scene(C)->toolsettings;
+  const bool snap = ((ts->snap_flag & SCE_SNAP) != 0) != ((modifier & KM_CTRL) != 0);
+  const eSnapMode snap_mode = snap ? ts->snap_mode : SCE_SNAP_TO_NONE;
+  const bool snap_increment = (snap_mode & (SCE_SNAP_TO_INCREMENT | SCE_SNAP_TO_GRID)) != 0;
+  /* Geometry snapping moves only. */
+  const bool snap_geometry = state && wm_xr_snap_mode_is_geometry(snap_mode) &&
+                             (ts->snap_transform_mode_flag & SCE_SNAP_TRANSFORM_MODE_TRANSLATE);
+
+  Vector<float4x4> ends(wm_xr_transform_items_num(data));
+  int axis_mask;
+  float axes[3][3];
+  bool can_snap_location;
+  wm_xr_transform_ends_calc(C,
+                            op,
+                            state,
+                            data,
+                            actiondata,
+                            snap_increment && !snap_geometry,
+                            ends,
+                            axis_mask,
+                            axes,
+                            can_snap_location);
 
   bool snapped = false;
-  if (snap_vertex && items_num > 0) {
-    float offset[3];
-    if (wm_xr_transform_snap_vertex(C, state, data, ends, offset)) {
-      if (axis_mask) {
-        /* Only along the constraint axes. */
-        normalize_m3(axes);
-        float limited[3] = {0.0f, 0.0f, 0.0f};
-        for (int i = 0; i < 3; i++) {
-          if (axis_mask & (1 << i)) {
-            madd_v3_v3fl(limited, axes[i], dot_v3v3(offset, axes[i]));
-          }
+  float offset[3];
+  if (snap_geometry && can_snap_location && !ends.is_empty() &&
+      wm_xr_transform_snap_geometry(C, state, data, snap_mode, ends, offset))
+  {
+    if (axis_mask) {
+      /* Only along the constraint axes. */
+      normalize_m3(axes);
+      float limited[3] = {0.0f, 0.0f, 0.0f};
+      for (int i = 0; i < 3; i++) {
+        if (axis_mask & (1 << i)) {
+          madd_v3_v3fl(limited, axes[i], dot_v3v3(offset, axes[i]));
         }
-        copy_v3_v3(offset, limited);
       }
-      for (float4x4 &end : ends) {
-        end.location() += float3(offset);
-      }
-      snapped = true;
+      copy_v3_v3(offset, limited);
     }
+    for (float4x4 &end : ends) {
+      end.location() += float3(offset);
+    }
+    snapped = true;
+  }
+  else if (snap_geometry && snap_increment) {
+    /* Both enabled and no geometry in reach: increments. */
+    wm_xr_transform_ends_calc(
+        C, op, state, data, actiondata, true, ends, axis_mask, axes, can_snap_location);
   }
   if (state) {
     state->tools.snap_point_visible = snapped;
-    wm_xr_transform_snap_haptic(C, state, data, actiondata, ends, snapped, snap_increment);
+    wm_xr_transform_snap_haptic(C, state, data, actiondata, ends, snapped, snap_increment && !snapped);
   }
   wm_xr_transform_write(C, data, ends);
 }
@@ -1772,6 +1880,28 @@ void wm_xr_tools_command_event_ensure(wmXrSessionState *state, wmWindow *win)
   tools.command_event_added = true;
 }
 
+void wm_xr_tools_snap_settings_change(const eSnapMode mode,
+                                      const bool extend,
+                                      bool &r_snap,
+                                      eSnapMode &r_snap_mode)
+{
+  if (mode == SCE_SNAP_TO_NONE) {
+    r_snap = false;
+    return;
+  }
+  /* When snapping was off, extending starts with only the new element. */
+  const eSnapMode mode_new = !(extend && r_snap)  ? mode :
+                             (r_snap_mode & mode) ? (r_snap_mode & ~mode) :
+                                                    (r_snap_mode | mode);
+  if (mode_new == SCE_SNAP_TO_NONE) {
+    /* The last element was removed, the setting must not be empty. */
+    r_snap = false;
+    return;
+  }
+  r_snap = true;
+  r_snap_mode = mode_new;
+}
+
 /** Call an operator by name with properties set by \a set_props. */
 static void wm_xr_tools_operator_call(bContext *C,
                                       const char *idname,
@@ -1997,7 +2127,18 @@ static void wm_xr_tools_command_exec(bContext *C,
       }
       break;
     default:
-      if (command >= XR_UI_COMMAND_BRUSH_SET_FIRST) {
+      if (command >= XR_UI_COMMAND_SNAP_SET_FIRST) {
+        const bool extend = command >= XR_UI_COMMAND_SNAP_EXTEND_FIRST;
+        const eSnapMode mode = eSnapMode(
+            command - (extend ? XR_UI_COMMAND_SNAP_EXTEND_FIRST : XR_UI_COMMAND_SNAP_SET_FIRST));
+        ToolSettings *ts = CTX_data_scene(C)->toolsettings;
+        bool snap = (ts->snap_flag & SCE_SNAP) != 0;
+        wm_xr_tools_snap_settings_change(mode, extend, snap, ts->snap_mode);
+        SET_FLAG_FROM_TEST(ts->snap_flag, snap, SCE_SNAP);
+        /* Also redraws the header of the 3D viewports. */
+        WM_event_add_notifier(C, NC_SCENE | ND_TOOLSETTINGS, nullptr);
+      }
+      else if (command >= XR_UI_COMMAND_BRUSH_SET_FIRST) {
         /* Same as clicking the brush in the asset shelf of the VR Tool View. */
         char identifier[256];
         if (wm_xr_brush_list_identifier(
@@ -2010,10 +2151,9 @@ static void wm_xr_tools_command_exec(bContext *C,
             });
           });
         }
-        break;
       }
-      if (command >= XR_UI_COMMAND_TOOL_SET_FIRST &&
-          command < XR_UI_COMMAND_TOOL_SET_FIRST + int(ARRAY_SIZE(xr_toolbar_tools)))
+      else if (command >= XR_UI_COMMAND_TOOL_SET_FIRST &&
+               command < XR_UI_COMMAND_TOOL_SET_FIRST + int(ARRAY_SIZE(xr_toolbar_tools)))
       {
         /* Same as clicking the tool in the toolbar of the VR Tool View. */
         const char *idname = xr_toolbar_tools[command - XR_UI_COMMAND_TOOL_SET_FIRST].idname;

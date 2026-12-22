@@ -125,6 +125,10 @@ struct wmXrSceneCache {
   const Object *selection_object = nullptr;
   double3 selection_sum;
   int selection_num = 0;
+  /** Their extent (world space) along these axes. */
+  float3x3 selection_axes;
+  float3 selection_min;
+  float3 selection_max;
 };
 
 /** The closest hit of a ray, \a fn sets the hit if an element is hit closer than it. */
@@ -619,18 +623,26 @@ BMFace *wm_xr_scene_edit_mesh_ray_cast(bContext *C,
 int wm_xr_scene_edit_mesh_selection_center(bContext *C,
                                            wmXrSessionState *state,
                                            Object *obedit,
-                                           float r_center[3])
+                                           const float axes[3][3],
+                                           float r_center[3],
+                                           float r_extent_min[3],
+                                           float r_extent_max[3])
 {
   wmXrSceneCache *cache = wm_xr_scene_cache_ensure(C, state);
   BMesh *bm = BKE_editmesh_from_object(obedit)->bm;
   if (!cache || bm->totvertsel == 0) {
     return 0;
   }
-  if (cache->selection_object != obedit) {
+  const float3x3 axes_mat(axes);
+  if (cache->selection_object != obedit || cache->selection_axes != axes_mat) {
     struct Sum {
       double3 co = double3(0.0);
       int num = 0;
+      float3 min = float3(FLT_MAX);
+      float3 max = float3(-FLT_MAX);
     };
+    /* From object space to distances along the axes. */
+    const float4x4 to_axes = float4x4(math::transpose(axes_mat)) * obedit->object_to_world();
     BM_mesh_elem_table_ensure(bm, BM_VERT);
     const Sum sum = threading::parallel_reduce(
         IndexRange(bm->totvert),
@@ -640,21 +652,31 @@ int wm_xr_scene_edit_mesh_selection_center(bContext *C,
           for (const int i : range) {
             const BMVert *v = BM_vert_at_index(bm, i);
             if (BM_elem_flag_test(v, BM_ELEM_SELECT) && !BM_elem_flag_test(v, BM_ELEM_HIDDEN)) {
-              sum.co += double3(float3(v->co));
+              const float3 co(v->co);
+              sum.co += double3(co);
               sum.num++;
+              math::min_max(math::transform_point(to_axes, co), sum.min, sum.max);
             }
           }
           return sum;
         },
-        [](const Sum &a, const Sum &b) { return Sum{a.co + b.co, a.num + b.num}; });
+        [](const Sum &a, const Sum &b) {
+          return Sum{
+              a.co + b.co, a.num + b.num, math::min(a.min, b.min), math::max(a.max, b.max)};
+        });
     cache->selection_object = obedit;
     cache->selection_sum = sum.co;
     cache->selection_num = sum.num;
+    cache->selection_axes = axes_mat;
+    cache->selection_min = sum.min;
+    cache->selection_max = sum.max;
   }
   if (cache->selection_num > 0) {
     copy_v3_v3(r_center,
                math::transform_point(obedit->object_to_world(),
                                      float3(cache->selection_sum / double(cache->selection_num))));
+    copy_v3_v3(r_extent_min, cache->selection_min);
+    copy_v3_v3(r_extent_max, cache->selection_max);
   }
   return cache->selection_num;
 }

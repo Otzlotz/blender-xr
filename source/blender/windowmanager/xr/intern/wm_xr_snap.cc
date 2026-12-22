@@ -5,28 +5,42 @@
 /** \file
  * \ingroup wm
  *
- * \name Window-Manager XR Vertex Snapping (experimental)
+ * \name Window-Manager XR Geometry Snapping (experimental)
  *
- * Snapping of the VR transform tools to vertices (#XR_SNAP_TARGET_VERTEX): while grabbing, the
- * moved point (vertex, object origin or bone head) closest to a vertex of the other geometry jumps
- * onto it once they are within a few centimeters (real space). The targets are collected once at
- * the start of a grab into a KD-tree, so each update only searches it.
+ * Snapping of the VR transform tools to vertices, edges and faces, following the snap settings of
+ * the scene (#ToolSettings::snap_mode, #ToolSettings::snap_flag): while grabbing, the moved point
+ * (vertex, object origin or bone head) closest to the other geometry jumps onto it once they are
+ * within a few centimeters (real space).
+ *
+ * The snapping of the desktop transform (`ED_transform_snap_object_context.hh`) finds vertices and
+ * edges by their distance in pixels to the cursor of a region. In VR there is no such region and
+ * the hand moves in 3D, so the distance in space is used instead, with the same BVH-trees that
+ * are cached on the evaluated meshes.
  */
 
+#include <algorithm>
 #include <memory>
+#include <optional>
 
-#include "BLI_kdtree_new.hh"
+#include "BLI_array.hh"
+#include "BLI_bounds.hh"
+#include "BLI_index_mask.hh"
 #include "BLI_listbase.hh"
 #include "BLI_math_matrix.hh"
+#include "BLI_math_matrix_c.hh"
 #include "BLI_math_vector.hh"
 #include "BLI_math_vector_c.hh"
 #include "BLI_set.hh"
 #include "BLI_vector.hh"
 
+#include "BKE_bvh.hh"
 #include "BKE_context.hh"
 #include "BKE_editmesh.hh"
 #include "BKE_layer.hh"
+#include "BKE_lib_id.hh"
+#include "BKE_mesh.h"
 #include "BKE_mesh.hh"
+#include "BKE_mesh_wrapper.hh"
 #include "BKE_object.hh"
 
 #include "DEG_depsgraph.hh"
@@ -51,17 +65,60 @@ namespace blender {
 
 /** Snap distance in real meters. */
 static constexpr float snap_radius = 0.04f;
-/** Upper limit of target vertices (memory and build time at the start of a grab). */
-static constexpr int snap_targets_max = 2000000;
+
+/* The kinds of elements, in the order they are preferred when several are enabled: faces are
+ * always at least as close as their edges, and edges as their vertices. */
+static constexpr eSnapMode snap_mode_points = SCE_SNAP_TO_VERTEX | SCE_SNAP_TO_EDGE_MIDPOINT |
+                                              SCE_SNAP_TO_FACE_MIDPOINT | SCE_SNAP_TO_ORIGIN;
+static constexpr eSnapMode snap_mode_edges = SCE_SNAP_TO_EDGE | SCE_SNAP_TO_EDGE_PERPENDICULAR;
+static constexpr eSnapMode snap_mode_faces = SCE_SNAP_TO_FACE | SCE_SNAP_INDIVIDUAL_NEAREST |
+                                             SCE_SNAP_INDIVIDUAL_PROJECT;
+
+/** Centers of edges or faces: they are not cached on the mesh. */
+struct XrSnapCenters {
+  /** The mesh the centers were computed for (it changes when the object is evaluated again). */
+  const Mesh *mesh = nullptr;
+  Array<float3> positions;
+  bke::bvh::Tree tree;
+};
+
+struct XrSnapObject {
+  /** Original object, its evaluated mesh is looked up on every use (it may change). */
+  const Object *ob = nullptr;
+
+  /* The mesh in edit mode: a copy of its state at the start of the grab, with trees that leave out
+   * the moved (selected) and hidden elements. */
+  Mesh *edit_mesh = nullptr;
+  IndexMaskMemory edit_memory;
+  IndexMask edit_edges;
+  IndexMask edit_faces;
+  std::optional<bke::bvh::Tree> edit_tree_verts;
+  std::optional<bke::bvh::Tree> edit_tree_edges;
+  std::optional<bke::bvh::Tree> edit_tree_faces;
+
+  XrSnapCenters edge_centers;
+  XrSnapCenters face_centers;
+
+  ~XrSnapObject()
+  {
+    if (edit_mesh) {
+      BKE_id_free(nullptr, edit_mesh);
+    }
+  }
+};
 
 struct wmXrSnapTargets {
-  Vector<float3> points;
-  std::unique_ptr<KDTree<float3>> tree;
+  Vector<std::unique_ptr<XrSnapObject>> objects;
 };
 
 float wm_xr_snap_radius(const wmWindowManager *wm, const wmXrSessionState *state)
 {
   return snap_radius * wm_xr_direct_scale(wm, state);
+}
+
+bool wm_xr_snap_mode_is_geometry(const eSnapMode mode)
+{
+  return (mode & (snap_mode_points | snap_mode_edges | snap_mode_faces)) != 0;
 }
 
 /** Is \a ob or one of its parents in \a exclude (children move with their parents)? */
@@ -75,6 +132,72 @@ static bool wm_xr_snap_object_excluded(const Object *ob, const Set<const Object 
   return false;
 }
 
+/** The target options of the snap settings, like `snap_object_is_snappable()`. */
+static bool wm_xr_snap_base_allowed(const Base &base, const Base *base_act, const eSnapFlag flag)
+{
+  if ((flag & SCE_SNAP_TO_ONLY_SELECTABLE) && !(base.flag & BASE_SELECTABLE)) {
+    return false;
+  }
+  if (!base_act || base_act->object->mode == OB_MODE_OBJECT) {
+    return true;
+  }
+  if (&base == base_act) {
+    return !(flag & SCE_SNAP_NOT_TO_ACTIVE);
+  }
+  return (flag & ((base.object->mode == OB_MODE_EDIT) ? SCE_SNAP_TO_INCLUDE_EDITED :
+                                                        SCE_SNAP_TO_INCLUDE_NONEDITED)) != 0;
+}
+
+/** Copy the mesh in edit mode, only its elements without selected vertices are targets. */
+static void wm_xr_snap_edit_mesh_init(XrSnapObject &target, BMesh *bm)
+{
+  Mesh *mesh = BKE_mesh_from_bmesh_for_eval_nomain(
+      bm, nullptr, id_cast<const Mesh *>(target.ob->data));
+  target.edit_mesh = mesh;
+
+  Array<bool> verts_allowed(mesh->verts_num);
+  Array<bool> edges_allowed(mesh->edges_num);
+  Array<bool> faces_allowed(mesh->faces_num);
+  auto vert_allowed = [](const BMVert *v) {
+    return !BM_elem_flag_test(v, BM_ELEM_SELECT) && !BM_elem_flag_test(v, BM_ELEM_HIDDEN);
+  };
+  BMIter iter;
+  int i;
+  BMVert *v;
+  BM_ITER_MESH_INDEX (v, &iter, bm, BM_VERTS_OF_MESH, i) {
+    verts_allowed[i] = vert_allowed(v);
+  }
+  BMEdge *e;
+  BM_ITER_MESH_INDEX (e, &iter, bm, BM_EDGES_OF_MESH, i) {
+    edges_allowed[i] = !BM_elem_flag_test(e, BM_ELEM_HIDDEN) && vert_allowed(e->v1) &&
+                       vert_allowed(e->v2);
+  }
+  BMFace *f;
+  BM_ITER_MESH_INDEX (f, &iter, bm, BM_FACES_OF_MESH, i) {
+    bool allowed = !BM_elem_flag_test(f, BM_ELEM_HIDDEN);
+    BMIter viter;
+    BM_ITER_ELEM (v, &viter, f, BM_VERTS_OF_FACE) {
+      allowed &= vert_allowed(v);
+    }
+    faces_allowed[i] = allowed;
+  }
+
+  IndexMaskMemory &memory = target.edit_memory;
+  const IndexMask verts = IndexMask::from_bools(verts_allowed, memory);
+  target.edit_edges = IndexMask::from_bools(edges_allowed, memory);
+  target.edit_faces = IndexMask::from_bools(faces_allowed, memory);
+  if (!verts.is_empty()) {
+    target.edit_tree_verts = bke::bvh::Tree::from_points(mesh->vert_positions(), verts);
+  }
+  if (!target.edit_edges.is_empty()) {
+    target.edit_tree_edges = bke::bvh::Tree::from_edges(
+        mesh->vert_positions(), mesh->edges(), target.edit_edges);
+  }
+  if (!target.edit_faces.is_empty()) {
+    target.edit_tree_faces = bke::bvh::Tree::from_tris(*mesh, target.edit_faces, true);
+  }
+}
+
 wmXrSnapTargets *wm_xr_snap_targets_create(bContext *C, Span<const Object *> exclude)
 {
   Main *bmain = CTX_data_main(C);
@@ -84,7 +207,6 @@ wmXrSnapTargets *wm_xr_snap_targets_create(bContext *C, Span<const Object *> exc
   if (!bmain || !scene || !view_layer) {
     return nullptr;
   }
-  Depsgraph *depsgraph = CTX_data_ensure_evaluated_depsgraph(C);
   Object *obedit = CTX_data_edit_object(C);
 
   Set<const Object *> exclude_set;
@@ -94,52 +216,24 @@ wmXrSnapTargets *wm_xr_snap_targets_create(bContext *C, Span<const Object *> exc
 
   wmXrSnapTargets *targets = MEM_new<wmXrSnapTargets>(__func__);
   BKE_view_layer_synced_ensure(*bmain, scene, view_layer);
+  const Base *base_act = BKE_view_layer_active_base_get(view_layer);
   for (Base &base : *BKE_view_layer_object_bases_get(view_layer)) {
-    if (targets->points.size() >= snap_targets_max) {
-      break;
-    }
-    if (!BKE_base_is_visible(v3d, &base)) {
+    if (!BKE_base_is_visible(v3d, &base) ||
+        !wm_xr_snap_base_allowed(base, base_act, scene->toolsettings->snap_flag) ||
+        wm_xr_snap_object_excluded(base.object, exclude_set))
+    {
       continue;
     }
-    const Object *ob = base.object;
-    if (wm_xr_snap_object_excluded(ob, exclude_set)) {
-      continue;
-    }
-    const float4x4 &obmat = ob->object_to_world();
-
-    /* The mesh in edit mode: its unselected vertices (the selected ones move). */
-    if (ob == obedit && ob->type == OB_MESH) {
-      if (EditMesh *em = BKE_editmesh_from_object(obedit)) {
-        BMIter iter;
-        BMVert *v;
-        BM_ITER_MESH (v, &iter, em->bm, BM_VERTS_OF_MESH) {
-          if (!BM_elem_flag_test(v, BM_ELEM_SELECT) && !BM_elem_flag_test(v, BM_ELEM_HIDDEN)) {
-            targets->points.append(math::transform_point(obmat, float3(v->co)));
-          }
-        }
+    std::unique_ptr<XrSnapObject> target = std::make_unique<XrSnapObject>();
+    target->ob = base.object;
+    if (base.object == obedit && obedit->type == OB_MESH) {
+      EditMesh *em = BKE_editmesh_from_object(obedit);
+      if (!em) {
+        continue;
       }
-      continue;
+      wm_xr_snap_edit_mesh_init(*target, em->bm);
     }
-
-    const Object *ob_eval = DEG_get_evaluated(depsgraph, ob);
-    const Mesh *mesh = ob_eval ? BKE_object_get_evaluated_mesh(ob_eval) : nullptr;
-    if (mesh && mesh->verts_num > 0) {
-      const float4x4 &obmat_eval = ob_eval->object_to_world();
-      const Span<float3> positions = mesh->vert_positions();
-      const int64_t len = std::min<int64_t>(positions.size(),
-                                            snap_targets_max - targets->points.size());
-      for (const int64_t i : IndexRange(len)) {
-        targets->points.append(math::transform_point(obmat_eval, positions[i]));
-      }
-    }
-    else {
-      /* Empties, lights, cameras, ...: their origin. */
-      targets->points.append(obmat.location());
-    }
-  }
-
-  if (!targets->points.is_empty()) {
-    targets->tree = std::make_unique<KDTree<float3>>(targets->points.as_span());
+    targets->objects.append(std::move(target));
   }
   return targets;
 }
@@ -149,33 +243,199 @@ void wm_xr_snap_targets_free(wmXrSnapTargets *targets)
   MEM_delete(targets);
 }
 
-bool wm_xr_snap_targets_find(const wmXrSnapTargets *targets,
-                             Span<float3> sources,
-                             const float radius,
-                             int *r_source,
-                             float r_target[3])
+/** Tree of the edge or face centers of \a mesh, null if there are none. */
+static const bke::bvh::Tree *wm_xr_snap_centers_ensure(XrSnapObject &target,
+                                                       const Mesh &mesh,
+                                                       const bool use_faces)
 {
-  if (!targets || !targets->tree) {
-    return false;
-  }
-  float best_dist_sq = radius * radius;
-  int best_source = -1;
-  int best_target = -1;
-  for (const int i : sources.index_range()) {
-    float dist_sq;
-    const int index = targets->tree->find_nearest(sources[i], best_dist_sq, &dist_sq);
-    if (index != -1 && dist_sq < best_dist_sq) {
-      best_dist_sq = dist_sq;
-      best_source = i;
-      best_target = index;
+  XrSnapCenters &centers = use_faces ? target.face_centers : target.edge_centers;
+  if (centers.mesh != &mesh) {
+    centers.mesh = &mesh;
+    const Span<float3> positions = mesh.vert_positions();
+    if (use_faces) {
+      const OffsetIndices<int> faces = mesh.faces();
+      const Span<int> corner_verts = mesh.corner_verts();
+      centers.positions.reinitialize(faces.size());
+      for (const int i : faces.index_range()) {
+        centers.positions[i] = bke::mesh::face_center_calc(positions,
+                                                           corner_verts.slice(faces[i]));
+      }
+    }
+    else {
+      const Span<int2> edges = mesh.edges();
+      centers.positions.reinitialize(edges.size());
+      for (const int i : edges.index_range()) {
+        centers.positions[i] = math::midpoint(positions[edges[i][0]], positions[edges[i][1]]);
+      }
+    }
+    const IndexMask mask = !target.edit_mesh ? IndexMask(centers.positions.size()) :
+                           use_faces         ? target.edit_faces :
+                                               target.edit_edges;
+    centers.tree = mask.is_empty() ? bke::bvh::Tree() :
+                                     bke::bvh::Tree::from_points(centers.positions, mask);
+    if (mask.is_empty()) {
+      centers.positions = {};
     }
   }
-  if (best_source == -1) {
-    return false;
+  return centers.positions.is_empty() ? nullptr : &centers.tree;
+}
+
+/** The trees to search for the elements in \a mode. */
+static Vector<const bke::bvh::Tree *, 4> wm_xr_snap_trees_get(XrSnapObject &target,
+                                                              const Mesh &mesh,
+                                                              const eSnapMode mode)
+{
+  Vector<const bke::bvh::Tree *, 4> trees;
+  const bool is_edit = target.edit_mesh != nullptr;
+  auto add_edit = [&](const std::optional<bke::bvh::Tree> &tree) {
+    if (tree) {
+      trees.append(&*tree);
+    }
+  };
+  if ((mode & SCE_SNAP_TO_VERTEX) && mesh.verts_num > 0) {
+    is_edit ? add_edit(target.edit_tree_verts) : trees.append(&mesh.bvh_verts());
   }
-  *r_source = best_source;
-  copy_v3_v3(r_target, targets->points[best_target]);
-  return true;
+  if ((mode & snap_mode_edges) && mesh.edges_num > 0) {
+    is_edit ? add_edit(target.edit_tree_edges) : trees.append(&mesh.bvh_edges());
+  }
+  if ((mode & snap_mode_faces) && mesh.faces_num > 0) {
+    is_edit ? add_edit(target.edit_tree_faces) : trees.append(&mesh.bvh_tris());
+  }
+  for (const bool use_faces : {false, true}) {
+    if (mode & (use_faces ? SCE_SNAP_TO_FACE_MIDPOINT : SCE_SNAP_TO_EDGE_MIDPOINT)) {
+      if (const bke::bvh::Tree *tree = wm_xr_snap_centers_ensure(target, mesh, use_faces)) {
+        trees.append(tree);
+      }
+    }
+  }
+  return trees;
+}
+
+/** The closest pair so far. */
+struct XrSnapBest {
+  float dist;
+  int source = -1;
+  float3 target;
+
+  void test(const int source_index, const float3 &source_co, const float3 &target_co)
+  {
+    const float d = math::distance(source_co, target_co);
+    if (d < dist) {
+      dist = d;
+      source = source_index;
+      target = target_co;
+    }
+  }
+};
+
+/** Search one object for the elements in \a mode. */
+static void wm_xr_snap_object_find(const Depsgraph *depsgraph,
+                                   XrSnapObject &target,
+                                   const eSnapMode mode,
+                                   const Span<float3> sources,
+                                   const Bounds<float3> &sources_bounds,
+                                   XrSnapBest &best)
+{
+  const Mesh *mesh = target.edit_mesh;
+  const Object *ob = target.ob;
+  if (!mesh) {
+    ob = DEG_get_evaluated(depsgraph, target.ob);
+    if (Mesh *mesh_eval = ob ? BKE_object_get_evaluated_mesh(ob) : nullptr) {
+      /* Meshes of other objects in edit mode. */
+      BKE_mesh_wrapper_ensure_mdata(mesh_eval);
+      mesh = mesh_eval;
+    }
+    if (!ob) {
+      return;
+    }
+  }
+  const float4x4 &obmat = ob->object_to_world();
+
+  const bool has_geometry = mesh && mesh->verts_num > 0;
+  /* Empties, lights, cameras, ... have only their origin. */
+  if ((mode & SCE_SNAP_TO_ORIGIN) || (!has_geometry && (mode & SCE_SNAP_TO_VERTEX))) {
+    for (const int i : sources.index_range()) {
+      best.test(i, sources[i], obmat.location());
+    }
+  }
+  if (!has_geometry) {
+    return;
+  }
+
+  /* Skip objects that are out of reach. */
+  const std::optional<Bounds<float3>> bounds = mesh->bounds_min_max();
+  if (!bounds) {
+    return;
+  }
+  const Bounds<float3> bounds_world = bounds::transform_bounds(obmat, *bounds);
+  for (int axis = 0; axis < 3; axis++) {
+    if (bounds_world.min[axis] > sources_bounds.max[axis] + best.dist ||
+        bounds_world.max[axis] < sources_bounds.min[axis] - best.dist)
+    {
+      return;
+    }
+  }
+
+  /* The trees are in object space. Like for the nearest face snapping of the desktop, the closest
+   * element is searched there, which is only approximate for non-uniformly scaled objects. */
+  float size[3];
+  mat4_to_size(size, obmat.ptr());
+  const float scale_min = std::min({size[0], size[1], size[2]});
+  bool invertible;
+  const float4x4 imat = math::invert(obmat, invertible);
+  if (!invertible || scale_min < 1e-8f) {
+    return;
+  }
+
+  const Vector<const bke::bvh::Tree *, 4> trees = wm_xr_snap_trees_get(target, *mesh, mode);
+  for (const int i : sources.index_range()) {
+    const float3 co = math::transform_point(imat, sources[i]);
+    const float radius = best.dist / scale_min;
+    if (math::distance_squared(co, math::clamp(co, bounds->min, bounds->max)) >= radius * radius) {
+      continue;
+    }
+    for (const bke::bvh::Tree *tree : trees) {
+      if (const std::optional<bke::bvh::ClosestPointResult> result = tree->closest_point(co,
+                                                                                         radius))
+      {
+        best.test(i, sources[i], math::transform_point(obmat, result->position));
+      }
+    }
+  }
+}
+
+eSnapMode wm_xr_snap_targets_find(bContext *C,
+                                  wmXrSnapTargets *targets,
+                                  const eSnapMode mode,
+                                  Span<float3> sources,
+                                  const float radius,
+                                  int *r_source,
+                                  float r_target[3])
+{
+  if (!targets || sources.is_empty()) {
+    return SCE_SNAP_TO_NONE;
+  }
+  const Depsgraph *depsgraph = CTX_data_ensure_evaluated_depsgraph(C);
+  const Bounds<float3> sources_bounds = *bounds::min_max(sources);
+
+  for (const eSnapMode kind : {snap_mode_points, snap_mode_edges, snap_mode_faces}) {
+    const eSnapMode kind_mode = mode & kind;
+    if (kind_mode == SCE_SNAP_TO_NONE) {
+      continue;
+    }
+    XrSnapBest best{radius};
+    for (std::unique_ptr<XrSnapObject> &target : targets->objects) {
+      wm_xr_snap_object_find(depsgraph, *target, kind_mode, sources, sources_bounds, best);
+    }
+    if (best.source != -1) {
+      *r_source = best.source;
+      copy_v3_v3(r_target, best.target);
+      return (kind == snap_mode_points) ? SCE_SNAP_TO_POINT :
+             (kind == snap_mode_edges)  ? SCE_SNAP_TO_EDGE :
+                                          SCE_SNAP_TO_FACE;
+    }
+  }
+  return SCE_SNAP_TO_NONE;
 }
 
 }  // namespace blender
