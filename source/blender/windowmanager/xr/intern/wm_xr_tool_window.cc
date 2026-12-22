@@ -33,7 +33,6 @@
  * so its image in VR follows the hand.
  */
 
-#include "BLI_kdopbvh.hh"
 #include "BLI_listbase.hh"
 #include "BLI_math_constants.hh"
 #include "BLI_math_matrix_c.hh"
@@ -65,7 +64,6 @@
 
 #include "ED_screen.hh"
 #include "ED_space_api.hh"
-#include "ED_transform_snap_object_context.hh"
 #include "ED_view3d.hh"
 
 #include "GPU_immediate.hh"
@@ -258,7 +256,7 @@ static void wm_xr_tool_window_view_set(const wmWindowManager *wm,
  * \param r_location, r_normal: The surface hit (world space), only set if true is returned.
  */
 static bool wm_xr_tool_window_ray_cast(bContext *C,
-                                       const wmXrSessionState *state,
+                                       wmXrSessionState *state,
                                        const float origin[3],
                                        const float direction[3],
                                        float *r_depth,
@@ -266,29 +264,18 @@ static bool wm_xr_tool_window_ray_cast(bContext *C,
                                        float r_normal[3])
 {
   *r_depth = tool_window_default_depth * max_ff(state->viewer_scale, 1e-4f);
-  Depsgraph *depsgraph = CTX_data_depsgraph_pointer(C);
-  if (!depsgraph) {
-    return false;
-  }
   float dir[3];
   copy_v3_v3(dir, direction);
   if (normalize_v3(dir) < 1e-6f) {
     return false;
   }
 
-  ed::transform::SnapObjectContext *sctx = ed::transform::snap_object_context_create();
-  ed::transform::SnapObjectParams params{};
-  params.snap_target_select = SCE_SNAP_TARGET_ALL;
-  /* Also hit the edited mesh (as it is drawn). */
-  params.edit_mode_type = ed::transform::SNAP_GEOM_EDIT;
-  float ray_dist = BVH_RAYCAST_DIST_MAX;
-  const bool hit = ed::transform::snap_object_project_ray(
-      sctx, depsgraph, nullptr, &params, origin, dir, &ray_dist, r_location, r_normal);
-  ed::transform::snap_object_context_destroy(sctx);
-  if (hit) {
-    *r_depth = ray_dist;
+  float dist;
+  if (!wm_xr_scene_ray_cast(C, state, origin, dir, false, &dist, r_location, r_normal)) {
+    return false;
   }
-  return hit;
+  *r_depth = dist;
+  return true;
 }
 
 /** Point at \a depth along the aim ray of \a aim_mat. */
