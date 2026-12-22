@@ -382,7 +382,8 @@ static void wm_xr_controller_aim_draw(const XrSessionSettings *settings, wmXrSes
         case XR_UI_RAY_TARGET_HANDLE:
           return wmXrUiPanelState::handle_color;
         default:
-          return color;
+          /* The next trigger press teleports. */
+          return state->tools.teleport_next ? wmXrUiPanelState::handle_color : color;
       }
     };
     const float scale = settings->clip_end;
