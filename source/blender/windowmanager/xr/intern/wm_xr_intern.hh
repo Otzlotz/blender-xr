@@ -8,6 +8,8 @@
 
 #pragma once
 
+#include <optional>
+
 #include "CLG_log.h"
 
 #include "GHOST_IContext.hh"
@@ -28,9 +30,11 @@ namespace blender {
 
 struct bContext;
 struct ARegion;
+struct Brush;
 struct Camera;
 struct GPUOffScreen;
 struct Object;
+struct Paint;
 struct wmWindow;
 struct wmWindowManager;
 struct wmXrActionSet;
@@ -334,6 +338,8 @@ enum eXrUiCommand {
   XR_UI_COMMAND_MODE_POSE,
   /** Activate a tool of the toolbar: the index into the VR tool list is added to this. */
   XR_UI_COMMAND_TOOL_SET_FIRST = 1000,
+  /** Activate a brush: the index into the VR brush list is added to this. */
+  XR_UI_COMMAND_BRUSH_SET_FIRST = 2000,
 };
 
 /** Maximum number of queued commands of the VR UI, see #wmXrToolsState. */
@@ -470,6 +476,11 @@ struct wmXrToolsState {
 
   /** Tool held by the left and right hand (#eXrHandTool). */
   int hand_tool[2];
+  /**
+   * Sculpt and paint modes: the left hand holds the brush and the right hand smooths (default: the
+   * other way around).
+   */
+  bool brush_left_hand;
   /** Radius of the selection brush in real meters. */
   float brush_radius;
   wmXrDirectHandles handles;
@@ -489,6 +500,57 @@ struct wmXrToolsState {
  * The VR Tool View: a window with a 3D viewport whose view follows the controller ray, it receives
  * the mouse and key events for Blender's own tools (see `wm_xr_tool_window.cc`).
  */
+/** What the thumbstick of the brush hand does, chosen when it is pushed (`wm_xr_brush.cc`). */
+enum eXrBrushStick {
+  XR_BRUSH_STICK_CENTER = 0,
+  /** Pushed while pointing at the surface: size (up/down) or strength (left/right). */
+  XR_BRUSH_STICK_SIZE,
+  XR_BRUSH_STICK_STRENGTH,
+  /** Pushed while pointing elsewhere: flies as usual. */
+  XR_BRUSH_STICK_FLY,
+};
+
+/** Brushes in sculpt and paint modes, see `wm_xr_brush.cc`. */
+struct wmXrBrushState {
+  /** The active tool is a brush (updated by the tool window), and its name. */
+  bool tool_is_brush;
+  char name[64];
+  /**
+   * Strokes with the brush can be continued from another view, see
+   * #wm_xr_brush_stroke_leaves_view.
+   */
+  bool can_continue_stroke;
+
+  /**
+   * Trigger press that starts a stroke on the next update, after the view was moved to the
+   * controller \a press_path (empty if none).
+   */
+  char press_path[64];
+  int press_modifier;
+  float press_pressure;
+  double press_time;
+  /** The trigger was let go already: only a single dab. */
+  bool press_released;
+
+  /** Controller that holds B/Y to invert the brush, empty if none. A tap opens the settings. */
+  char invert_path[64];
+  double invert_time;
+  bool invert_used;
+
+  /** #eXrBrushStick. */
+  int stick;
+  double stick_time;
+  /** Show the strength in the brush circle until this time (seconds). */
+  double strength_draw_until;
+  float strength;
+
+  /** Aim direction (world space) of the hand when the view was set. */
+  float view_dir[3];
+  /** Where the hand holds the running stroke (world space). */
+  bool has_point;
+  float point[3];
+};
+
 struct wmXrToolWindowState {
   /** The window, null if not open. May be closed at any time. */
   wmWindow *win;
@@ -573,6 +635,8 @@ struct wmXrToolWindowState {
    * is no longer used in VR. 0 if the size was not changed.
    */
   int brush_size_orig;
+
+  wmXrBrushState brush;
 
   /** The view moved since the window was last redrawn. */
   bool redraw_pending;
@@ -1209,6 +1273,69 @@ bool wm_xr_tool_window_cursor_get(const wmXrSessionState *state,
                                   int r_xy[2]);
 /** Draw 3D overlays (gizmos, operator drawing) of the tool window in VR. */
 void wm_xr_tool_window_draw(const bContext *C, const wmXrSessionState *state);
+
+/* `wm_xr_brush.cc` */
+
+/** The object is in sculpt, vertex, weight or texture paint mode: the hands hold brushes. */
+bool wm_xr_brush_mode(const wmXrSessionState *state);
+/** Controller whose ray moves the cursor, null if the active tool is not a brush. */
+const char *wm_xr_brush_pointer_path(const wmXrSessionState *state);
+/**
+ * Trigger and B/Y while pointing into the scene in brush modes.
+ * \return True if the button was handled (a stroke starts with the next update of the window).
+ */
+bool wm_xr_brush_mouse_button(wmXrSessionState *state,
+                              const wmXrController &controller,
+                              int type,
+                              short val);
+/**
+ * Take the press of \a controller waiting for the view. \return True if a stroke starts now.
+ * \param r_released: The trigger was let go already, set if a press was waiting.
+ */
+bool wm_xr_brush_press_take(wmXrSessionState *state,
+                            const wmXrController &controller,
+                            bool *r_released);
+/**
+ * Find the surface the brush of \a controller acts on, by pointing or touching. When the hand
+ * touches (or is slightly inside) the surface, \a r_depth is zero or negative.
+ *
+ * \param r_view_mat: Where to place the view of the tool window: on the ray, but never so close to
+ * the surface that the brush doesn't fit into the view.
+ * \param r_clip_start: Nothing in front of the hand may block the brush.
+ * \return nullopt if the surface can't be determined, otherwise if it was hit.
+ */
+std::optional<bool> wm_xr_brush_ray_cast(bContext *C,
+                                         const wmXrSessionState *state,
+                                         const float aim_mat[4][4],
+                                         float *r_depth,
+                                         float r_location[3],
+                                         float r_normal[3],
+                                         float r_view_mat[4][4],
+                                         float *r_clip_start);
+/** Size and strength with the thumbstick. \return Factor to change the size by. */
+float wm_xr_brush_stick_update(wmXrSessionState *state,
+                               const wmXrController &controller,
+                               Paint *paint,
+                               Brush *brush);
+/** Whether a stroke with the brush can be split into several ones without a visible difference. */
+bool wm_xr_brush_can_continue_stroke(const Brush &brush, int ctx_mode);
+/** While a stroke runs: whether the hand left the (frozen) view, so the stroke has to continue
+ * from a new view. */
+bool wm_xr_brush_stroke_leaves_view(const wmXrSessionState *state,
+                                    const wmXrController &controller,
+                                    const ARegion *region,
+                                    const int xy[2]);
+/** The thumbstick changes the brush instead of flying. */
+bool wm_xr_brush_action_is_blocked(const wmXrSessionState *state,
+                                   const wmXrAction *action,
+                                   const wmXrController *controller);
+
+/** Brushes offered in the radial menu for an object mode. \return The number of brushes. */
+int wm_xr_brush_list_count(int ctx_mode);
+/** \return Index into the list of all brushes (for #XR_UI_COMMAND_BRUSH_SET_FIRST), or -1. */
+int wm_xr_brush_list_get(int ctx_mode, int index, const char **r_name);
+/** Asset identifier in the essentials library. \return False if \a brush is out of range. */
+bool wm_xr_brush_list_identifier(int brush, char *r_identifier, size_t identifier_maxncpy);
 
 /* `wm_xr_gestures.cc` */
 

@@ -4022,6 +4022,12 @@ static void brush_delta_update(const Depsgraph &depsgraph,
   /* Compute 3d coordinate at same z from original location + mval. */
   mul_v3_m4v3(loc, ob.object_to_world().ptr(), cache->orig_grab_location);
   ED_view3d_win_to_3d(cache->vc->v3d, cache->vc->region, loc, mval, grab_location);
+#ifdef WITH_XR_OPENXR
+  /* Brushes that move the surface follow a VR controller in depth as well. */
+  if (need_delta_from_anchored_origin(brush) || brush_type == SCULPT_BRUSH_TYPE_SNAKE_HOOK) {
+    WM_xr_brush_point_get(cache->vc->region, grab_location);
+  }
+#endif
 
   /* Compute delta to move verts by. */
   if (!stroke_is_first_brush_step_of_symmetry_pass(*ss.cache)) {
@@ -4412,6 +4418,59 @@ std::optional<ActiveElementInfo> active_element_info_get(ViewContext &vc, const 
       break;
   }
   return info;
+}
+
+std::optional<bool> brush_surface_ray_cast(const Depsgraph &depsgraph,
+                                           Object &ob,
+                                           const float3 &ray_start,
+                                           const float3 &ray_direction,
+                                           float &r_distance,
+                                           float3 &r_normal)
+{
+  SculptSession *ss = ob.runtime->sculpt_session;
+  bke::pbvh::Tree *pbvh = ss ? bke::object::pbvh_get(ob) : nullptr;
+  if (!pbvh) {
+    return std::nullopt;
+  }
+
+  const float4x4 &world_to_object = ob.world_to_object();
+  const float3 start = math::transform_point(world_to_object, ray_start);
+  const float3 normal = math::normalize(math::transform_direction(world_to_object, ray_direction));
+
+  RaycastData srd{};
+  srd.object = &ob;
+  srd.ray_start = start;
+  srd.ray_normal = normal;
+  srd.depth = std::numeric_limits<float>::max();
+  if (pbvh->type() == bke::pbvh::Type::Mesh) {
+    const Mesh &mesh = *id_cast<const Mesh *>(ob.data);
+    srd.vert_positions = bke::pbvh::vert_positions_eval(depsgraph, ob);
+    srd.faces = mesh.faces();
+    srd.corner_verts = mesh.corner_verts();
+    srd.corner_tris = mesh.corner_tris();
+    const bke::AttributeAccessor attributes = mesh.attributes();
+    srd.hide_poly = *attributes.lookup<bool>(".hide_poly", bke::AttrDomain::Face);
+  }
+  else if (pbvh->type() == bke::pbvh::Type::Grids) {
+    srd.subdiv_ccg = ss->subdiv_ccg;
+  }
+  vert_random_access_ensure(ob);
+  isect_ray_tri_watertight_v3_precalc(&srd.isect_precalc, normal);
+  bke::pbvh::raycast(
+      *pbvh,
+      [&](bke::pbvh::Node &node, float *tmin) { sculpt_raycast_cb(node, srd, tmin); },
+      start,
+      normal,
+      false);
+  if (!srd.hit) {
+    return false;
+  }
+
+  const float3 location = math::transform_point(ob.object_to_world(), start + normal * srd.depth);
+  r_distance = math::distance(ray_start, location);
+  r_normal = math::normalize(
+      math::transform_direction(math::transpose(world_to_object), srd.face_normal));
+  return true;
 }
 
 std::optional<CursorGeometryInfo> cursor_geometry_info_update(bContext *C,

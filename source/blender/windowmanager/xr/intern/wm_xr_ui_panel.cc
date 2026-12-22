@@ -1279,6 +1279,8 @@ enum eXrUiRadialMenu {
   XR_UI_RADIAL_MENU_MODES,
   /** Tools for the other hand (opened with the left hand). */
   XR_UI_RADIAL_MENU_HAND_TOOLS,
+  /** Brushes in sculpt and paint modes (opened with the left hand). */
+  XR_UI_RADIAL_MENU_BRUSHES,
 };
 
 /** Button IDs of the radial and wrist menus that are not an #eXrUiCommand. */
@@ -1298,6 +1300,13 @@ enum eXrUiMenuItem {
   XR_UI_MENU_ITEM_SUBMENU_HAND_TOOLS,
   /** Use the tools in the hands again instead of the active Blender tool. */
   XR_UI_MENU_ITEM_USE_HAND_TOOLS,
+  XR_UI_MENU_ITEM_SUBMENU_BRUSHES,
+  /** Settings panel of the brush (context menu of the tool window). */
+  XR_UI_MENU_ITEM_BRUSH_SETTINGS,
+  /** Take the color or weight under the brush. */
+  XR_UI_MENU_ITEM_BRUSH_SAMPLE,
+  /** Which hand holds the brush. */
+  XR_UI_MENU_ITEM_BRUSH_HAND,
   /** Hand tool (#eXrHandTool) for the other hand: the tool is added to this. */
   XR_UI_MENU_ITEM_HAND_TOOL = 180,
   /** Constraint axes: the bit mask is added to this. */
@@ -1306,6 +1315,8 @@ enum eXrUiMenuItem {
   XR_UI_MENU_ITEM_KEY = 300,
   /** Toolbar tool: the index into the mode's tool list is added to this. */
   XR_UI_MENU_ITEM_TOOL = 400,
+  /** Brush: the index into the mode's brush list is added to this. */
+  XR_UI_MENU_ITEM_BRUSH = 500,
 };
 
 /**
@@ -1361,6 +1372,8 @@ static constexpr int radial_shortcuts_pages = int(ARRAY_SIZE(radial_shortcuts)) 
 
 /** Tools per page of the "Tools" radial menu (plus "Mode...", "More..." and "Back"). */
 static constexpr int radial_tools_per_page = 6;
+/** Brushes per page of the "Brushes" radial menu. */
+static constexpr int radial_brushes_per_page = 6;
 
 /** Modes of the "Mode" radial menu. */
 static const struct {
@@ -1382,6 +1395,26 @@ static int wm_xr_ui_radial_tools_pages(const wmXrSessionState *state)
 {
   const int count = wm_xr_tools_toolbar_count(state->tools.ctx_mode);
   return max_ii(1, (count + radial_tools_per_page - 1) / radial_tools_per_page);
+}
+
+static int wm_xr_ui_radial_brushes_pages(const wmXrSessionState *state)
+{
+  const int count = wm_xr_brush_list_count(state->tools.ctx_mode);
+  return max_ii(1, (count + radial_brushes_per_page - 1) / radial_brushes_per_page);
+}
+
+/** Whether the active tool of the toolbar is in use, and not the tools in the hands. */
+static bool wm_xr_ui_blender_tool_in_use(const wmXrToolsState &tools)
+{
+  return tools.use_blender_tool || !tools.hand_tools_supported;
+}
+
+/** Radial menu with the tools for the current mode. */
+static int wm_xr_ui_radial_menu_tools_get(const wmXrSessionState *state)
+{
+  return wm_xr_brush_mode(state)                    ? XR_UI_RADIAL_MENU_BRUSHES :
+         wm_xr_ui_blender_tool_in_use(state->tools) ? XR_UI_RADIAL_MENU_TOOLS :
+                                                      XR_UI_RADIAL_MENU_HAND_TOOLS;
 }
 
 /** Identifier of the active tool of the VR Tool View (shares the workspace), null if unknown. */
@@ -1410,12 +1443,6 @@ static const char *wm_xr_ui_active_tool_idname(const wmXrSessionState *state)
 static const char *wm_xr_ui_teleport_label(const wmXrToolsState &tools)
 {
   return tools.teleport_next ? "Cancel Teleport" : "Teleport";
-}
-
-/** Whether the active tool of the toolbar is in use, and not the tools in the hands. */
-static bool wm_xr_ui_blender_tool_in_use(const wmXrToolsState &tools)
-{
-  return tools.use_blender_tool || !tools.hand_tools_supported;
 }
 
 /** Distance of the radial menu in front of the controller and its size. */
@@ -1477,7 +1504,10 @@ static void wm_xr_ui_radial_build(wmXrSessionState *state)
     case XR_UI_RADIAL_MENU_ROOT:
       STRNCPY(radial.title, "VR Tools");
       add(XR_UI_MENU_ITEM_SUBMENU_ADD, "Add...");
-      if (tools.hand_tools_supported) {
+      if (wm_xr_brush_mode(state)) {
+        add(XR_UI_MENU_ITEM_SUBMENU_BRUSHES, "Brushes...");
+      }
+      else if (tools.hand_tools_supported) {
         add(XR_UI_MENU_ITEM_SUBMENU_HAND_TOOLS, "Hand Tools...");
       }
       else {
@@ -1609,6 +1639,37 @@ static void wm_xr_ui_radial_build(wmXrSessionState *state)
           wm_xr_ui_blender_tool_in_use(tools));
       break;
     }
+    case XR_UI_RADIAL_MENU_BRUSHES: {
+      const wmXrBrushState &brush = state->tool_window.brush;
+      const int pages = wm_xr_ui_radial_brushes_pages(state);
+      const int page = ui.radial_page % pages;
+      if (pages > 1) {
+        SNPRINTF(radial.title, "Brushes %d/%d", page + 1, pages);
+      }
+      else {
+        STRNCPY(radial.title, "Brushes");
+      }
+      for (int i = 0; i < radial_brushes_per_page; i++) {
+        const int index = page * radial_brushes_per_page + i;
+        const char *name;
+        if (wm_xr_brush_list_get(tools.ctx_mode, index, &name) == -1) {
+          break;
+        }
+        add(XR_UI_MENU_ITEM_BRUSH + index, name, brush.tool_is_brush && STREQ(brush.name, name));
+      }
+      if (pages > 1) {
+        add(XR_UI_MENU_ITEM_MORE, "More...");
+      }
+      add(XR_UI_MENU_ITEM_BRUSH_SETTINGS, "Settings");
+      if (tools.ctx_mode != CTX_MODE_SCULPT) {
+        add(XR_UI_MENU_ITEM_BRUSH_SAMPLE,
+            (tools.ctx_mode == CTX_MODE_PAINT_WEIGHT) ? "Pick Weight" : "Pick Color");
+      }
+      add(XR_UI_MENU_ITEM_BRUSH_HAND, tools.brush_left_hand ? "Hand: Left" : "Hand: Right");
+      add(XR_UI_MENU_ITEM_SUBMENU_MODES, "Mode...");
+      add(XR_UI_MENU_ITEM_SUBMENU_TOOLS, "Tools...");
+      break;
+    }
   }
   wm_xr_ui_surface_radial_layout(radial);
 }
@@ -1633,9 +1694,9 @@ static void wm_xr_ui_radial_open(wmXrSessionState *state, const wmXrController &
 {
   wmXrUiPanelState &ui = state->ui_panel;
   /* Left hand: tools of the toolbar, right hand: everything else (both reach all menus). */
-  ui.radial_menu = !STREQ(controller.subaction_path, "/user/hand/left") ? XR_UI_RADIAL_MENU_ROOT :
-                   wm_xr_ui_blender_tool_in_use(state->tools) ? XR_UI_RADIAL_MENU_TOOLS :
-                                                                XR_UI_RADIAL_MENU_HAND_TOOLS;
+  ui.radial_menu = !STREQ(controller.subaction_path, "/user/hand/left") ?
+                       XR_UI_RADIAL_MENU_ROOT :
+                       wm_xr_ui_radial_menu_tools_get(state);
   ui.radial_page = 0;
   ui.radial_stick_button = -1;
   wm_xr_ui_radial_build(state);
@@ -1672,6 +1733,14 @@ static bool wm_xr_ui_menu_item_exec(wmXrSessionState *state,
       mul_v3_m4v3(location, nav_mat, location_base);
     }
     wm_xr_tools_command_add(state, id, location_base ? location : nullptr);
+    return false;
+  }
+  if (id >= XR_UI_MENU_ITEM_BRUSH) {
+    const char *name;
+    const int brush = wm_xr_brush_list_get(tools.ctx_mode, id - XR_UI_MENU_ITEM_BRUSH, &name);
+    if (brush != -1) {
+      wm_xr_tools_command_add(state, XR_UI_COMMAND_BRUSH_SET_FIRST + brush, nullptr);
+    }
     return false;
   }
   if (id >= XR_UI_MENU_ITEM_TOOL) {
@@ -1713,17 +1782,19 @@ static bool wm_xr_ui_menu_item_exec(wmXrSessionState *state,
       ui.radial_menu = XR_UI_RADIAL_MENU_CONSTRAINT;
       return true;
     case XR_UI_MENU_ITEM_BACK:
-      ui.radial_menu = (ui.radial_menu != XR_UI_RADIAL_MENU_MODES) ? XR_UI_RADIAL_MENU_ROOT :
-                       wm_xr_ui_blender_tool_in_use(tools)         ? XR_UI_RADIAL_MENU_TOOLS :
-                                                                     XR_UI_RADIAL_MENU_HAND_TOOLS;
+      ui.radial_menu = (ui.radial_menu != XR_UI_RADIAL_MENU_MODES) ?
+                           XR_UI_RADIAL_MENU_ROOT :
+                           wm_xr_ui_radial_menu_tools_get(state);
       ui.radial_page = 0;
       return true;
     case XR_UI_MENU_ITEM_MORE:
-      ui.radial_page = (ui.radial_page + 1) %
-                       ((ui.radial_menu == XR_UI_RADIAL_MENU_KEYS)  ? radial_shortcuts_pages :
-                        (ui.radial_menu == XR_UI_RADIAL_MENU_TOOLS) ? wm_xr_ui_radial_tools_pages(
-                                                                          state) :
-                                                                      2);
+      ui.radial_page = (ui.radial_page + 1) % ((ui.radial_menu == XR_UI_RADIAL_MENU_KEYS) ?
+                                                   radial_shortcuts_pages :
+                                               (ui.radial_menu == XR_UI_RADIAL_MENU_TOOLS) ?
+                                                   wm_xr_ui_radial_tools_pages(state) :
+                                               (ui.radial_menu == XR_UI_RADIAL_MENU_BRUSHES) ?
+                                                   wm_xr_ui_radial_brushes_pages(state) :
+                                                   2);
       return true;
     case XR_UI_MENU_ITEM_SUBMENU_TOOLS:
       ui.radial_menu = XR_UI_RADIAL_MENU_TOOLS;
@@ -1740,6 +1811,19 @@ static bool wm_xr_ui_menu_item_exec(wmXrSessionState *state,
     case XR_UI_MENU_ITEM_USE_HAND_TOOLS:
       tools.use_blender_tool = false;
       return false;
+    case XR_UI_MENU_ITEM_SUBMENU_BRUSHES:
+      ui.radial_menu = XR_UI_RADIAL_MENU_BRUSHES;
+      ui.radial_page = 0;
+      return true;
+    case XR_UI_MENU_ITEM_BRUSH_SETTINGS:
+      wm_xr_tool_window_key_send(state, RIGHTMOUSE, 0);
+      return false;
+    case XR_UI_MENU_ITEM_BRUSH_SAMPLE:
+      wm_xr_tool_window_key_send(state, EVT_XKEY, KM_SHIFT);
+      return false;
+    case XR_UI_MENU_ITEM_BRUSH_HAND:
+      state->tools.brush_left_hand = !state->tools.brush_left_hand;
+      return true;
     case XR_UI_MENU_ITEM_SUBMENU_KEYS:
       ui.radial_menu = XR_UI_RADIAL_MENU_KEYS;
       ui.radial_page = 0;
@@ -1792,6 +1876,7 @@ static bool wm_xr_ui_menu_item_exec(wmXrSessionState *state,
     case XR_UI_MENU_ITEM_KEY:
     case XR_UI_MENU_ITEM_TOOL:
     case XR_UI_MENU_ITEM_HAND_TOOL:
+    case XR_UI_MENU_ITEM_BRUSH:
       /* Handled above. */
       break;
   }

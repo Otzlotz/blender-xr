@@ -264,7 +264,9 @@ bool wm_xr_tools_action_is_allowed(const wmXrSessionState *state,
   const wmXrToolsState &tools = state->tools;
   const wmXrToolWindowState &tw = state->tool_window;
 
-  if (wm_xr_gestures_action_is_blocked(state, action)) {
+  if (wm_xr_gestures_action_is_blocked(state, action) ||
+      wm_xr_brush_action_is_blocked(state, action, controller))
+  {
     return false;
   }
   if (STREQ(idname, ot_idname_teleport)) {
@@ -1801,6 +1803,29 @@ static void wm_xr_tools_add_object(bContext *C,
   });
 }
 
+/** Call \a fn with the 3D viewport of the VR Tool View as context (if it is open). */
+static void wm_xr_tools_tool_window_call(bContext *C, FunctionRef<void()> fn)
+{
+  wmXrSessionState *state = wm_xr_tools_state_get(C);
+  wmWindow *tool_win = state ? wm_xr_tool_window_get(CTX_wm_manager(C), state) : nullptr;
+  bScreen *screen = tool_win ? WM_window_get_active_screen(tool_win) : nullptr;
+  ScrArea *area = screen ? screen->areabase.first() : nullptr;
+  if (!area || area->spacetype != SPACE_VIEW3D) {
+    fn();
+    return;
+  }
+  wmWindow *win_prev = CTX_wm_window(C);
+  ScrArea *area_prev = CTX_wm_area(C);
+  ARegion *region_prev = CTX_wm_region(C);
+  CTX_wm_window_set(C, tool_win);
+  CTX_wm_area_set(C, area);
+  CTX_wm_region_set(C, BKE_area_find_region_type(area, RGN_TYPE_WINDOW));
+  fn();
+  CTX_wm_window_set(C, win_prev);
+  CTX_wm_area_set(C, area_prev);
+  CTX_wm_region_set(C, region_prev);
+}
+
 static void wm_xr_tools_command_exec(bContext *C,
                                      wmOperator *op,
                                      const int command,
@@ -1972,30 +1997,27 @@ static void wm_xr_tools_command_exec(bContext *C,
       }
       break;
     default:
+      if (command >= XR_UI_COMMAND_BRUSH_SET_FIRST) {
+        /* Same as clicking the brush in the asset shelf of the VR Tool View. */
+        char identifier[256];
+        if (wm_xr_brush_list_identifier(
+                command - XR_UI_COMMAND_BRUSH_SET_FIRST, identifier, sizeof(identifier)))
+        {
+          wm_xr_tools_tool_window_call(C, [&]() {
+            wm_xr_tools_operator_call(C, "BRUSH_OT_asset_activate", [&](PointerRNA &ptr) {
+              RNA_enum_set_identifier(C, &ptr, "asset_library_type", "ESSENTIALS");
+              RNA_string_set(&ptr, "relative_asset_identifier", identifier);
+            });
+          });
+        }
+        break;
+      }
       if (command >= XR_UI_COMMAND_TOOL_SET_FIRST &&
           command < XR_UI_COMMAND_TOOL_SET_FIRST + int(ARRAY_SIZE(xr_toolbar_tools)))
       {
         /* Same as clicking the tool in the toolbar of the VR Tool View. */
         const char *idname = xr_toolbar_tools[command - XR_UI_COMMAND_TOOL_SET_FIRST].idname;
-        wmXrSessionState *state = wm_xr_tools_state_get(C);
-        wmWindow *tool_win = state ? wm_xr_tool_window_get(CTX_wm_manager(C), state) : nullptr;
-        bScreen *screen = tool_win ? WM_window_get_active_screen(tool_win) : nullptr;
-        ScrArea *area = screen ? screen->areabase.first() : nullptr;
-        if (area && area->spacetype == SPACE_VIEW3D) {
-          wmWindow *win_prev = CTX_wm_window(C);
-          ScrArea *area_prev = CTX_wm_area(C);
-          ARegion *region_prev = CTX_wm_region(C);
-          CTX_wm_window_set(C, tool_win);
-          CTX_wm_area_set(C, area);
-          CTX_wm_region_set(C, BKE_area_find_region_type(area, RGN_TYPE_WINDOW));
-          WM_toolsystem_ref_set_by_id(C, idname);
-          CTX_wm_window_set(C, win_prev);
-          CTX_wm_area_set(C, area_prev);
-          CTX_wm_region_set(C, region_prev);
-        }
-        else {
-          WM_toolsystem_ref_set_by_id(C, idname);
-        }
+        wm_xr_tools_tool_window_call(C, [&]() { WM_toolsystem_ref_set_by_id(C, idname); });
       }
       break;
   }

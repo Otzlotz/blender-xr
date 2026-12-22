@@ -9,6 +9,9 @@
 #pragma once
 
 #include <cstddef>
+#include <optional>
+
+#include "BLI_math_vector_types.hh"
 
 namespace blender {
 
@@ -46,6 +49,21 @@ struct ActiveElementIndices {
 };
 
 ActiveElementIndices get_active_element_indices(ViewContext &vc, const float2 &mval);
+
+/**
+ * Cast a ray (world space) onto the surface brushes act on in sculpt, vertex and weight paint
+ * mode, like strokes do. Works without a view and doesn't change the active elements.
+ *
+ * \param ray_direction: Normalized.
+ * \param r_distance, r_normal: World space, only set if the surface is hit.
+ * \return nullopt if there is no such surface (e.g. not built yet), otherwise if it was hit.
+ */
+std::optional<bool> brush_surface_ray_cast(const Depsgraph &depsgraph,
+                                           Object &ob,
+                                           const float3 &ray_start,
+                                           const float3 &ray_direction,
+                                           float &r_distance,
+                                           float3 &r_normal);
 
 /**
  * Checks if the currently active shape key is able to be sculpted on.
