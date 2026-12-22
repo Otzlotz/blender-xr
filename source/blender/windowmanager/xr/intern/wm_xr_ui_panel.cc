@@ -2327,6 +2327,18 @@ static void wm_xr_ui_panel_controller_hit_test(wmXrSessionState *state,
   mul_v3_m4v3(controller.ui_panel_hit_loc, nav_mat, best_hit);
 }
 
+/** Forget closed windows: a new window can get the same address. */
+static void wm_xr_ui_panel_auto_seen_validate(wmXrUiPanelState &ui, const wmWindowManager *wm)
+{
+  int len = 0;
+  for (int i = 0; i < ui.auto_seen_len; i++) {
+    if (wm_xr_ui_panel_window_is_valid(wm, ui.auto_seen[i])) {
+      ui.auto_seen[len++] = ui.auto_seen[i];
+    }
+  }
+  ui.auto_seen_len = len;
+}
+
 /** Remember a window as checked. \return False if it was already. */
 static bool wm_xr_ui_panel_auto_seen_add(wmXrUiPanelState &ui, const wmWindow *win)
 {
@@ -2356,6 +2368,7 @@ static void wm_xr_ui_panel_child_windows_show(const wmWindowManager *wm, wmXrSes
     ui.auto_seen_len = 0;
     return;
   }
+  wm_xr_ui_panel_auto_seen_validate(ui, wm);
   for (const wmWindow &win : wm->windows) {
     if (!win.parent || wm_xr_ui_panel_index_of_window(ui, &win) != -1) {
       continue;
@@ -3294,7 +3307,8 @@ static wmOperatorStatus wm_xr_ui_layout_save_exec(bContext *C, wmOperator *op)
   fprintf(fp, "%s\n", ui_layout_header);
   int count = 0;
   for (wmXrUiPanel &panel : ui.panels) {
-    if (!panel.win || !panel.is_placed) {
+    if (!panel.win || !panel.is_placed || WM_window_is_temp_screen(panel.win)) {
+      /* Temporary windows (VR Tool View, file browser) would come back as a whole workspace. */
       continue;
     }
     const WorkSpace *workspace = WM_window_get_active_workspace(panel.win);
