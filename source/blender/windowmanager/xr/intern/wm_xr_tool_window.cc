@@ -90,6 +90,8 @@ static constexpr float tool_window_ui_scale = 1.5f;
 static constexpr float tool_window_lens = 18.0f;
 /** Depth (meters, scaled with the navigation) when the ray hits nothing. */
 static constexpr float tool_window_default_depth = 1.0f;
+/** Distance (real meters) at which a brush has its size in pixels when it is picked up. */
+static constexpr float tool_window_brush_distance = 0.3f;
 /** Updates the view stays frozen after a click or key, until the started operator is running. */
 static constexpr int tool_window_hold_updates = 4;
 /** Redraws per second of the tool view while it moves with the hand (image of its VR panel). */
@@ -461,9 +463,15 @@ static void wm_xr_tool_window_brush_update(const bContext *C_tool,
     tw.brush_radius_draw = float(size) * 0.5f * pixel_size;
     return;
   }
-  if (tw.brush_key != brush || size != tw.brush_size_sent) {
-    /* Other brush, or the size was changed by the user: keep it at the current distance. */
-    if (tw.brush_key != brush) {
+  /* A brush taken into the hand has its size at a fixed distance, not at the distance of what the
+   * hand happens to point at: a common size in pixels would be huge on a surface far away. */
+  const float pixel_size_ref = pixel_size *
+                               (tool_window_brush_distance * max_ff(state->viewer_scale, 1e-4f) /
+                                max_ff(rv3d->dist, 1e-6f));
+  const bool is_picked_up = tw.brush_key != brush;
+  if (is_picked_up || size != tw.brush_size_sent) {
+    /* Other brush, or the size was changed by the user: that is kept at the current distance. */
+    if (is_picked_up) {
       /* The previous brush gets its size back (with a unified size this is the size of the new
        * one too, so read it again). */
       wm_xr_tool_window_brush_restore(C_tool, tw);
@@ -472,12 +480,12 @@ static void wm_xr_tool_window_brush_update(const bContext *C_tool,
     tw.brush_key = brush;
     tw.brush_paint = paint;
     tw.brush_size_orig = size_user;
-    tw.brush_radius_world = float(size_user) * 0.5f * pixel_size;
+    tw.brush_radius_world = float(size_user) * 0.5f * (is_picked_up ? pixel_size_ref : pixel_size);
   }
   if (size_factor != 1.0f) {
     /* Changed with the thumbstick: this is the size of the user from now on. */
     const float radius = tw.brush_radius_world * size_factor;
-    const float size_user = radius * 2.0f / pixel_size;
+    const float size_user = radius * 2.0f / pixel_size_ref;
     if (size_user >= 2.0f && size_user <= float(MAX_BRUSH_PIXEL_DIAMETER)) {
       tw.brush_radius_world = radius;
       tw.brush_size_orig = int(roundf(size_user));
@@ -1206,6 +1214,10 @@ static void wm_xr_tool_window_gestures_draw(const wmXrToolWindowState &tw,
 static void wm_xr_tool_window_brush_draw(const wmXrToolWindowState &tw)
 {
   if (!tw.has_brush || !(tw.brush_radius_draw > 0.0f)) {
+    return;
+  }
+  if (tw.brush.tool_is_brush && !tw.overlay_hit) {
+    /* Pointing past the object, the brush does nothing there. */
     return;
   }
   float normal[3];

@@ -119,7 +119,8 @@ static const struct {
     {CTX_MODE_PAINT_VERTEX, "Average"},
     {CTX_MODE_PAINT_VERTEX, "Smear"},
 
-    {CTX_MODE_PAINT_WEIGHT, "Paint"},
+    {CTX_MODE_PAINT_WEIGHT, "Add Weight"},
+    {CTX_MODE_PAINT_WEIGHT, "Set Weight"},
     {CTX_MODE_PAINT_WEIGHT, "Blur"},
     {CTX_MODE_PAINT_WEIGHT, "Average"},
     {CTX_MODE_PAINT_WEIGHT, "Smear"},
