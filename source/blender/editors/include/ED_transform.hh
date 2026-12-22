@@ -13,6 +13,8 @@
 
 namespace blender {
 
+struct BMesh;
+
 /* ******************* Registration Function ********************** */
 
 struct ARegion;
@@ -181,6 +183,15 @@ bool modal_mouse_input_get(const wmOperator *op, ModalMouseInput &r_input);
  * caller moves the mouse accordingly.
  */
 bool modal_mouse_input_start_set(const wmOperator *op, const float2 &mval);
+
+/**
+ * Distances of all vertices from the selection along the surface, as used for connected
+ * proportional editing.
+ * \param mtx: Transform of the coordinates (e.g. to world space).
+ * \param dists: The distance of each vertex, #FLT_MAX if it is not connected to the selection.
+ * \param index: Optional, the selected vertex each distance is measured from.
+ */
+void mesh_connectivity_distance(BMesh *bm, const float mtx[3][3], float *dists, int *index);
 
 /* transform gizmos */
 

@@ -228,8 +228,7 @@ static void wm_xr_ui_panel_toolbars_tag(wmXrUiPanelState &ui)
   }
 }
 
-/** One-shot modifier keys are used up by a click or key press. */
-static void wm_xr_ui_panel_modifier_once_clear(wmXrUiPanelState &ui)
+void wm_xr_ui_panel_modifier_once_clear(wmXrUiPanelState &ui)
 {
   if (ui.modifier_once != 0) {
     ui.modifier_once = 0;
@@ -1308,6 +1307,9 @@ enum eXrUiMenuItem {
   XR_UI_MENU_ITEM_BRUSH_SAMPLE,
   /** Which hand holds the brush. */
   XR_UI_MENU_ITEM_BRUSH_HAND,
+  /** Virtual modifier keys on the wrist menu: off, once, locked. */
+  XR_UI_MENU_ITEM_MODIFIER_SHIFT,
+  XR_UI_MENU_ITEM_MODIFIER_CTRL,
   /** Hand tool (#eXrHandTool) for the other hand: the tool is added to this. */
   XR_UI_MENU_ITEM_HAND_TOOL = 180,
   /** Constraint axes: the bit mask is added to this. */
@@ -1541,8 +1543,6 @@ static void wm_xr_ui_radial_build(wmXrSessionState *state)
       add(XR_UI_MENU_ITEM_SUBMENU_SNAP, "Snap...", tools.snap);
       add(XR_UI_COMMAND_DUPLICATE, "Duplicate");
       add(XR_UI_COMMAND_DELETE, "Delete");
-      add(XR_UI_COMMAND_UNDO, "Undo");
-      add(XR_UI_COMMAND_REDO, "Redo");
       break;
     case XR_UI_RADIAL_MENU_ADD:
       STRNCPY(radial.title, "Add");
@@ -1863,6 +1863,12 @@ static bool wm_xr_ui_menu_item_exec(wmXrSessionState *state,
     case XR_UI_MENU_ITEM_BRUSH_HAND:
       state->tools.brush_left_hand = !state->tools.brush_left_hand;
       return true;
+    case XR_UI_MENU_ITEM_MODIFIER_SHIFT:
+      wm_xr_ui_panel_modifier_toggle(ui, KM_SHIFT);
+      return true;
+    case XR_UI_MENU_ITEM_MODIFIER_CTRL:
+      wm_xr_ui_panel_modifier_toggle(ui, KM_CTRL);
+      return true;
     case XR_UI_MENU_ITEM_SUBMENU_KEYS:
       ui.radial_menu = XR_UI_RADIAL_MENU_KEYS;
       ui.radial_page = 0;
@@ -2045,6 +2051,19 @@ static void wm_xr_ui_radial_stick_update(wmXrSessionState *state)
   }
 }
 
+/** Label of a virtual modifier key on the wrist menu, with its state. */
+static const char *wm_xr_ui_wrist_modifier_label(const wmXrUiPanelState &ui, const int modifier)
+{
+  const bool is_shift = modifier == KM_SHIFT;
+  if (ui.modifier_locked & modifier) {
+    return is_shift ? "Shift: On" : "Ctrl: On";
+  }
+  if (ui.modifier_once & modifier) {
+    return is_shift ? "Shift: 1x" : "Ctrl: 1x";
+  }
+  return is_shift ? "Shift" : "Ctrl";
+}
+
 static void wm_xr_ui_wrist_build(wmXrSessionState *state)
 {
   wmXrUiPanelState &ui = state->ui_panel;
@@ -2058,6 +2077,9 @@ static void wm_xr_ui_wrist_build(wmXrSessionState *state)
       {XR_UI_COMMAND_REDO, "Redo"},
       {XR_UI_COMMAND_SAVE, "Save"},
       {XR_UI_COMMAND_NAV_RESET_SCALE, "Reset Scale"},
+      /* Next to each other in one row. */
+      {XR_UI_MENU_ITEM_MODIFIER_SHIFT, wm_xr_ui_wrist_modifier_label(ui, KM_SHIFT)},
+      {XR_UI_MENU_ITEM_MODIFIER_CTRL, wm_xr_ui_wrist_modifier_label(ui, KM_CTRL)},
       {XR_UI_MENU_ITEM_TELEPORT, wm_xr_ui_teleport_label(tools)},
       {XR_UI_MENU_ITEM_WINDOWS, ui.panels_hidden ? "Show Windows" : "Hide Windows"},
       {XR_UI_COMMAND_DESKTOP, "Back to Desktop"},
@@ -2075,12 +2097,29 @@ static void wm_xr_ui_wrist_build(wmXrSessionState *state)
 
   const int hover = ui.wrist.hover_button;
   const int press = ui.wrist.press_button;
-  const int height = ui_wrist_button_height_px * items_len;
+  const int rows_len = items_len - 1;
+  const int height = ui_wrist_button_height_px * rows_len;
   wm_xr_ui_surface_reset(ui.wrist, ui_wrist_width_px, height, ui_wrist_px_size);
+  int row = 0;
   for (int i = 0; i < items_len; i++) {
-    const int y = (items_len - 1 - i) * ui_wrist_button_height_px;
-    const rcti rect = {0, ui_wrist_width_px, y, y + ui_wrist_button_height_px};
-    wm_xr_ui_surface_button_add(ui.wrist, items[i].id, rect, items[i].label, 0);
+    const int y = (rows_len - 1 - row) * ui_wrist_button_height_px;
+    rcti rect = {0, ui_wrist_width_px, y, y + ui_wrist_button_height_px};
+    int modifier = 0;
+    if (items[i].id == XR_UI_MENU_ITEM_MODIFIER_SHIFT) {
+      modifier = KM_SHIFT;
+      rect.xmax = ui_wrist_width_px / 2;
+    }
+    else {
+      if (items[i].id == XR_UI_MENU_ITEM_MODIFIER_CTRL) {
+        modifier = KM_CTRL;
+        rect.xmin = ui_wrist_width_px / 2;
+      }
+      row++;
+    }
+    const int flag = (ui.modifier_locked & modifier) ? XR_UI_BUTTON_LOCKED :
+                     (ui.modifier_once & modifier)   ? XR_UI_BUTTON_ACTIVE :
+                                                       0;
+    wm_xr_ui_surface_button_add(ui.wrist, items[i].id, rect, items[i].label, flag);
   }
   ui.wrist.hover_button = hover;
   ui.wrist.press_button = press;
@@ -2518,6 +2557,12 @@ static void wm_xr_ui_panel_mouse_button(const wmWindowManager *wm,
   if (val == KM_PRESS) {
     /* Repeated presses of a held button are filtered out already, see
      * #wm_xr_ui_panel_action_handle(). */
+    if (type == RIGHTMOUSE && wm_xr_tools_gesture_running(state)) {
+      /* Either hand cancels a running grab or hand tool, like the right mouse button cancels a
+       * transform. */
+      state->tools.gesture_cancel = true;
+      return;
+    }
     if (wm_xr_ui_panel_controller_is_busy(ui, controller) || controller.gesture_action) {
       return;
     }

@@ -1451,6 +1451,18 @@ static bool wm_xr_session_action_test_bimanual(const wmXrSessionState *session_s
                                uint(min_ii(1, action->count_subaction_paths - 1)) :
                                0;
 
+  /* The button of the other hand may be held for something else, e.g. to click or move a VR UI
+   * panel or for another tool. */
+  const wmXrController *controller_other = static_cast<const wmXrController *>(
+      BLI_findstring(&session_state->controllers,
+                     action->subaction_paths[*r_subaction_idx_other],
+                     offsetof(wmXrController, subaction_path)));
+  if (controller_other && action->ot && action->ot->modal &&
+      controller_other->gesture_action != action)
+  {
+    return false;
+  }
+
   switch (action->type) {
     case XR_BOOLEAN_INPUT: {
       const bool *state = &(static_cast<bool *>(action->states))[*r_subaction_idx_other];
@@ -1771,7 +1783,7 @@ void wm_xr_session_actions_update(wmWindowManager *wm)
     wmWindow *xr_win = wm_xr_session_root_window_or_fallback_get(wm, xr->runtime);
     /* Let the VR UI panel know where the controllers point, before dispatching events. */
     wm_xr_ui_panel_actions_update(wm, state);
-    /* VR tools: which controller points at something grabbable (grip = transform vs. navigate). */
+    /* VR tools: mode and active tool, they decide what the buttons do. */
     wm_xr_tools_update(xr_context, state);
     /* Direct editing: what each controller points at or touches, handles at the selection. */
     wm_xr_direct_update(xr_context, state);

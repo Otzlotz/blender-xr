@@ -358,7 +358,7 @@ enum eXrUiCommand {
  * the active Blender tool, see #wm_xr_tools_trigger_uses_blender().
  */
 enum eXrHandTool {
-  /** Select by pointing or touching (tap), grab with the grip. */
+  /** Select by pointing or touching (tap), move by dragging. */
   XR_HAND_TOOL_HAND = 0,
   /** Select everything inside a sphere at the tip while the trigger is held. */
   XR_HAND_TOOL_BRUSH,
@@ -373,7 +373,7 @@ enum eXrHandTool {
 };
 #define XR_HAND_TOOL_COUNT 6
 
-/** What a controller points at or touches, the grip grabs it. */
+/** What a controller points at or touches, the trigger selects or drags it. */
 enum eXrHoverType {
   XR_HOVER_NONE = 0,
   XR_HOVER_OBJECT,
@@ -474,6 +474,18 @@ struct wmXrToolsState {
   eSnapMode snap_point_type;
   float snap_point_source[3];
   float snap_point_target[3];
+  /** Proportional editing of a running grab: center and radius (world space). */
+  bool proportional_visible;
+  float proportional_center[3];
+  float proportional_size;
+  /** B/Y was pressed while a grab or hand tool runs: it goes back to the start state. */
+  bool gesture_cancel;
+  /**
+   * Grabbing with both hands and one let go: the hand (user path) that still holds continues
+   * without selecting anything, or does nothing if the grab was cancelled. Empty if none.
+   */
+  char grab_continue_path[64];
+  bool grab_continue_cancelled;
   /** The active object is an armature (offers pose mode in the mode menu). */
   bool active_is_armature;
   /** Object mode of the context (#eContextObjectMode) at the last update, for the tool menu. */
@@ -1088,6 +1100,8 @@ void wm_xr_tools_update(bContext *C, wmXrSessionState *state);
 bool wm_xr_tools_trigger_uses_blender(const wmXrSessionState *state);
 /** Whether a controller grabs or uses a hand tool, the scene must not change otherwise then. */
 bool wm_xr_tools_gesture_running(const wmXrSessionState *state);
+/** Identifies the active undo step, only for comparing. */
+const void *wm_xr_tools_undo_step_get(const bContext *C);
 /** Short vibration of a controller. */
 void wm_xr_tools_haptic(wmXrData *xr,
                         const wmXrSessionState *state,
@@ -1104,11 +1118,23 @@ void wm_xr_direct_free(wmXrSessionState *state);
 /** Index of the hand (0: left, 1: right) of a controller sub-action path. */
 int wm_xr_direct_hand_index(const char *subaction_path);
 const char *wm_xr_direct_hand_tool_label(int tool);
+int wm_xr_direct_hand_tool_get(const wmXrSessionState *state, const char *subaction_path);
 /**
- * Select what the controller points at or touches, before grabbing it.
+ * Select what the controller points at or touches, before grabbing it. A selected element keeps
+ * the selection, so that everything selected is grabbed together.
+ * \param r_was_selected: It was selected already, the selection didn't change.
  * \return The hover type that was found.
  */
 int wm_xr_direct_grab_select(bContext *C,
+                             wmXrSessionState *state,
+                             const char *subaction_path,
+                             bool toggle,
+                             bool *r_was_selected);
+/**
+ * The grab ended without moving: select only what the controller points at or touches, or with
+ * \a toggle deselect it. \return True if the selection changed.
+ */
+bool wm_xr_direct_tap_select(bContext *C,
                              wmXrSessionState *state,
                              const char *subaction_path,
                              bool toggle);
@@ -1145,8 +1171,8 @@ eSnapMode wm_xr_snap_targets_find(bContext *C,
 float wm_xr_snap_radius(const wmWindowManager *wm, const wmXrSessionState *state);
 
 /**
- * Whether an action may start for this controller: the trigger uses the hand tool, the Blender
- * tool or teleports, the grip either grabs what the controller points at or navigates.
+ * Whether an action may start for this controller: the trigger drags what the hand points at,
+ * uses the tool in the hand, the Blender tool or teleports. The grip always moves the user.
  */
 bool wm_xr_tools_action_is_allowed(const wmXrSessionState *state,
                                    const wmXrAction *action,
@@ -1252,6 +1278,8 @@ bool wm_xr_ui_panel_action_handle(const wmWindowManager *wm,
 bool wm_xr_ui_panel_controller_is_captured(const wmXrSessionState *state,
                                            const char *subaction_path);
 void wm_xr_ui_panel_draw(const wmXrSessionState *state);
+/** One-shot modifier keys are used up, e.g. by a click, key press or grab. */
+void wm_xr_ui_panel_modifier_once_clear(wmXrUiPanelState &ui);
 /** Stop showing a window as VR panel. */
 void wm_xr_ui_panel_window_hide(const wmWindowManager *wm, wmXrSessionState *state, wmWindow *win);
 /** Show a window as VR panel if not shown already. \return The panel index, -1 if all are used. */

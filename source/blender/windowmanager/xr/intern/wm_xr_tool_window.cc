@@ -180,17 +180,6 @@ static wmEventModifierFlag wm_xr_tool_window_modifier_get(const wmXrSessionState
   return wmEventModifierFlag(state->ui_panel.modifier_once | state->ui_panel.modifier_locked);
 }
 
-static void wm_xr_tool_window_modifier_once_clear(wmXrSessionState *state)
-{
-  wmXrUiPanelState &ui = state->ui_panel;
-  if (ui.modifier_once != 0) {
-    ui.modifier_once = 0;
-    for (wmXrUiPanel &panel : ui.panels) {
-      panel.toolbar.is_dirty = true;
-    }
-  }
-}
-
 /** Trigger value as tablet pressure of the window, so brushes with pressure follow the trigger. */
 static void wm_xr_tool_window_pressure_set(wmWindow *win, const float trigger_value)
 {
@@ -716,7 +705,7 @@ static void wm_xr_tool_window_pending_send(wmXrSessionState *state)
                                                            wm_xr_tool_window_modifier_get(state));
   wm_event_add_xr_ui(tw.win, type, KM_PRESS, tw.cursor_xy, modifier, nullptr);
   wm_event_add_xr_ui(tw.win, type, KM_RELEASE, tw.cursor_xy, modifier, nullptr);
-  wm_xr_tool_window_modifier_once_clear(state);
+  wm_xr_ui_panel_modifier_once_clear(state->ui_panel);
   tw.pending_type = 0;
   /* Keep the view until the operator started by the key runs (e.g. G: transform). */
   tw.is_frozen = true;
@@ -776,7 +765,7 @@ static void wm_xr_tool_window_press_send(wmXrSessionState *state,
                      tw.cursor_xy,
                      wmEventModifierFlag(tw.press_modifier),
                      nullptr);
-  wm_xr_tool_window_modifier_once_clear(state);
+  wm_xr_ui_panel_modifier_once_clear(state->ui_panel);
 }
 
 /** Release the pressed mouse button at the cursor. */
@@ -1161,7 +1150,7 @@ bool wm_xr_tool_window_key_send(wmXrSessionState *state,
       modifier | wm_xr_tool_window_modifier_get(state));
   wm_event_add_xr_ui(tw.win, wmEventType(type), KM_PRESS, tw.cursor_xy, all_modifier, nullptr);
   wm_event_add_xr_ui(tw.win, wmEventType(type), KM_RELEASE, tw.cursor_xy, all_modifier, nullptr);
-  wm_xr_tool_window_modifier_once_clear(state);
+  wm_xr_ui_panel_modifier_once_clear(state->ui_panel);
   /* Keep the view until the operator started by the key runs (e.g. G: transform). */
   tw.hold_updates = tool_window_hold_updates;
   return true;
