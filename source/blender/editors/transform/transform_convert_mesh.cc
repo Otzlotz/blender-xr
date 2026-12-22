@@ -1166,6 +1166,11 @@ void transform_convert_mesh_connectivity_distance(BMesh *bm,
   BLI_LINKSTACK_FREE(queue_next);
 }
 
+void mesh_connectivity_distance(BMesh *bm, const float mtx[3][3], float *dists, int *index)
+{
+  transform_convert_mesh_connectivity_distance(bm, mtx, dists, index);
+}
+
 /** \} */
 
 /* -------------------------------------------------------------------- */

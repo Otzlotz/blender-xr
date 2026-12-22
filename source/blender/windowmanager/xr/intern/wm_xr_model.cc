@@ -93,6 +93,7 @@ void XrMeshDeform::clear()
   this->start.clear();
   obedit_ = nullptr;
   em_ = nullptr;
+  bm_ = nullptr;
 }
 
 void XrMeshDeform::init(Object *obedit, const Span<BMVert *> verts)
@@ -105,6 +106,7 @@ void XrMeshDeform::init(Object *obedit, const Span<BMVert *> verts)
   BMesh *bm = em->bm;
   obedit_ = obedit;
   em_ = em;
+  bm_ = bm;
   totvert_ = bm->totvert;
   totface_ = bm->totface;
   verts_.extend(verts);
@@ -127,7 +129,8 @@ void XrMeshDeform::init(Object *obedit, const Span<BMVert *> verts)
 bool XrMeshDeform::is_valid() const
 {
   const EditMesh *em = wm_xr_model_editmesh(obedit_);
-  return em && em == em_ && em->bm->totvert == totvert_ && em->bm->totface == totface_;
+  return em && em == em_ && em->bm == bm_ && em->bm->totvert == totvert_ &&
+         em->bm->totface == totface_;
 }
 
 void XrMeshDeform::apply(bContext *C, const FunctionRef<float3(int index)> co_fn)
@@ -144,6 +147,11 @@ void XrMeshDeform::apply(bContext *C, const FunctionRef<float3(int index)> co_fn
   BM_mesh_elem_index_ensure(em->bm, BM_VERT | BM_FACE | BM_LOOP);
   BKE_editmesh_looptris_and_normals_calc_with_partial(em, em->bm, partial_);
   wm_xr_model_tag_geometry(C, obedit_);
+}
+
+void XrMeshDeform::restore(bContext *C)
+{
+  this->apply(C, [&](const int i) { return this->start[i]; });
 }
 
 /** \} */

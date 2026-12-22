@@ -23,6 +23,7 @@ namespace blender {
 
 struct BMPartialUpdate;
 struct BMVert;
+struct BMesh;
 struct bContext;
 struct EditMesh;
 struct Mesh;
@@ -62,6 +63,8 @@ class XrMeshDeform {
   Object *obedit_ = nullptr;
   /** For checking validity only, the edit-mesh may be freed (undo, leaving edit mode). */
   const EditMesh *em_ = nullptr;
+  /** Undo keeps the edit-mesh but replaces its #BMesh. */
+  const BMesh *bm_ = nullptr;
   int totvert_ = 0;
   int totface_ = 0;
   Vector<BMVert *> verts_;
@@ -83,6 +86,8 @@ class XrMeshDeform {
     return verts_.is_empty();
   }
   bool is_valid() const;
+  /** Move the vertices back to their start locations. */
+  void restore(bContext *C);
   /** Move the vertices, \a co_fn returns the new location (object space) for each index. */
   void apply(bContext *C, FunctionRef<float3(int index)> co_fn);
 };
