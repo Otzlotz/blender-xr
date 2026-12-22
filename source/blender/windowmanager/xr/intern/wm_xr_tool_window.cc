@@ -569,7 +569,8 @@ static void wm_xr_tool_window_cursor_move(wmXrSessionState *state,
 }
 
 /** Whether any controller operates the tool window through its panel in VR (menus, header). */
-static bool wm_xr_tool_window_panel_in_use(const wmXrSessionState *state)
+static bool wm_xr_tool_window_panel_in_use(const wmXrSessionState *state,
+                                           const char *subaction_path = nullptr)
 {
   const wmXrToolWindowState &tw = state->tool_window;
   const wmXrUiPanelState &ui = state->ui_panel;
@@ -582,6 +583,9 @@ static bool wm_xr_tool_window_panel_in_use(const wmXrSessionState *state)
       return true;
     }
     for (const wmXrController &controller : state->controllers) {
+      if (subaction_path && !STREQ(controller.subaction_path, subaction_path)) {
+        continue;
+      }
       if (controller.ui_panel_index == i &&
           ELEM(controller.ui_ray_target,
                XR_UI_RAY_TARGET_WINDOW,
@@ -645,8 +649,7 @@ static void wm_xr_tool_window_redraw_update(wmXrSessionState *state, ARegion *re
 /** Show and hide the VR panel of the window. */
 static void wm_xr_tool_window_panel_update(const wmWindowManager *wm,
                                            wmXrSessionState *state,
-                                           wmWindow *win,
-                                           const bool panel_in_use)
+                                           wmWindow *win)
 {
   wmXrToolWindowState &tw = state->tool_window;
   if (tw.panel_requested) {
@@ -667,7 +670,8 @@ static void wm_xr_tool_window_panel_update(const wmWindowManager *wm,
   if (!tw.panel_for_popup) {
     return;
   }
-  if (panel_in_use) {
+  /* Only the hand that opened the menu counts: the other one often rests pointing at the panel. */
+  if (wm_xr_tool_window_panel_in_use(state, tw.pointer_path)) {
     tw.popup_closed_updates = 0;
   }
   else if (++tw.popup_closed_updates > tool_window_popup_hide_updates) {
@@ -754,7 +758,7 @@ void wm_xr_tool_window_update(bContext *C, wmXrSessionState *state)
   if (tw.panel_requested) {
     tw.panel_offered = true;
   }
-  wm_xr_tool_window_panel_update(wm, state, win, panel_in_use);
+  wm_xr_tool_window_panel_update(wm, state, win);
 
   const bool is_pending = tw.pending_type != 0;
   /* The idle window is used through its panel: operators started there (e.g. from its menus) act
