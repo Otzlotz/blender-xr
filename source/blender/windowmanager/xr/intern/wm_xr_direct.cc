@@ -144,10 +144,17 @@ const char *wm_xr_direct_hand_tool_label(const int tool)
   return "";
 }
 
-int wm_xr_direct_hand_tool_get(const wmXrSessionState *state, const char *subaction_path)
+static int wm_xr_direct_hand_tool_get(const wmXrSessionState *state, const char *subaction_path)
 {
   const int tool = state->tools.hand_tool[wm_xr_direct_hand_index(subaction_path)];
   return (tool >= 0 && tool < XR_HAND_TOOL_COUNT) ? tool : XR_HAND_TOOL_HAND;
+}
+
+bool wm_xr_direct_hand_is_empty(const wmXrSessionState *state, const char *subaction_path)
+{
+  const int tool = wm_xr_direct_hand_tool_get(state, subaction_path);
+  return tool == XR_HAND_TOOL_HAND ||
+         (state->tools.ctx_mode == CTX_MODE_POSE && tool != XR_HAND_TOOL_BRUSH);
 }
 
 static wmXrController *wm_xr_direct_controller_find(wmXrSessionState *state,
@@ -1193,7 +1200,9 @@ void wm_xr_direct_update(bContext *C, wmXrSessionState *state)
     }
     const int tool = wm_xr_direct_hand_tool_get(state, controller.subaction_path);
     XrHoverResult result;
-    wm_xr_direct_hover_find(C, state, controller, tool, true, !is_gesture, result);
+    /* The handles would be in the way of the other tools, e.g. when extruding a face again. */
+    const bool with_handles = wm_xr_direct_hand_is_empty(state, controller.subaction_path);
+    wm_xr_direct_hover_find(C, state, controller, tool, with_handles, !is_gesture, result);
     controller.hover = result.hover;
     wm_xr_direct_hover_haptic(C, state, controller, result);
   }
@@ -1351,8 +1360,7 @@ static void wm_xr_hand_tool_chisel_apply(bContext *C,
     if (is_cut && data->count == 1) {
       data->slide.init(data->obedit, data->edge_a, data->edge_b);
     }
-    wm_xr_tools_haptic(
-        &CTX_wm_manager(C)->xr, state, data->user_path, XR_HAPTIC_GRAB);
+    wm_xr_tools_haptic(&CTX_wm_manager(C)->xr, state, data->user_path, XR_HAPTIC_GRAB);
   }
   if (!data->slide.is_valid()) {
     return;
@@ -1449,8 +1457,7 @@ static void wm_xr_hand_tool_pull_apply(bContext *C,
       return;
     }
     data->pull.init(data->obedit, wm_xr_hand_tool_selected_verts(data->obedit));
-    wm_xr_tools_haptic(
-        &CTX_wm_manager(C)->xr, state, data->user_path, XR_HAPTIC_GRAB);
+    wm_xr_tools_haptic(&CTX_wm_manager(C)->xr, state, data->user_path, XR_HAPTIC_GRAB);
   }
   const float3 offset = math::transform_direction(data->obedit->world_to_object(),
                                                   data->normal * dist);
@@ -1611,8 +1618,7 @@ static wmOperatorStatus wm_xr_hand_tool_invoke(bContext *C, wmOperator *op, cons
         data->thickness_max = wm_xr_hand_tool_stamp_limit(obedit);
       }
       data->live.init(obedit);
-      wm_xr_tools_haptic(
-        &CTX_wm_manager(C)->xr, state, data->user_path, XR_HAPTIC_GRAB);
+      wm_xr_tools_haptic(&CTX_wm_manager(C)->xr, state, data->user_path, XR_HAPTIC_GRAB);
       break;
     }
   }

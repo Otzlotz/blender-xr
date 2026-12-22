@@ -262,6 +262,8 @@ struct wmXrUiPanelState {
    */
   const wmWindow *auto_seen[16];
   int auto_seen_len;
+  /** Show the next temporary window, also if its parent is not shown in VR. */
+  bool show_next_window;
 
   /** Radial menu (#eXrUiRadialMenu), opened at the controller #radial_path. */
   wmXrUiSurface radial;
@@ -1118,7 +1120,11 @@ void wm_xr_direct_free(wmXrSessionState *state);
 /** Index of the hand (0: left, 1: right) of a controller sub-action path. */
 int wm_xr_direct_hand_index(const char *subaction_path);
 const char *wm_xr_direct_hand_tool_label(int tool);
-int wm_xr_direct_hand_tool_get(const wmXrSessionState *state, const char *subaction_path);
+/**
+ * Whether the hand selects and drags instead of using a tool. On bones the modeling tools work
+ * like the hand.
+ */
+bool wm_xr_direct_hand_is_empty(const wmXrSessionState *state, const char *subaction_path);
 /**
  * Select what the controller points at or touches, before grabbing it. A selected element keeps
  * the selection, so that everything selected is grabbed together.
@@ -1282,6 +1288,8 @@ void wm_xr_ui_panel_draw(const wmXrSessionState *state);
 void wm_xr_ui_panel_modifier_once_clear(wmXrUiPanelState &ui);
 /** Stop showing a window as VR panel. */
 void wm_xr_ui_panel_window_hide(const wmWindowManager *wm, wmXrSessionState *state, wmWindow *win);
+/** Show the temporary window that opens next, e.g. the file browser of an operator. */
+void wm_xr_ui_panel_next_window_show(const wmWindowManager *wm, wmXrSessionState *state);
 /** Show a window as VR panel if not shown already. \return The panel index, -1 if all are used. */
 int wm_xr_ui_panel_window_show(wmXrSessionState *state, wmWindow *win, float ui_scale);
 

@@ -9,12 +9,12 @@
  *
  * VR tools for building a scene without leaving the headset:
  * - #WM_OT_xr_transform_grab: select with a tap, or drag the selection with the controller to
- *   move/rotate it, with both hands also scale it. Based on `xr-dev` (commit 5370da566e), extended with a precision mode
- *   (virtual Shift, the movement is damped), axis constraints and snapping to increments or
- *   geometry with the snap settings of the scene (virtual Ctrl inverts them, the radial menu
- *   changes them, see `wm_xr_snap.cc`). In pose mode it moves the selected bones, connected bones
- *   turn towards the hand. In mesh edit mode it uses the proportional editing settings of the
- *   scene, the thumbstick changes the size.
+ *   move/rotate it, with both hands also scale it. Based on `xr-dev` (commit 5370da566e), extended
+ *   with a precision mode (virtual Shift, the movement is damped), axis constraints and snapping to
+ *   increments or geometry with the snap settings of the scene (virtual Ctrl inverts them, the
+ *   radial menu changes them, see `wm_xr_snap.cc`). In pose mode it moves the selected bones,
+ *   connected bones turn towards the hand. In mesh edit mode it uses the proportional editing
+ *   settings of the scene, the thumbstick changes the size.
  * - #WM_OT_xr_ui_command: runs commands of VR-only buttons that need a context (undo, save, add
  *   objects, ...), queued by the radial and wrist menus (see `wm_xr_ui_panel.cc`).
  *
@@ -75,6 +75,7 @@
 #include "DNA_scene_types.h"
 #include "DNA_screen_types.h"
 #include "DNA_space_types.h"
+#include "DNA_userdef_types.h"
 #include "DNA_view3d_types.h"
 #include "DNA_workspace_types.h"
 
@@ -306,12 +307,8 @@ bool wm_xr_tools_action_is_allowed(const wmXrSessionState *state,
   }
   bool use_transform = transform_running;
   if (!transform_running && !hand_tool_running) {
-    const int tool = wm_xr_direct_hand_tool_get(state, controller->subaction_path);
-    /* On bones the modeling tools work like the hand. */
-    const bool is_hand = tool == XR_HAND_TOOL_HAND ||
-                         (tools.ctx_mode == CTX_MODE_POSE && tool != XR_HAND_TOOL_BRUSH);
-    use_transform = controller->hover.type == XR_HOVER_HANDLE ||
-                    (is_hand && controller->hover.type != XR_HOVER_NONE);
+    use_transform = wm_xr_direct_hand_is_empty(state, controller->subaction_path) &&
+                    controller->hover.type != XR_HOVER_NONE;
   }
   return STREQ(idname, ot_idname_transform) == use_transform;
 }
@@ -684,7 +681,9 @@ static bool wm_xr_transform_data_init_pose(bContext *C, XrTransformData *data)
 }
 
 /** Falloff of proportional editing, \a dist is 1 at the selection and 0 at the border. */
-static float wm_xr_transform_falloff(const int prop_mode, const float dist, RandomNumberGenerator &rng)
+static float wm_xr_transform_falloff(const int prop_mode,
+                                     const float dist,
+                                     RandomNumberGenerator &rng)
 {
   switch (prop_mode) {
     case PROP_SHARP:
@@ -853,8 +852,7 @@ static bool wm_xr_transform_data_init(bContext *C, XrTransformData *data)
     data->verts_selected_num = data->verts.size();
     data->vert_center = float3(0.0f);
     for (const BMVert *vert : data->verts) {
-      data->vert_start.append(
-          math::transform_point(obedit->object_to_world(), float3(vert->co)));
+      data->vert_start.append(math::transform_point(obedit->object_to_world(), float3(vert->co)));
       data->vert_center += data->vert_start.last();
     }
     data->vert_center /= float(data->verts.size());
@@ -1035,6 +1033,16 @@ static bool wm_xr_transform_is_valid(const bContext *C, const XrTransformData *d
 {
   if (data->undo_step != wm_xr_tools_undo_step_get(C)) {
     return false;
+  }
+  ViewLayer *view_layer = CTX_data_view_layer(C);
+  BKE_view_layer_synced_ensure(*CTX_data_main(C), CTX_data_scene(C), view_layer);
+  for (const Span<Object *> objects : {data->objects.as_span(), data->pchan_objects.as_span()}) {
+    for (Object *ob : objects) {
+      /* Only compares the pointer, a deleted object is not in the view layer. */
+      if (!BKE_view_layer_base_find(view_layer, ob)) {
+        return false;
+      }
+    }
   }
   if (data->is_started && data->obedit) {
     return data->obedit == CTX_data_edit_object(C) && data->deform.is_valid();
@@ -1817,7 +1825,7 @@ static void WM_OT_xr_transform_grab(wmOperatorType *ot)
   ot->idname = ot_idname_transform;
   ot->description =
       "Select with the VR controller by tapping, or drag the selection to move and rotate it, "
-      "with both hands also scale it. The virtual Shift key of the VR toolbar damps the movement for precise "
+      "with both hands also scale it. The virtual Shift key damps the movement for precise "
       "placement, the virtual Ctrl key toggles snapping";
 
   ot->invoke = wm_xr_transform_grab_invoke;
@@ -2112,15 +2120,18 @@ static void wm_xr_tools_tool_window_call(bContext *C, FunctionRef<void()> fn)
 static void wm_xr_tools_save_as(bContext *C)
 {
   wmXrSessionState *state = wm_xr_tools_state_get(C);
-  wmWindowManager *wm = CTX_wm_manager(C);
   wmWindow *win = CTX_wm_window(C);
   wmOperatorType *ot = WM_operatortype_find("WM_OT_save_as_mainfile", false);
   if (!state || !win || !ot) {
     return;
   }
-  Set<const wmWindow *> windows_prev;
-  for (const wmWindow &window : wm->windows) {
-    windows_prev.add(&window);
+  if (U.filebrowser_display_type == USER_TEMP_SPACE_DISPLAY_FULLSCREEN) {
+    /* It opens in the window itself. */
+    wm_xr_ui_panel_window_show(state, win, 1.5f);
+    state->ui_panel.panels_hidden = false;
+  }
+  else {
+    wm_xr_ui_panel_next_window_show(CTX_wm_manager(C), state);
   }
 
   /* The file browser returns to the context it was opened from, so this has to be an area of the
@@ -2135,16 +2146,6 @@ static void wm_xr_tools_save_as(bContext *C)
   CTX_wm_window_set(C, win);
   CTX_wm_area_set(C, area_prev);
   CTX_wm_region_set(C, region_prev);
-
-  /* Depending on the preferences it opens in the window itself. */
-  wmWindow *win_browser = win;
-  for (wmWindow &window : wm->windows) {
-    if (!windows_prev.contains(&window)) {
-      win_browser = &window;
-    }
-  }
-  state->ui_panel.panels_hidden = false;
-  wm_xr_ui_panel_window_show(state, win_browser, 1.5f);
 }
 
 static void wm_xr_tools_command_exec(bContext *C,

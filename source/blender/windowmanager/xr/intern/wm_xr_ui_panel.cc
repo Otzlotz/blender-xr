@@ -2327,6 +2327,23 @@ static void wm_xr_ui_panel_controller_hit_test(wmXrSessionState *state,
   mul_v3_m4v3(controller.ui_panel_hit_loc, nav_mat, best_hit);
 }
 
+/** Remember a window as checked. \return False if it was already. */
+static bool wm_xr_ui_panel_auto_seen_add(wmXrUiPanelState &ui, const wmWindow *win)
+{
+  for (int i = 0; i < ui.auto_seen_len; i++) {
+    if (ui.auto_seen[i] == win) {
+      return false;
+    }
+  }
+  if (ui.auto_seen_len == int(ARRAY_SIZE(ui.auto_seen))) {
+    /* Forget the oldest. */
+    memmove(ui.auto_seen, ui.auto_seen + 1, sizeof(ui.auto_seen[0]) * (ui.auto_seen_len - 1));
+    ui.auto_seen_len--;
+  }
+  ui.auto_seen[ui.auto_seen_len++] = win;
+  return true;
+}
+
 /**
  * Windows opened from a window shown in VR (preferences, render result, file browser, ...) would
  * otherwise only appear on the desktop. Show them in VR too, once: closing the panel keeps the
@@ -2335,34 +2352,37 @@ static void wm_xr_ui_panel_controller_hit_test(wmXrSessionState *state,
 static void wm_xr_ui_panel_child_windows_show(const wmWindowManager *wm, wmXrSessionState *state)
 {
   wmXrUiPanelState &ui = state->ui_panel;
-  if (wm_xr_ui_panel_count(ui) == 0) {
+  if (wm_xr_ui_panel_count(ui) == 0 && !ui.show_next_window) {
     ui.auto_seen_len = 0;
     return;
   }
   for (const wmWindow &win : wm->windows) {
-    if (!win.parent || wm_xr_ui_panel_index_of_window(ui, &win) != -1 ||
-        wm_xr_ui_panel_index_of_window(ui, win.parent) == -1)
-    {
+    if (!win.parent || wm_xr_ui_panel_index_of_window(ui, &win) != -1) {
       continue;
     }
-    bool seen = false;
-    for (int i = 0; i < ui.auto_seen_len; i++) {
-      seen |= (ui.auto_seen[i] == &win);
-    }
-    if (seen) {
-      continue;
-    }
-    if (ui.auto_seen_len == int(ARRAY_SIZE(ui.auto_seen))) {
-      /* Forget the oldest. */
-      memmove(ui.auto_seen, ui.auto_seen + 1, sizeof(ui.auto_seen[0]) * (ui.auto_seen_len - 1));
-      ui.auto_seen_len--;
-    }
-    ui.auto_seen[ui.auto_seen_len++] = &win;
-
     const int parent_index = wm_xr_ui_panel_index_of_window(ui, win.parent);
-    const float ui_scale = ui.panels[parent_index].win->runtime->xr_ui_scale;
+    if ((parent_index == -1 && !ui.show_next_window) || !wm_xr_ui_panel_auto_seen_add(ui, &win)) {
+      continue;
+    }
+    const float ui_scale = (parent_index != -1) ?
+                               ui.panels[parent_index].win->runtime->xr_ui_scale :
+                               0.0f;
     wm_xr_ui_panel_add(state, const_cast<wmWindow *>(&win), ui_scale > 0.0f ? ui_scale : 1.5f);
+    ui.show_next_window = false;
   }
+}
+
+void wm_xr_ui_panel_next_window_show(const wmWindowManager *wm, wmXrSessionState *state)
+{
+  wmXrUiPanelState &ui = state->ui_panel;
+  /* Not the ones that are open already. */
+  for (const wmWindow &win : wm->windows) {
+    if (win.parent) {
+      wm_xr_ui_panel_auto_seen_add(ui, &win);
+    }
+  }
+  ui.show_next_window = true;
+  ui.panels_hidden = false;
 }
 
 void wm_xr_ui_panel_actions_update(const wmWindowManager *wm, wmXrSessionState *state)
