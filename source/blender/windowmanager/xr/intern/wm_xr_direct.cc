@@ -21,7 +21,6 @@
  * Blender tools.
  */
 
-#include "BLI_kdopbvh.hh"
 #include "BLI_listbase.hh"
 #include "BLI_math_base.hh"
 #include "BLI_math_constants.hh"
@@ -57,7 +56,6 @@
 #include "ED_mesh.hh"
 #include "ED_object.hh"
 #include "ED_select_utils.hh"
-#include "ED_transform_snap_object_context.hh"
 
 #include "GPU_immediate.hh"
 #include "GPU_state.hh"
@@ -414,16 +412,17 @@ static void wm_xr_direct_hover_elem_outline(wmXrHover &hover,
 }
 
 /** Edit mode: the element (of the kind \a elem_type) touched by the tip or hit by the ray. */
-static bool wm_xr_direct_hover_edit_mesh(Object *obedit,
+static bool wm_xr_direct_hover_edit_mesh(bContext *C,
+                                         wmXrSessionState *state,
+                                         Object *obedit,
                                          const char elem_type,
                                          const float tip[3],
                                          const float origin[3],
                                          const float dir[3],
                                          const float scale,
+                                         const bool allow_rebuild,
                                          XrHoverResult &r_result)
 {
-  EditMesh *em = BKE_editmesh_from_object(obedit);
-  BMesh *bm = em->bm;
   float obmat[4][4];
   copy_m4_m4(obmat, obedit->object_to_world().ptr());
 
@@ -432,93 +431,18 @@ static bool wm_xr_direct_hover_edit_mesh(Object *obedit,
   float best_loc[3];
 
   /* Touch: nearest element within reach of the tip. */
-  float best_dist = direct_touch_radius * scale;
-  BMIter iter;
-  if (elem_type == BM_VERT) {
-    BMVert *v;
-    BM_ITER_MESH (v, &iter, bm, BM_VERTS_OF_MESH) {
-      if (BM_elem_flag_test(v, BM_ELEM_HIDDEN)) {
-        continue;
-      }
-      float co[3];
-      wm_xr_direct_vert_world(obmat, v, co);
-      const float d = len_v3v3(co, tip);
-      if (d < best_dist) {
-        best_dist = d;
-        best = reinterpret_cast<BMElem *>(v);
-        copy_v3_v3(best_loc, co);
-      }
-    }
-  }
-  else if (elem_type == BM_EDGE) {
-    BMEdge *e;
-    BM_ITER_MESH (e, &iter, bm, BM_EDGES_OF_MESH) {
-      if (BM_elem_flag_test(e, BM_ELEM_HIDDEN)) {
-        continue;
-      }
-      float a[3], b[3];
-      wm_xr_direct_vert_world(obmat, e->v1, a);
-      wm_xr_direct_vert_world(obmat, e->v2, b);
-      const float d = sqrtf(dist_squared_to_line_segment_v3(tip, a, b));
-      if (d < best_dist) {
-        best_dist = d;
-        best = reinterpret_cast<BMElem *>(e);
-        closest_to_line_segment_v3(best_loc, tip, a, b);
-      }
-    }
-  }
-  else {
-    for (const std::array<BMLoop *, 3> &tri : em->looptris) {
-      BMFace *f = tri[0]->f;
-      if (BM_elem_flag_test(f, BM_ELEM_HIDDEN)) {
-        continue;
-      }
-      float a[3], b[3], c[3], closest[3];
-      wm_xr_direct_vert_world(obmat, tri[0]->v, a);
-      wm_xr_direct_vert_world(obmat, tri[1]->v, b);
-      wm_xr_direct_vert_world(obmat, tri[2]->v, c);
-      closest_on_tri_to_point_v3(closest, tip, a, b, c);
-      const float d = len_v3v3(closest, tip);
-      if (d < best_dist) {
-        best_dist = d;
-        best = reinterpret_cast<BMElem *>(f);
-        copy_v3_v3(best_loc, closest);
-      }
-    }
-  }
+  best = wm_xr_scene_edit_mesh_nearest(
+      C, state, obedit, elem_type, tip, direct_touch_radius * scale, allow_rebuild, best_loc);
   by_touch = (best != nullptr);
 
   /* Ray: the nearest hit face, then its nearest vertex or edge. */
   if (!best) {
-    float imat[4][4], local_origin[3], local_dir[3];
-    invert_m4_m4(imat, obmat);
-    mul_v3_m4v3(local_origin, imat, origin);
-    copy_v3_v3(local_dir, dir);
-    mul_mat3_m4_v3(imat, local_dir);
-
-    BMFace *hit_face = nullptr;
-    float hit_local[3];
-    float best_lambda = FLT_MAX;
-    for (const std::array<BMLoop *, 3> &tri : em->looptris) {
-      BMFace *f = tri[0]->f;
-      if (BM_elem_flag_test(f, BM_ELEM_HIDDEN)) {
-        continue;
-      }
-      float lambda, uv[2];
-      if (isect_ray_tri_v3(
-              local_origin, local_dir, tri[0]->v->co, tri[1]->v->co, tri[2]->v->co, &lambda, uv) &&
-          lambda > 0.0f && lambda < best_lambda)
-      {
-        best_lambda = lambda;
-        hit_face = f;
-        madd_v3_v3v3fl(hit_local, local_origin, local_dir, lambda);
-      }
-    }
+    float hit[3];
+    BMFace *hit_face = wm_xr_scene_edit_mesh_ray_cast(
+        C, state, obedit, origin, dir, allow_rebuild, hit);
     if (!hit_face) {
       return false;
     }
-    float hit[3];
-    mul_v3_m4v3(hit, obmat, hit_local);
     copy_v3_v3(best_loc, hit);
     if (elem_type == BM_FACE) {
       best = reinterpret_cast<BMElem *>(hit_face);
@@ -617,6 +541,7 @@ static void wm_xr_direct_hover_object_outline(wmXrHover &hover, const Object *ob
 
 /** Object mode: the object touched by the tip (smallest box) or hit by the ray. */
 static bool wm_xr_direct_hover_object(bContext *C,
+                                      wmXrSessionState *state,
                                       const float tip[3],
                                       const float origin[3],
                                       const float dir[3],
@@ -633,53 +558,37 @@ static bool wm_xr_direct_hover_object(bContext *C,
   bool by_touch = false;
   float best_volume = FLT_MAX;
   const float pad = direct_touch_radius * scale * 0.5f;
-  for (Base &base : *BKE_view_layer_object_bases_get(view_layer)) {
-    if (!BASE_SELECTABLE(v3d, &base)) {
-      continue;
+  /* The padding is along the axes of the objects, so up to the diagonal of a cube away. */
+  wm_xr_scene_objects_near(C, state, tip, pad * float(M_SQRT3) * 1.01f, [&](Object *ob) {
+    const Base *base = BKE_view_layer_base_find(view_layer, ob);
+    if (!base || !BASE_SELECTABLE(v3d, base)) {
+      return;
     }
-    if (!wm_xr_direct_object_contains(base.object, tip, pad)) {
-      continue;
+    if (!wm_xr_direct_object_contains(ob, tip, pad)) {
+      return;
     }
     float corners[8][3];
     float volume = 0.0f;
-    if (wm_xr_direct_object_corners(base.object, corners)) {
+    if (wm_xr_direct_object_corners(ob, corners)) {
       volume = len_v3v3(corners[0], corners[1]) * len_v3v3(corners[0], corners[2]) *
                len_v3v3(corners[0], corners[4]);
     }
     if (volume < best_volume) {
       best_volume = volume;
-      best = base.object;
+      best = ob;
     }
-  }
+  });
   float location[3];
   if (best) {
     by_touch = true;
     copy_v3_v3(location, tip);
   }
   else {
-    Depsgraph *depsgraph = CTX_data_ensure_evaluated_depsgraph(C);
-    ed::transform::SnapObjectContext *sctx = ed::transform::snap_object_context_create();
-    ed::transform::SnapObjectParams params{};
-    params.snap_target_select = SCE_SNAP_TARGET_ONLY_SELECTABLE;
-    float ray_dist = BVH_RAYCAST_DIST_MAX;
-    float normal[3], obmat[4][4];
-    int index;
-    const Object *ob_eval = nullptr;
-    ed::transform::snap_object_project_ray_ex(sctx,
-                                              depsgraph,
-                                              nullptr,
-                                              &params,
-                                              origin,
-                                              dir,
-                                              &ray_dist,
-                                              location,
-                                              normal,
-                                              &index,
-                                              &ob_eval,
-                                              obmat);
-    ed::transform::snap_object_context_destroy(sctx);
-    if (ob_eval) {
-      Object *ob = const_cast<Object *>(DEG_get_original(ob_eval));
+    float ray_dist, normal[3];
+    if (const Object *ob_hit = wm_xr_scene_ray_cast(
+            C, state, origin, dir, true, &ray_dist, location, normal))
+    {
+      Object *ob = const_cast<Object *>(ob_hit);
       Base *base = BKE_view_layer_base_find(view_layer, ob);
       if (base && BASE_SELECTABLE(v3d, base)) {
         best = ob;
@@ -831,13 +740,14 @@ static bool wm_xr_direct_hover_bone(bContext *C,
 
 /**
  * What \a controller points at or touches, for the tool \a tool. Handles are only found for
- * grabbing (\a with_handles).
+ * grabbing (\a with_handles). For \a allow_rebuild see #wm_xr_scene_edit_mesh_nearest.
  */
 static void wm_xr_direct_hover_find(bContext *C,
-                                    const wmXrSessionState *state,
+                                    wmXrSessionState *state,
                                     const wmXrController &controller,
                                     const int tool,
                                     const bool with_handles,
+                                    const bool allow_rebuild,
                                     XrHoverResult &r_result)
 {
   r_result = XrHoverResult();
@@ -862,15 +772,23 @@ static void wm_xr_direct_hover_find(bContext *C,
   }
   if (Object *obedit = wm_xr_direct_edit_mesh_get(C)) {
     const short selectmode = CTX_data_scene(C)->toolsettings->selectmode;
-    wm_xr_direct_hover_edit_mesh(
-        obedit, wm_xr_direct_tool_elem_type(tool, selectmode), tip, origin, dir, scale, r_result);
+    wm_xr_direct_hover_edit_mesh(C,
+                                 state,
+                                 obedit,
+                                 wm_xr_direct_tool_elem_type(tool, selectmode),
+                                 tip,
+                                 origin,
+                                 dir,
+                                 scale,
+                                 allow_rebuild,
+                                 r_result);
     return;
   }
   if (CTX_data_edit_object(C)) {
     /* Other edit modes: not supported yet. */
     return;
   }
-  wm_xr_direct_hover_object(C, tip, origin, dir, scale, r_result);
+  wm_xr_direct_hover_object(C, state, tip, origin, dir, scale, r_result);
 }
 
 /** \} */
@@ -1001,7 +919,7 @@ int wm_xr_direct_grab_select(bContext *C,
     return XR_HOVER_NONE;
   }
   XrHoverResult result;
-  wm_xr_direct_hover_find(C, state, *controller, XR_HAND_TOOL_HAND, true, result);
+  wm_xr_direct_hover_find(C, state, *controller, XR_HAND_TOOL_HAND, true, true, result);
   controller->hover = result.hover;
   if (result.hover.type == XR_HOVER_NONE || result.hover.type == XR_HOVER_HANDLE) {
     return result.hover.type;
@@ -1054,15 +972,8 @@ static void wm_xr_direct_handles_update(bContext *C, wmXrSessionState *state, co
     ob_axes = obact;
   }
   else if (Object *obedit = wm_xr_direct_edit_mesh_get(C)) {
-    const float4x4 &obmat = obedit->object_to_world();
-    BMIter iter;
-    BMVert *v;
-    BM_ITER_MESH (v, &iter, BKE_editmesh_from_object(obedit)->bm, BM_VERTS_OF_MESH) {
-      if (BM_elem_flag_test(v, BM_ELEM_SELECT) && !BM_elem_flag_test(v, BM_ELEM_HIDDEN)) {
-        add_v3_v3(center, math::transform_point(obmat, float3(v->co)));
-        count++;
-      }
-    }
+    /* The median already. */
+    count = wm_xr_scene_edit_mesh_selection_center(C, state, obedit, center) ? 1 : 0;
     ob_axes = obedit;
   }
   else if (!CTX_data_edit_object(C)) {
@@ -1109,6 +1020,10 @@ void wm_xr_direct_update(bContext *C, wmXrSessionState *state)
   if (state->tools.mode != XR_TOOL_MODE_DIRECT) {
     return;
   }
+  bool is_gesture = false;
+  for (const wmXrController &controller : state->controllers) {
+    is_gesture |= controller.gesture_action != nullptr;
+  }
   for (wmXrController &controller : state->controllers) {
     /* Not while pointing at the VR UI or while a gesture (grab, hand tool) runs. */
     if (controller.ui_panel_hit || controller.gesture_action) {
@@ -1116,7 +1031,7 @@ void wm_xr_direct_update(bContext *C, wmXrSessionState *state)
     }
     const int tool = wm_xr_direct_hand_tool_get(state, controller.subaction_path);
     XrHoverResult result;
-    wm_xr_direct_hover_find(C, state, controller, tool, true, result);
+    wm_xr_direct_hover_find(C, state, controller, tool, true, !is_gesture, result);
     controller.hover = result.hover;
   }
 }
@@ -1456,7 +1371,7 @@ static wmOperatorStatus wm_xr_hand_tool_invoke(bContext *C, wmOperator *op, cons
   op->customdata = data;
 
   XrHoverResult result;
-  wm_xr_direct_hover_find(C, state, *controller, tool, false, result);
+  wm_xr_direct_hover_find(C, state, *controller, tool, false, true, result);
   Object *obedit = wm_xr_direct_edit_mesh_get(C);
 
   /* Pose mode: only the hand and the selection brush work on bones, the modeling tools select

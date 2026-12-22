@@ -14,6 +14,7 @@
 #include "GHOST_IXrContext.hh"
 #include "GHOST_Types.hh"
 
+#include "BLI_function_ref.hh"
 #include "BLI_math_vector_types.hh"
 #include "BLI_span.hh"
 
@@ -615,6 +616,8 @@ struct wmXrSessionState {
   wmXrToolsState tools;
   wmXrToolWindowState tool_window;
   wmXrGesturesState gestures;
+  /** Created when needed, see `wm_xr_ray_cast.cc`. */
+  struct wmXrSceneCache *scene_cache;
 
   /** Last known viewer pose (centroid of eyes, in world space) stored for queries. */
   GHOST_XrPose viewer_pose;
@@ -965,6 +968,7 @@ void wm_xr_ui_draw_ring_sector(float center_x,
 void wm_xr_tools_operatortypes_register();
 /** Per update, before dispatching actions: find out what each controller's ray points at. */
 void wm_xr_tools_update(bContext *C, wmXrSessionState *state);
+
 /* `wm_xr_direct.cc` */
 
 void wm_xr_direct_update(bContext *C, wmXrSessionState *state);
@@ -1020,6 +1024,65 @@ bool wm_xr_tools_action_is_allowed(const wmXrSessionState *state,
 void wm_xr_tools_command_add(wmXrSessionState *state, int command, const float location[3]);
 /** Add an event to \a win that runs the queued commands (with a context), if needed. */
 void wm_xr_tools_command_event_ensure(wmXrSessionState *state, wmWindow *win);
+
+/* `wm_xr_ray_cast.cc` */
+
+struct BMElem;
+struct BMFace;
+/** Lookup data of the scene for rays and touching, kept until the scene changes. */
+struct wmXrSceneCache;
+void wm_xr_scene_cache_free(wmXrSessionState *state);
+/**
+ * Cast a ray (\a dir is normalized) on the visible objects and instances of the scene, including
+ * the meshes in edit mode as they are drawn.
+ * \param r_dist, r_location, r_normal: The surface hit (world space), only set if something was hit.
+ * \return The original object that was hit or null. This is the instanced object for instances, it
+ * may not be in the view layer.
+ */
+const Object *wm_xr_scene_ray_cast(bContext *C,
+                                   wmXrSessionState *state,
+                                   const float origin[3],
+                                   const float dir[3],
+                                   bool only_selectable,
+                                   float *r_dist,
+                                   float r_location[3],
+                                   float r_normal[3]);
+/**
+ * The vertex, edge or face (\a elem_type) of a mesh in edit mode closest to \a co, within
+ * \a radius (world space). \return Null if there is none.
+ * \param allow_rebuild: False while the geometry changes on every update: large meshes that
+ * changed are not looked up then.
+ */
+BMElem *wm_xr_scene_edit_mesh_nearest(bContext *C,
+                                      wmXrSessionState *state,
+                                      Object *obedit,
+                                      char elem_type,
+                                      const float co[3],
+                                      float radius,
+                                      bool allow_rebuild,
+                                      float r_location[3]);
+/** The first face of a mesh in edit mode along a ray (\a dir is normalized), null if none. */
+BMFace *wm_xr_scene_edit_mesh_ray_cast(bContext *C,
+                                       wmXrSessionState *state,
+                                       Object *obedit,
+                                       const float origin[3],
+                                       const float dir[3],
+                                       bool allow_rebuild,
+                                       float r_location[3]);
+/**
+ * Median of the selected vertices of a mesh in edit mode (world space), only set if there are any.
+ * \return The number of selected vertices.
+ */
+int wm_xr_scene_edit_mesh_selection_center(bContext *C,
+                                           wmXrSessionState *state,
+                                           Object *obedit,
+                                           float r_center[3]);
+/** Visible objects whose world space bounding box is within \a radius of \a co. */
+void wm_xr_scene_objects_near(bContext *C,
+                              wmXrSessionState *state,
+                              const float co[3],
+                              float radius,
+                              FunctionRef<void(Object *ob)> fn);
 
 /* `wm_xr_ui_panel.cc` */
 
