@@ -2466,6 +2466,12 @@ void wm_xr_ui_panel_actions_update(const wmWindowManager *wm, wmXrSessionState *
       }
     }
 
+    if (pointer && panel.press_path[0] == '\0' &&
+        wm_xr_tool_window_cursor_is_locked(state, panel.win, pointer->subaction_path))
+    {
+      continue;
+    }
+
     if (pointer) {
       int xy[2];
       if (wm_xr_ui_panel_controller_cursor_get(panel, *pointer, xy) != XR_UI_SNAP_NONE &&

@@ -615,6 +615,15 @@ static bool wm_xr_tool_window_panel_in_use(const wmXrSessionState *state,
   return false;
 }
 
+bool wm_xr_tool_window_cursor_is_locked(const wmXrSessionState *state,
+                                        const wmWindow *win,
+                                        const char *subaction_path)
+{
+  const wmXrToolWindowState &tw = state->tool_window;
+  return win && win == tw.win && tw.is_active && tw.is_busy && !tw.has_popup &&
+         !STREQ((tw.press_path[0] != '\0') ? tw.press_path : tw.pointer_path, subaction_path);
+}
+
 /** Update the brush for the overlays in VR, with the context of the tool window. */
 static void wm_xr_tool_window_overlay_update(bContext *C,
                                              wmXrSessionState *state,
@@ -888,7 +897,12 @@ void wm_xr_tool_window_update(bContext *C, wmXrSessionState *state)
     return;
   }
 
-  if (!is_pending && !is_panel_sync && (tw.has_popup || panel_in_use)) {
+  /* While working in the scene, only the working hand counts: the other one often rests pointing
+   * at the panel. */
+  const bool panel_blocks = frozen ?
+                                wm_xr_tool_window_panel_in_use(state, pointer->subaction_path) :
+                                (panel_in_use && tw.brush.press_path[0] == '\0');
+  if (!is_pending && !is_panel_sync && (tw.has_popup || panel_blocks)) {
     /* The window is operated through its VR panel, leave the cursor alone. */
     tw.is_frozen = frozen;
     return;
@@ -1089,8 +1103,11 @@ bool wm_xr_tool_window_mouse_button(wmXrSessionState *state,
     return false;
   }
 
-  if (!STREQ(tw.pointer_path, controller.subaction_path) && !tw.is_frozen) {
-    /* The other hand clicks: move the view to it first (keeping the depth of the other ray). */
+  if (!tw.is_frozen && (!STREQ(tw.pointer_path, controller.subaction_path) ||
+                        wm_xr_tool_window_panel_in_use(state)))
+  {
+    /* The view didn't follow this hand, because the other one clicked last or points at the panel:
+     * move the view to it first (keeping the depth of the other ray). */
     const wmWindowManager *wm = G_MAIN ? G_MAIN->wm.first() : nullptr;
     const Scene *scene = WM_window_get_active_scene(tw.win);
     if (wm && scene) {

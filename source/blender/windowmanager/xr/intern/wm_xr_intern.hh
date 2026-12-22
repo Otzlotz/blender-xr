@@ -1291,6 +1291,13 @@ bool wm_xr_tool_window_key_send(wmXrSessionState *state,
                                 int modifier);
 /** Mouse wheel step for the operator running in the tool window. \return True if sent. */
 bool wm_xr_tool_window_wheel(wmXrSessionState *state, int direction);
+/**
+ * Whether a tool running in the scene moves the cursor of \a win. Pointing at its panel with the
+ * other hand must not move it then.
+ */
+bool wm_xr_tool_window_cursor_is_locked(const wmXrSessionState *state,
+                                        const wmWindow *win,
+                                        const char *subaction_path);
 /** Cursor of the tool window if \a win is the tool window, for keys of the virtual keyboard. */
 bool wm_xr_tool_window_cursor_get(const wmXrSessionState *state,
                                   const wmWindow *win,
