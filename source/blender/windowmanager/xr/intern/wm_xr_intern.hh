@@ -8,16 +8,20 @@
 
 #pragma once
 
+#include <optional>
+
 #include "CLG_log.h"
 
 #include "GHOST_IContext.hh"
 #include "GHOST_IXrContext.hh"
 #include "GHOST_Types.hh"
 
+#include "BLI_function_ref.hh"
 #include "BLI_math_vector_types.hh"
 #include "BLI_span.hh"
 
 #include "DNA_listBase.h"
+#include "DNA_scene_types.h"
 #include "DNA_vec_types.h"
 #include "DNA_xr_types.h"
 
@@ -27,9 +31,11 @@ namespace blender {
 
 struct bContext;
 struct ARegion;
+struct Brush;
 struct Camera;
 struct GPUOffScreen;
 struct Object;
+struct Paint;
 struct wmWindow;
 struct wmWindowManager;
 struct wmXrActionSet;
@@ -333,29 +339,24 @@ enum eXrUiCommand {
   XR_UI_COMMAND_MODE_POSE,
   /** Activate a tool of the toolbar: the index into the VR tool list is added to this. */
   XR_UI_COMMAND_TOOL_SET_FIRST = 1000,
+  /** Activate a brush: the index into the VR brush list is added to this. */
+  XR_UI_COMMAND_BRUSH_SET_FIRST = 2000,
+  /**
+   * Change the snap settings of the scene: the snap element (#eSnapMode) is added to this,
+   * #SCE_SNAP_TO_NONE turns snapping off.
+   */
+  XR_UI_COMMAND_SNAP_SET_FIRST = 10000,
+  /** Same, but add or remove the element (Shift-click on the desktop). */
+  XR_UI_COMMAND_SNAP_EXTEND_FIRST = 20000,
 };
 
 /** Maximum number of queued commands of the VR UI, see #wmXrToolsState. */
 #define XR_UI_COMMANDS_MAX 16
 
-enum eXrToolMode {
-  /**
-   * Direct editing in the scene (default): the controllers point at or touch objects (mesh
-   * elements in edit mode), the trigger uses the tool in the hand (#eXrHandTool), the grip grabs,
-   * handles at the selection move, rotate and scale it (see `wm_xr_direct.cc`).
-   */
-  XR_TOOL_MODE_DIRECT = 0,
-  /**
-   * Fallback for everything else: trigger and B/Y are the mouse buttons of a 3D viewport whose
-   * view follows the controller ray, so the active Blender tool and all shortcuts work in VR (see
-   * `wm_xr_tool_window.cc`).
-   */
-  XR_TOOL_MODE_BLENDER = 1,
-  /** Trigger teleports. */
-  XR_TOOL_MODE_TELEPORT = 2,
-};
-
-/** Tool held in a hand in #XR_TOOL_MODE_DIRECT, used with the trigger. */
+/**
+ * Tool held in a hand, used with the trigger. Not used while the trigger is the mouse button of
+ * the active Blender tool, see #wm_xr_tools_trigger_uses_blender().
+ */
 enum eXrHandTool {
   /** Select by pointing or touching (tap), grab with the grip. */
   XR_HAND_TOOL_HAND = 0,
@@ -372,7 +373,7 @@ enum eXrHandTool {
 };
 #define XR_HAND_TOOL_COUNT 6
 
-/** What a controller points at or touches in #XR_TOOL_MODE_DIRECT. */
+/** What a controller points at or touches, the grip grabs it. */
 enum eXrHoverType {
   XR_HOVER_NONE = 0,
   XR_HOVER_OBJECT,
@@ -383,17 +384,6 @@ enum eXrHoverType {
   XR_HOVER_HANDLE,
   /** A bone in pose mode. */
   XR_HOVER_BONE,
-};
-
-/** What transforms snap to (#wmXrToolsState::snap_target). */
-enum eXrSnapTarget {
-  /** Increments: location, rotation and scale steps (see #WM_OT_xr_transform_grab). */
-  XR_SNAP_TARGET_INCREMENT = 0,
-  /**
-   * Vertices: the moved geometry (vertices, object origins, bone heads) closest to a vertex of
-   * the other geometry jumps onto it, only the location snaps (see `wm_xr_snap.cc`).
-   */
-  XR_SNAP_TARGET_VERTEX = 1,
 };
 
 /** Handles at the selection: for each axis an arrow (move), a ring (rotate) and a cube (scale). */
@@ -424,30 +414,64 @@ struct wmXrHover {
   bool points_are_segments;
 };
 
-/** Transform handles at the selection in #XR_TOOL_MODE_DIRECT. */
+/** Transform handles at the selection. */
 struct wmXrDirectHandles {
   bool visible;
   float center[3];
   /** Unit axes (global or local, see #wmXrToolsState::constraint_local). */
   float axes[3][3];
-  /** Size in world units. */
+  /** Size in world units, grows with the distance to the viewer. */
   float size;
+  /** Distances of the elements to #center, for each axis (`wm_xr_direct_handles_place()`). */
+  float dist_move[3];
+  float dist_scale[3];
+  float radius_rotate[3];
+};
+
+/** Vibration of a controller as feedback, see #wm_xr_tools_haptic(). */
+enum eXrHaptic {
+  /** The controller points at or touches something else than before. */
+  XR_HAPTIC_HOVER = 0,
+  /** Something was grabbed. */
+  XR_HAPTIC_GRAB,
+  /** The grabbed geometry snapped. */
+  XR_HAPTIC_SNAP,
 };
 
 /** Settings of the VR tools (selection, transform), changed with the radial menu. */
 struct wmXrToolsState {
-  /** #eXrToolMode. */
-  int mode;
+  /**
+   * The trigger uses the active tool of Blender's toolbar instead of the tools in the hands.
+   * Turned on by choosing a toolbar tool, off by choosing a hand tool or changing the mode.
+   */
+  bool use_blender_tool;
+  /**
+   * The hand tools work in the current mode (objects, mesh editing, posing). In all other modes
+   * (sculpting, painting, ...) the trigger always uses the active Blender tool.
+   */
+  bool hand_tools_supported;
+  /** The next trigger press teleports, then the trigger uses the tool again. */
+  bool teleport_next;
+  /** The teleport of #teleport_next is running (trigger held). */
+  bool teleport_running;
+  /** Active toolbar tool in the mode #ctx_mode, to notice when another one is chosen. */
+  char active_tool[64]; /* #MAX_NAME. */
+  /** Workspace that #active_tool belongs to. Only compared, never dereferenced. */
+  const void *active_tool_workspace;
   /** Axes the transform tool is constrained to (bit 0: X, bit 1: Y, bit 2: Z), 0 for none. */
   int constraint_axes;
   /** Constraint axes are the object's local axes instead of global ones. */
   bool constraint_local;
-  /** Snap transforms (the virtual Ctrl key inverts this). */
+  /**
+   * Copies of the snap settings of the scene for the menu (#ToolSettings::snap_flag and
+   * #ToolSettings::snap_mode), updated by #wm_xr_tools_update().
+   */
   bool snap;
-  /** What to snap to (#eXrSnapTarget). */
-  int snap_target;
-  /** Vertex snapping of a running grab: the snapped source and target (world space). */
+  eSnapMode snap_mode;
+  /** Geometry snapping of a running grab: the snapped source and target (world space). */
   bool snap_point_visible;
+  /** What it snapped to: #SCE_SNAP_TO_POINT, #SCE_SNAP_TO_EDGE or #SCE_SNAP_TO_FACE. */
+  eSnapMode snap_point_type;
   float snap_point_source[3];
   float snap_point_target[3];
   /** The active object is an armature (offers pose mode in the mode menu). */
@@ -455,19 +479,16 @@ struct wmXrToolsState {
   /** Object mode of the context (#eContextObjectMode) at the last update, for the tool menu. */
   int ctx_mode;
 
-  /** #XR_TOOL_MODE_DIRECT: tool held by the left and right hand (#eXrHandTool). */
+  /** Tool held by the left and right hand (#eXrHandTool). */
   int hand_tool[2];
+  /**
+   * Sculpt and paint modes: the left hand holds the brush and the right hand smooths (default: the
+   * other way around).
+   */
+  bool brush_left_hand;
   /** Radius of the selection brush in real meters. */
   float brush_radius;
   wmXrDirectHandles handles;
-  /** Preview lines of a running hand tool (world space pairs), e.g. the bevel width. */
-  float preview_lines[64][2][3];
-  int preview_lines_len;
-  /** Preview of the loop cut of the chisel (`EditMesh_PreSelEdgeRing`), object space. */
-  void *preview_edgering;
-  float preview_edgering_mat[4][4];
-  bool preview_edgering_visible;
-
   /**
    * Commands from VR-only buttons (radial and wrist menu) that need a context, e.g. undo or adding
    * objects. They are queued while handling XR actions and run by #WM_OT_xr_ui_command.
@@ -482,8 +503,59 @@ struct wmXrToolsState {
 
 /**
  * The VR Tool View: a window with a 3D viewport whose view follows the controller ray, it receives
- * the mouse and key events of the VR tool mode #XR_TOOL_MODE_BLENDER (see `wm_xr_tool_window.cc`).
+ * the mouse and key events for Blender's own tools (see `wm_xr_tool_window.cc`).
  */
+/** What the thumbstick of the brush hand does, chosen when it is pushed (`wm_xr_brush.cc`). */
+enum eXrBrushStick {
+  XR_BRUSH_STICK_CENTER = 0,
+  /** Pushed while pointing at the surface: size (up/down) or strength (left/right). */
+  XR_BRUSH_STICK_SIZE,
+  XR_BRUSH_STICK_STRENGTH,
+  /** Pushed while pointing elsewhere: flies as usual. */
+  XR_BRUSH_STICK_FLY,
+};
+
+/** Brushes in sculpt and paint modes, see `wm_xr_brush.cc`. */
+struct wmXrBrushState {
+  /** The active tool is a brush (updated by the tool window), and its name. */
+  bool tool_is_brush;
+  char name[64];
+  /**
+   * Strokes with the brush can be continued from another view, see
+   * #wm_xr_brush_stroke_leaves_view.
+   */
+  bool can_continue_stroke;
+
+  /**
+   * Trigger press that starts a stroke on the next update, after the view was moved to the
+   * controller \a press_path (empty if none).
+   */
+  char press_path[64];
+  int press_modifier;
+  float press_pressure;
+  double press_time;
+  /** The trigger was let go already: only a single dab. */
+  bool press_released;
+
+  /** Controller that holds B/Y to invert the brush, empty if none. A tap opens the settings. */
+  char invert_path[64];
+  double invert_time;
+  bool invert_used;
+
+  /** #eXrBrushStick. */
+  int stick;
+  double stick_time;
+  /** Show the strength in the brush circle until this time (seconds). */
+  double strength_draw_until;
+  float strength;
+
+  /** Aim direction (world space) of the hand when the view was set. */
+  float view_dir[3];
+  /** Where the hand holds the running stroke (world space). */
+  bool has_point;
+  float point[3];
+};
+
 struct wmXrToolWindowState {
   /** The window, null if not open. May be closed at any time. */
   wmWindow *win;
@@ -491,6 +563,32 @@ struct wmXrToolWindowState {
   bool open_requested;
   /** Show the window as VR panel on the next update. */
   bool panel_requested;
+  /** The panel was shown once for using the toolbar tools (it may be closed since). */
+  bool panel_offered;
+  /** The panel is only shown for a menu that is open in the window. */
+  bool panel_for_popup;
+  /** Updates since the menu closed, the next one may open right away (sub-menus, dialogs). */
+  int popup_closed_updates;
+
+  /**
+   * The view and cursor follow the controller: the trigger uses the Blender tools or #is_busy.
+   * Otherwise the window is idle.
+   */
+  bool is_active;
+  /** An operator runs in the window (or is about to), the hand tools have to wait. */
+  bool is_busy;
+  /** A menu is open in the window. */
+  bool has_popup;
+  /** The view was placed for using the idle window through its panel. */
+  bool panel_view_synced;
+
+  /**
+   * Key or #RIGHTMOUSE to send as soon as the window is open and its view is at the controller
+   * #pending_path, 0 if none. So shortcuts and the context menu work with every tool in the hand.
+   */
+  int pending_type;
+  int pending_modifier;
+  char pending_path[64];
 
   /** Controller that moves the cursor. */
   char pointer_path[64];
@@ -542,6 +640,8 @@ struct wmXrToolWindowState {
    * is no longer used in VR. 0 if the size was not changed.
    */
   int brush_size_orig;
+
+  wmXrBrushState brush;
 
   /** The view moved since the window was last redrawn. */
   bool redraw_pending;
@@ -623,6 +723,8 @@ struct wmXrSessionState {
   wmXrToolsState tools;
   wmXrToolWindowState tool_window;
   wmXrGesturesState gestures;
+  /** Created when needed, see `wm_xr_ray_cast.cc`. */
+  struct wmXrSceneCache *scene_cache;
 
   /** Last known viewer pose (centroid of eyes, in world space) stored for queries. */
   GHOST_XrPose viewer_pose;
@@ -791,10 +893,15 @@ struct wmXrController {
    */
   const wmXrAction *gesture_action;
 
-  /** The aim ray hits a selected object (or the edited object), grabbing transforms it. */
-  bool tool_grab_hit;
-  /** What the controller points at or touches (#XR_TOOL_MODE_DIRECT). */
+  /** What the controller points at or touches. */
   wmXrHover hover;
+  /** Identifies what #hover is, to notice changes. Only compared, never dereferenced. */
+  const void *hover_target;
+  /** Time (seconds) of the last vibration for a changed #hover_target. */
+  double hover_haptic_time;
+  /** Last aim pose (world space) that pointed into the scene and not at the VR UI. */
+  float aim_mat_scene[4][4];
+  bool has_aim_mat_scene;
   /** Tip of the controller (or of the tool it holds), world space. */
   float tip[3];
   /** Last value of the trigger (VR UI click action), 0 if unknown. */
@@ -971,8 +1078,22 @@ void wm_xr_ui_draw_ring_sector(float center_x,
 /* `wm_xr_tools.cc` */
 
 void wm_xr_tools_operatortypes_register();
-/** Per update, before dispatching actions: find out what each controller's ray points at. */
+/** Per update, before dispatching actions: mode and active tool, which decide what the trigger
+ * does. */
 void wm_xr_tools_update(bContext *C, wmXrSessionState *state);
+/**
+ * Whether the trigger is the mouse button of the active Blender tool in the VR Tool View: when a
+ * toolbar tool was chosen, in modes without hand tools and while a Blender operator runs.
+ */
+bool wm_xr_tools_trigger_uses_blender(const wmXrSessionState *state);
+/** Whether a controller grabs or uses a hand tool, the scene must not change otherwise then. */
+bool wm_xr_tools_gesture_running(const wmXrSessionState *state);
+/** Short vibration of a controller. */
+void wm_xr_tools_haptic(wmXrData *xr,
+                        const wmXrSessionState *state,
+                        const char *subaction_path,
+                        eXrHaptic type);
+
 /* `wm_xr_direct.cc` */
 
 void wm_xr_direct_update(bContext *C, wmXrSessionState *state);
@@ -984,7 +1105,7 @@ void wm_xr_direct_free(wmXrSessionState *state);
 int wm_xr_direct_hand_index(const char *subaction_path);
 const char *wm_xr_direct_hand_tool_label(int tool);
 /**
- * Select what the controller points at or touches, before grabbing it (#XR_TOOL_MODE_DIRECT).
+ * Select what the controller points at or touches, before grabbing it.
  * \return The hover type that was found.
  */
 int wm_xr_direct_grab_select(bContext *C,
@@ -995,39 +1116,116 @@ void wm_xr_direct_operatortypes_register();
 
 /* `wm_xr_snap.cc` */
 
-/** Vertices to snap to, collected once at the start of a grab. */
+/** Objects to snap to, collected once at the start of a grab. */
 struct wmXrSnapTargets;
+/** Does \a mode have elements that #wm_xr_snap_targets_find() can find? */
+bool wm_xr_snap_mode_is_geometry(eSnapMode mode);
 /**
- * Collect the vertices of the visible objects (and origins of objects without geometry) to snap
- * to, in world space. Left out: \a exclude (moved objects, their children move along) and the
- * selected vertices of the mesh in edit mode (they move).
+ * Collect the visible objects to snap to, following the target options of the snap settings. Left
+ * out: \a exclude (moved objects, their children move along) and the elements with selected
+ * vertices of the mesh in edit mode (they move).
  */
 wmXrSnapTargets *wm_xr_snap_targets_create(bContext *C, Span<const Object *> exclude);
 void wm_xr_snap_targets_free(wmXrSnapTargets *targets);
 /**
- * The pair of a moved point (\a sources, world space) and a target within \a radius that are
- * closest to each other. \return False if there is none.
+ * The pair of a moved point (\a sources, world space) and a point on the elements in \a mode that
+ * are closest to each other within \a radius. Points (vertices, centers) are preferred over edges
+ * and edges over faces.
+ * \return What was found: #SCE_SNAP_TO_POINT, #SCE_SNAP_TO_EDGE, #SCE_SNAP_TO_FACE or
+ * #SCE_SNAP_TO_NONE.
  */
-bool wm_xr_snap_targets_find(const wmXrSnapTargets *targets,
-                             Span<float3> sources,
-                             float radius,
-                             int *r_source,
-                             float r_target[3]);
+eSnapMode wm_xr_snap_targets_find(bContext *C,
+                                  wmXrSnapTargets *targets,
+                                  eSnapMode mode,
+                                  Span<float3> sources,
+                                  float radius,
+                                  int *r_source,
+                                  float r_target[3]);
 /** Snap distance in world units (a few centimeters in real space). */
 float wm_xr_snap_radius(const wmWindowManager *wm, const wmXrSessionState *state);
 
 /**
- * Whether an action may start for this controller with the current tool settings, e.g. the
- * trigger either selects or teleports, and the grip either transforms the object the ray points
- * at or navigates.
+ * Whether an action may start for this controller: the trigger uses the hand tool, the Blender
+ * tool or teleports, the grip either grabs what the controller points at or navigates.
  */
 bool wm_xr_tools_action_is_allowed(const wmXrSessionState *state,
                                    const wmXrAction *action,
                                    const wmXrController *controller);
+/**
+ * Choose the snap element \a mode like in the snap settings of the desktop: only it, or with
+ * \a extend add or remove it. #SCE_SNAP_TO_NONE turns snapping off.
+ */
+void wm_xr_tools_snap_settings_change(eSnapMode mode,
+                                      bool extend,
+                                      bool &r_snap,
+                                      eSnapMode &r_snap_mode);
 /** Queue a command of a VR-only button, \a location is in world space (may be null). */
 void wm_xr_tools_command_add(wmXrSessionState *state, int command, const float location[3]);
 /** Add an event to \a win that runs the queued commands (with a context), if needed. */
 void wm_xr_tools_command_event_ensure(wmXrSessionState *state, wmWindow *win);
+
+/* `wm_xr_ray_cast.cc` */
+
+struct BMElem;
+struct BMFace;
+/** Lookup data of the scene for rays and touching, kept until the scene changes. */
+struct wmXrSceneCache;
+void wm_xr_scene_cache_free(wmXrSessionState *state);
+/**
+ * Cast a ray (\a dir is normalized) on the visible objects and instances of the scene, including
+ * the meshes in edit mode as they are drawn.
+ * \param r_dist, r_location, r_normal: The surface hit (world space), only set if something was hit.
+ * \return The original object that was hit or null. This is the instanced object for instances, it
+ * may not be in the view layer.
+ */
+const Object *wm_xr_scene_ray_cast(bContext *C,
+                                   wmXrSessionState *state,
+                                   const float origin[3],
+                                   const float dir[3],
+                                   bool only_selectable,
+                                   float *r_dist,
+                                   float r_location[3],
+                                   float r_normal[3]);
+/**
+ * The vertex, edge or face (\a elem_type) of a mesh in edit mode closest to \a co, within
+ * \a radius (world space). \return Null if there is none.
+ * \param allow_rebuild: False while the geometry changes on every update: large meshes that
+ * changed are not looked up then.
+ */
+BMElem *wm_xr_scene_edit_mesh_nearest(bContext *C,
+                                      wmXrSessionState *state,
+                                      Object *obedit,
+                                      char elem_type,
+                                      const float co[3],
+                                      float radius,
+                                      bool allow_rebuild,
+                                      float r_location[3]);
+/** The first face of a mesh in edit mode along a ray (\a dir is normalized), null if none. */
+BMFace *wm_xr_scene_edit_mesh_ray_cast(bContext *C,
+                                       wmXrSessionState *state,
+                                       Object *obedit,
+                                       const float origin[3],
+                                       const float dir[3],
+                                       bool allow_rebuild,
+                                       float r_location[3]);
+/**
+ * Median of the selected vertices of a mesh in edit mode (world space) and their extent along
+ * \a axes, only set if there are any.
+ * \return The number of selected vertices.
+ */
+int wm_xr_scene_edit_mesh_selection_center(bContext *C,
+                                           wmXrSessionState *state,
+                                           Object *obedit,
+                                           const float axes[3][3],
+                                           float r_center[3],
+                                           float r_extent_min[3],
+                                           float r_extent_max[3]);
+/** Visible objects whose world space bounding box is within \a radius of \a co. */
+void wm_xr_scene_objects_near(bContext *C,
+                              wmXrSessionState *state,
+                              const float co[3],
+                              float radius,
+                              FunctionRef<void(Object *ob)> fn);
 
 /* `wm_xr_ui_panel.cc` */
 
@@ -1054,6 +1252,8 @@ bool wm_xr_ui_panel_action_handle(const wmWindowManager *wm,
 bool wm_xr_ui_panel_controller_is_captured(const wmXrSessionState *state,
                                            const char *subaction_path);
 void wm_xr_ui_panel_draw(const wmXrSessionState *state);
+/** Stop showing a window as VR panel. */
+void wm_xr_ui_panel_window_hide(const wmWindowManager *wm, wmXrSessionState *state, wmWindow *win);
 /** Show a window as VR panel if not shown already. \return The panel index, -1 if all are used. */
 int wm_xr_ui_panel_window_show(wmXrSessionState *state, wmWindow *win, float ui_scale);
 
@@ -1082,18 +1282,91 @@ bool wm_xr_tool_window_mouse_button(wmXrSessionState *state,
                                     wmXrController &controller,
                                     int type,
                                     short val);
-/** Send a key press and release (shortcut) to the tool window at the cursor. */
+/**
+ * Send a key press and release (shortcut) to the tool window at the cursor. If the window is idle
+ * or not open yet, the key is sent once its view is at the right hand.
+ */
 bool wm_xr_tool_window_key_send(wmXrSessionState *state,
                                 int type,
                                 int modifier);
 /** Mouse wheel step for the operator running in the tool window. \return True if sent. */
 bool wm_xr_tool_window_wheel(wmXrSessionState *state, int direction);
+/**
+ * Whether a tool running in the scene moves the cursor of \a win. Pointing at its panel with the
+ * other hand must not move it then.
+ */
+bool wm_xr_tool_window_cursor_is_locked(const wmXrSessionState *state,
+                                        const wmWindow *win,
+                                        const char *subaction_path);
 /** Cursor of the tool window if \a win is the tool window, for keys of the virtual keyboard. */
 bool wm_xr_tool_window_cursor_get(const wmXrSessionState *state,
                                   const wmWindow *win,
                                   int r_xy[2]);
 /** Draw 3D overlays (gizmos, operator drawing) of the tool window in VR. */
 void wm_xr_tool_window_draw(const bContext *C, const wmXrSessionState *state);
+
+/* `wm_xr_brush.cc` */
+
+/** The object is in sculpt, vertex, weight or texture paint mode: the hands hold brushes. */
+bool wm_xr_brush_mode(const wmXrSessionState *state);
+/** Controller whose ray moves the cursor, null if the active tool is not a brush. */
+const char *wm_xr_brush_pointer_path(const wmXrSessionState *state);
+/**
+ * Trigger and B/Y while pointing into the scene in brush modes.
+ * \return True if the button was handled (a stroke starts with the next update of the window).
+ */
+bool wm_xr_brush_mouse_button(wmXrSessionState *state,
+                              const wmXrController &controller,
+                              int type,
+                              short val);
+/**
+ * Take the press of \a controller waiting for the view. \return True if a stroke starts now.
+ * \param r_released: The trigger was let go already, set if a press was waiting.
+ */
+bool wm_xr_brush_press_take(wmXrSessionState *state,
+                            const wmXrController &controller,
+                            bool *r_released);
+/**
+ * Find the surface the brush of \a controller acts on, by pointing or touching. When the hand
+ * touches (or is slightly inside) the surface, \a r_depth is zero or negative.
+ *
+ * \param r_view_mat: Where to place the view of the tool window: on the ray, but never so close to
+ * the surface that the brush doesn't fit into the view.
+ * \param r_clip_start: Nothing in front of the hand may block the brush.
+ * \return nullopt if the surface can't be determined, otherwise if it was hit.
+ */
+std::optional<bool> wm_xr_brush_ray_cast(bContext *C,
+                                         const wmXrSessionState *state,
+                                         const float aim_mat[4][4],
+                                         float *r_depth,
+                                         float r_location[3],
+                                         float r_normal[3],
+                                         float r_view_mat[4][4],
+                                         float *r_clip_start);
+/** Size and strength with the thumbstick. \return Factor to change the size by. */
+float wm_xr_brush_stick_update(wmXrSessionState *state,
+                               const wmXrController &controller,
+                               Paint *paint,
+                               Brush *brush);
+/** Whether a stroke with the brush can be split into several ones without a visible difference. */
+bool wm_xr_brush_can_continue_stroke(const Brush &brush, int ctx_mode);
+/** While a stroke runs: whether the hand left the (frozen) view, so the stroke has to continue
+ * from a new view. */
+bool wm_xr_brush_stroke_leaves_view(const wmXrSessionState *state,
+                                    const wmXrController &controller,
+                                    const ARegion *region,
+                                    const int xy[2]);
+/** The thumbstick changes the brush instead of flying. */
+bool wm_xr_brush_action_is_blocked(const wmXrSessionState *state,
+                                   const wmXrAction *action,
+                                   const wmXrController *controller);
+
+/** Brushes offered in the radial menu for an object mode. \return The number of brushes. */
+int wm_xr_brush_list_count(int ctx_mode);
+/** \return Index into the list of all brushes (for #XR_UI_COMMAND_BRUSH_SET_FIRST), or -1. */
+int wm_xr_brush_list_get(int ctx_mode, int index, const char **r_name);
+/** Asset identifier in the essentials library. \return False if \a brush is out of range. */
+bool wm_xr_brush_list_identifier(int brush, char *r_identifier, size_t identifier_maxncpy);
 
 /* `wm_xr_gestures.cc` */
 
