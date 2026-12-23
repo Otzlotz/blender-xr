@@ -520,8 +520,6 @@ struct wmXrToolsState {
   /** World space location for each command (e.g. where to add an object). */
   float command_locations[XR_UI_COMMANDS_MAX][3];
   int commands_len;
-  /** An event that runs the queued commands was added already. */
-  bool command_event_added;
 };
 
 /**
@@ -815,6 +813,9 @@ struct wmXrSessionState {
 };
 
 struct wmXrRuntimeData {
+  /** An error happened in the running session, end it as soon as nothing uses this data. */
+  bool is_failed;
+
   /** GHOST XR context. */
   GHOST_IXrContext *ghost_context;
 
@@ -1226,7 +1227,9 @@ void wm_xr_tools_snap_settings_change(eSnapMode mode,
 /** Queue a command of a VR-only button, \a location is in world space (may be null). */
 void wm_xr_tools_command_add(wmXrSessionState *state, int command, const float location[3]);
 /** Add an event to \a win that runs the queued commands (with a context), if needed. */
-void wm_xr_tools_command_event_ensure(wmXrSessionState *state, wmWindow *win);
+void wm_xr_tools_command_event_ensure(const wmWindowManager *wm,
+                                      wmXrSessionState *state,
+                                      wmWindow *win);
 
 /* `wm_xr_ray_cast.cc` */
 
