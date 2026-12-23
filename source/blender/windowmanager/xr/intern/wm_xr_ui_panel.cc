@@ -263,6 +263,15 @@ static void wm_xr_ui_panel_remove(const wmWindowManager *wm, wmXrSessionState *s
   wmXrUiPanelState &ui = state->ui_panel;
   wmXrUiPanel &panel = ui.panels[index];
   if (wm_xr_ui_panel_window_is_valid(wm, panel.win)) {
+    if (panel.press_path[0] != '\0') {
+      /* Don't leave the window with a mouse button that is held down forever. */
+      wm_event_add_xr_ui(panel.win,
+                         wmEventType(panel.press_type),
+                         KM_RELEASE,
+                         panel.cursor_xy,
+                         wmEventModifierFlag(panel.press_modifier),
+                         nullptr);
+    }
     if (panel.has_cursor) {
       const int xy[2] = {-1, -1};
       wm_event_add_xr_ui(panel.win, MOUSEMOVE, KM_NOTHING, xy, wmEventModifierFlag(0), nullptr);
@@ -865,6 +874,15 @@ void wm_xr_ui_panel_surfaces_render(wmWindowManager *wm)
   wm_xr_ui_surface_render(ui.wrist);
 }
 
+/**
+ * While an operator runs in the VR Tool View (e.g. a stroke or transform), clicks and keys would
+ * still work in the other windows: undo or a mode change there would free the data it uses.
+ */
+static bool wm_xr_ui_panel_window_is_blocked(const wmXrSessionState *state, const wmWindow *win)
+{
+  return state->tool_window.win && win != state->tool_window.win && state->tool_window.is_busy;
+}
+
 /** Send a key press and release of the virtual keyboard to the window of its panel. */
 static void wm_xr_ui_panel_keyboard_key_send(wmXrSessionState *state, const int button_index)
 {
@@ -883,6 +901,9 @@ static void wm_xr_ui_panel_keyboard_key_send(wmXrSessionState *state, const int 
   if (button.id == XR_UI_KEY_SHIFT) {
     ui.keyboard_shift = !ui.keyboard_shift;
     ui.keyboard.buttons_len = 0; /* Rebuild with the other labels. */
+    return;
+  }
+  if (button.id != XR_UI_KEY_HIDE && wm_xr_ui_panel_window_is_blocked(state, panel.win)) {
     return;
   }
 
@@ -1352,6 +1373,7 @@ struct XrUiSnapItem {
 static const XrUiSnapItem radial_snap_items[] = {
     {"Off", SCE_SNAP_TO_NONE},
     {"Increment", SCE_SNAP_TO_INCREMENT},
+    {"Grid", SCE_SNAP_TO_GRID},
     {"Vertex", SCE_SNAP_TO_VERTEX},
     {"Edge", SCE_SNAP_TO_EDGE},
     {"Face", SCE_SNAP_TO_FACE},
@@ -1643,6 +1665,7 @@ static void wm_xr_ui_radial_build(wmXrSessionState *state)
             (item.mode == SCE_SNAP_TO_NONE) ? !tools.snap :
                                               tools.snap && (tools.snap_mode & item.mode));
       }
+      add(XR_UI_COMMAND_SNAP_ALIGN_ROTATION, "Align Rotation", tools.snap_align_rotation);
       add(XR_UI_MENU_ITEM_BACK, "Back");
       break;
     case XR_UI_RADIAL_MENU_KEYS: {
@@ -1813,6 +1836,11 @@ static bool wm_xr_ui_menu_item_exec(wmXrSessionState *state,
       mul_v3_m4v3(location, nav_mat, location_base);
     }
     wm_xr_tools_command_add(state, id, location_base ? location : nullptr);
+    if (id == XR_UI_COMMAND_SNAP_ALIGN_ROTATION) {
+      /* The command runs later, show the result in the menu now. */
+      tools.snap_align_rotation = !tools.snap_align_rotation;
+      return true;
+    }
     return wm_xr_animation_command_keeps_menu(id);
   }
   if (id >= XR_UI_MENU_ITEM_BRUSH) {
@@ -2703,6 +2731,9 @@ static void wm_xr_ui_panel_mouse_button(const wmWindowManager *wm,
         wmXrUiPanel &panel = ui.panels[index];
         if (panel.press_path[0] != '\0') {
           /* The other controller is pressing already. */
+          return;
+        }
+        if (wm_xr_ui_panel_window_is_blocked(state, panel.win)) {
           return;
         }
         int xy[2];

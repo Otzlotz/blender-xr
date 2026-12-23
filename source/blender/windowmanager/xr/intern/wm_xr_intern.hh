@@ -16,9 +16,12 @@
 #include "GHOST_IXrContext.hh"
 #include "GHOST_Types.hh"
 
+#include "BLI_bounds_types.hh"
 #include "BLI_function_ref.hh"
+#include "BLI_math_matrix_types.hh"
 #include "BLI_math_vector_types.hh"
 #include "BLI_span.hh"
+#include "BLI_vector.hh"
 
 #include "DNA_listBase.h"
 #include "DNA_scene_types.h"
@@ -34,6 +37,7 @@ struct ARegion;
 struct Brush;
 struct Camera;
 struct GPUOffScreen;
+struct Mesh;
 struct Object;
 struct Paint;
 struct wmWindow;
@@ -339,6 +343,8 @@ enum eXrUiCommand {
   /** Leave VR: save the window layout and stop the session (`wm.xr_mode_switch`). */
   XR_UI_COMMAND_DESKTOP,
   XR_UI_COMMAND_MODE_POSE,
+  /** Toggle "Align Rotation to Target" of the snap settings. */
+  XR_UI_COMMAND_SNAP_ALIGN_ROTATION,
   /* Animation and camera, see `wm_xr_animation.cc`. */
   XR_UI_COMMAND_ANIM_PLAY,
   XR_UI_COMMAND_ANIM_START,
@@ -402,6 +408,8 @@ enum eXrHoverType {
   XR_HOVER_HANDLE,
   /** A bone in pose mode. */
   XR_HOVER_BONE,
+  /** A point (or bone) of an object that is not a mesh in edit mode, see `wm_xr_points.hh`. */
+  XR_HOVER_POINT,
 };
 
 /** Handles at the selection: for each axis an arrow (move), a ring (rotate) and a cube (scale). */
@@ -500,6 +508,7 @@ struct wmXrToolsState {
    * #ToolSettings::snap_mode), updated by #wm_xr_tools_update().
    */
   bool snap;
+  bool snap_align_rotation;
   eSnapMode snap_mode;
   /** Geometry snapping of a running grab: the snapped source and target (world space). */
   bool snap_point_visible;
@@ -542,8 +551,6 @@ struct wmXrToolsState {
   /** World space location for each command (e.g. where to add an object). */
   float command_locations[XR_UI_COMMANDS_MAX][3];
   int commands_len;
-  /** An event that runs the queued commands was added already. */
-  bool command_event_added;
 };
 
 /**
@@ -838,6 +845,9 @@ struct wmXrSessionState {
 };
 
 struct wmXrRuntimeData {
+  /** An error happened in the running session, end it as soon as nothing uses this data. */
+  bool is_failed;
+
   /** GHOST XR context. */
   GHOST_IXrContext *ghost_context;
 
@@ -1149,6 +1159,26 @@ void wm_xr_direct_update(bContext *C, wmXrSessionState *state);
 float wm_xr_direct_scale(const wmWindowManager *wm, const wmXrSessionState *state);
 void wm_xr_direct_draw(const bContext *C, wmXrSessionState *state);
 void wm_xr_direct_free(wmXrSessionState *state);
+/**
+ * The hand tools work in object mode, in the edit modes with points (all but text) and in pose
+ * mode.
+ */
+bool wm_xr_direct_mode_supported(const bContext *C);
+/** The objects in edit mode (all of the type of the active one), empty in other modes. */
+Vector<Object *> wm_xr_direct_edit_objects(const bContext *C);
+/** The puller extrudes in the current mode when the selection is dragged: curves and bones. */
+bool wm_xr_direct_drag_extrudes(const bContext *C,
+                                const wmXrSessionState *state,
+                                const char *subaction_path);
+/**
+ * Closest points of the ray (\a origin, normalized \a dir) and the segment \a a, \a b.
+ * \return Their distance, \a r_lambda is the distance along the ray.
+ */
+float wm_xr_ray_segment_dist(const float origin[3],
+                             const float dir[3],
+                             const float a[3],
+                             const float b[3],
+                             float *r_lambda);
 /** Index of the hand (0: left, 1: right) of a controller sub-action path. */
 int wm_xr_direct_hand_index(const char *subaction_path);
 const char *wm_xr_direct_hand_tool_label(int tool);
@@ -1186,8 +1216,8 @@ struct wmXrSnapTargets;
 bool wm_xr_snap_mode_is_geometry(eSnapMode mode);
 /**
  * Collect the visible objects to snap to, following the target options of the snap settings. Left
- * out: \a exclude (moved objects, their children move along) and the elements with selected
- * vertices of the mesh in edit mode (they move).
+ * out: \a exclude (moved objects, their children and instances move along) and the elements with
+ * selected vertices of the meshes in edit mode (they move).
  */
 wmXrSnapTargets *wm_xr_snap_targets_create(bContext *C, Span<const Object *> exclude);
 void wm_xr_snap_targets_free(wmXrSnapTargets *targets);
@@ -1195,16 +1225,19 @@ void wm_xr_snap_targets_free(wmXrSnapTargets *targets);
  * The pair of a moved point (\a sources, world space) and a point on the elements in \a mode that
  * are closest to each other within \a radius. Points (vertices, centers) are preferred over edges
  * and edges over faces.
+ * \param r_normal: Normal (world space) of the target, zero if it has none.
  * \return What was found: #SCE_SNAP_TO_POINT, #SCE_SNAP_TO_EDGE, #SCE_SNAP_TO_FACE or
  * #SCE_SNAP_TO_NONE.
  */
 eSnapMode wm_xr_snap_targets_find(bContext *C,
+                                  wmXrSessionState *state,
                                   wmXrSnapTargets *targets,
                                   eSnapMode mode,
                                   Span<float3> sources,
                                   float radius,
                                   int *r_source,
-                                  float r_target[3]);
+                                  float r_target[3],
+                                  float r_normal[3]);
 /** Snap distance in world units (a few centimeters in real space). */
 float wm_xr_snap_radius(const wmWindowManager *wm, const wmXrSessionState *state);
 
@@ -1226,7 +1259,9 @@ void wm_xr_tools_snap_settings_change(eSnapMode mode,
 /** Queue a command of a VR-only button, \a location is in world space (may be null). */
 void wm_xr_tools_command_add(wmXrSessionState *state, int command, const float location[3]);
 /** Add an event to \a win that runs the queued commands (with a context), if needed. */
-void wm_xr_tools_command_event_ensure(wmXrSessionState *state, wmWindow *win);
+void wm_xr_tools_command_event_ensure(const wmWindowManager *wm,
+                                      wmXrSessionState *state,
+                                      wmWindow *win);
 
 /* `wm_xr_ray_cast.cc` */
 
@@ -1239,8 +1274,7 @@ void wm_xr_scene_cache_free(wmXrSessionState *state);
  * Cast a ray (\a dir is normalized) on the visible objects and instances of the scene, including
  * the meshes in edit mode as they are drawn.
  * \param r_dist, r_location, r_normal: The surface hit (world space), only set if something was hit.
- * \return The original object that was hit or null. This is the instanced object for instances, it
- * may not be in the view layer.
+ * \return The original object that was hit or null. For instances the object that creates them.
  */
 const Object *wm_xr_scene_ray_cast(bContext *C,
                                    wmXrSessionState *state,
@@ -1290,6 +1324,43 @@ void wm_xr_scene_objects_near(bContext *C,
                               const float co[3],
                               float radius,
                               FunctionRef<void(Object *ob)> fn);
+
+/**
+ * An object without a surface (camera, light, empty, armature, curve, ...) that is pointed at: its
+ * lines are close to the ray.
+ * \param radius: World space, it also grows with the distance.
+ * \param dist_max: Distance of the surface the ray hits, #FLT_MAX if none. Objects behind it are
+ * not found, unless they are drawn in front.
+ */
+Object *wm_xr_scene_helper_ray_cast(bContext *C,
+                                    wmXrSessionState *state,
+                                    const float origin[3],
+                                    const float dir[3],
+                                    float radius,
+                                    float dist_max,
+                                    float r_location[3]);
+/** The closest object without a surface within \a radius of \a co, null if none. */
+Object *wm_xr_scene_helper_nearest(bContext *C,
+                                   wmXrSessionState *state,
+                                   const float co[3],
+                                   float radius);
+/** The lines (world space) of an object without surface. */
+void wm_xr_scene_helper_lines_foreach(bContext *C,
+                                      wmXrSessionState *state,
+                                      const Object *ob,
+                                      FunctionRef<void(const float3 &a, const float3 &b)> fn);
+/**
+ * All instances with a surface that overlap \a bounds (world space).
+ * \param fn: The meshes are only valid until the scene is evaluated again. \a ob is the instanced
+ * object, or the instancer itself for instanced geometry.
+ */
+void wm_xr_scene_instances_foreach(bContext *C,
+                                   wmXrSessionState *state,
+                                   const Bounds<float3> &bounds,
+                                   FunctionRef<void(const Object *instancer,
+                                                    const Object *ob,
+                                                    const Mesh &mesh,
+                                                    const float4x4 &object_to_world)> fn);
 
 /* `wm_xr_ui_panel.cc` */
 

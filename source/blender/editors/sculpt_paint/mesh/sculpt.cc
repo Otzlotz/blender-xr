@@ -3347,7 +3347,10 @@ static void do_brush_action(const Depsgraph &depsgraph,
    *
    * TODO: See #141417
    */
-  const bool external_engine = ss.rv3d && ss.rv3d->runtime->view_render != nullptr;
+  /* Not `ss.rv3d`, that is the view the cursor was drawn in last. It may be freed since, e.g. when
+   * a stroke starts without moving the cursor first after the window was closed (VR). */
+  const RegionView3D *rv3d = ss.cache->vc->rv3d;
+  const bool external_engine = rv3d && rv3d->runtime->view_render != nullptr;
   if (external_engine) {
     bke::pbvh::Tree &pbvh = *bke::object::pbvh_get(ob);
     bke::pbvh::update_normals(depsgraph, ob, pbvh);

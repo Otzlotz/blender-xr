@@ -127,7 +127,7 @@ void wm_xr_session_data_free(wmXrSessionState *state)
   wm_xr_session_controller_data_free(state);
   wm_xr_session_viewfinder_data_free(state);
   wm_xr_ui_panel_free(state);
-  /* The window itself is closed by #WM_OT_xr_session_toggle. */
+  /* The window itself is closed by #wm_xr_tool_window_close. */
   state->tool_window = wmXrToolWindowState{};
   state->gestures = wmXrGesturesState{};
   wm_xr_direct_free(state);
@@ -145,6 +145,13 @@ static void wm_xr_session_exit_cb(void *customdata)
 
   if (xr_data->runtime->exit_fn) {
     xr_data->runtime->exit_fn(xr_data);
+  }
+
+  /* The headset ended the session (otherwise the VR Tool View is closed already). The GHOST
+   * context is null when Blender exits or loads a file, the windows are freed anyway then. */
+  wmWindowManager *wm = G_MAIN->wm.first();
+  if (xr_data->runtime->ghost_context && wm && &wm->xr == xr_data) {
+    wm_xr_tool_window_close(WM_xr_session_context_ensure(xr_data, wm), wm);
   }
 
   /* Free the entire runtime data (including session state and context), to play safe. */
@@ -1805,7 +1812,7 @@ void wm_xr_session_actions_update(wmWindowManager *wm)
     wm_xr_session_events_dispatch(wm, xr, ghost_xr_context, active_action_set, state, xr_win);
 
     /* Commands from the VR UI (radial/wrist menu) run as XR event with full context. */
-    wm_xr_tools_command_event_ensure(state, xr_win);
+    wm_xr_tools_command_event_ensure(wm, state, xr_win);
   }
 }
 

@@ -4096,6 +4096,10 @@ static void wm_event_handle_xrevent(wmWindowManager *wm,
                                     bContext *main_context)
 {
   bContext *xr_context = WM_xr_session_context_ensure(&wm->xr, wm);
+  if (xr_context == nullptr) {
+    /* The session ended after the event was added. */
+    return;
+  }
 
   ScrArea *xr_area = CTX_wm_area(xr_context);
   ARegion *xr_region = CTX_wm_region(xr_context);
@@ -4172,6 +4176,11 @@ static void wm_event_handle_xrevent(wmWindowManager *wm,
         }
       }
     }
+  }
+
+  if (WM_xr_session_context_get(&wm->xr) != xr_context) {
+    /* The operator ended the session, which freed the context. */
+    return;
   }
 
   /* The undo operator may have re-allocated the XR context Scene and Main data pointers.
@@ -5315,6 +5324,31 @@ wmEventHandler_Dropbox *WM_event_add_dropbox_handler(ListBaseT<wmEventHandler> *
 
   return handler;
 }
+
+#ifdef WITH_XR_OPENXR
+void wm_event_remove_modal_handlers_by_area(bContext *C, wmWindow *win, const ScrArea *area)
+{
+  ListBaseT<wmEventHandler> *modalhandlers = &win->runtime->modalhandlers;
+  ListBaseT<wmEventHandler> area_handlers = {nullptr, nullptr};
+
+  for (wmEventHandler &handler_base : modalhandlers->items_mutable()) {
+    if (handler_base.type == WM_HANDLER_TYPE_OP) {
+      const wmEventHandler_Op &handler = reinterpret_cast<wmEventHandler_Op &>(handler_base);
+      if (handler.context.area == area) {
+        BLI_remlink(modalhandlers, &handler_base);
+        BLI_addtail(&area_handlers, &handler_base);
+      }
+    }
+  }
+
+  if (BLI_listbase_is_empty(&area_handlers)) {
+    return;
+  }
+  CTX_wm_window_set(C, win); /* Needed by operator cancel callbacks. */
+  CTX_wm_area_set(C, const_cast<ScrArea *>(area));
+  WM_event_remove_handlers(C, &area_handlers);
+}
+#endif
 
 void WM_event_remove_handlers_by_area(ListBaseT<wmEventHandler> *handlers, const ScrArea *area)
 {

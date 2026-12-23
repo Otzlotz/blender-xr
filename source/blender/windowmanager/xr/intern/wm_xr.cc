@@ -10,6 +10,8 @@
  * representation of the OpenXR runtime connection within the application.
  */
 
+#include "BLI_listbase.hh"
+
 #include "BKE_context.hh"
 #include "BKE_global.hh"
 #include "BKE_idprop.hh"
@@ -31,6 +33,9 @@
 
 #include "WM_api.hh"
 
+#include "wm.hh"
+#include "wm_event_system.hh"
+#include "wm_xr.hh"
 #include "wm_xr_intern.hh"
 
 namespace blender {
@@ -45,14 +50,22 @@ static void wm_xr_error_handler(const GHOST_XrError *error)
 {
   wmXrErrorHandlerData *handler_data = static_cast<wmXrErrorHandlerData *>(error->customdata);
   wmWindowManager *wm = handler_data->wm;
-  wmWindow *xr_root_win = wm->xr.runtime ? CTX_wm_window(wm->xr.runtime->b_context) : nullptr;
+  /* The root window may have been closed since the last use of the context. */
+  wmWindow *xr_root_win = wm->xr.runtime ?
+                              wm_xr_session_root_window_or_fallback_get(wm, wm->xr.runtime) :
+                              nullptr;
 
   BKE_reports_clear(&wm->runtime->reports);
   WM_global_report(RPT_ERROR, error->user_message);
   /* Internally rely on the first WM window as a fallback when `xr_root_win` is nullptr. */
   WM_report_banner_show(wm, xr_root_win);
 
-  if (wm->xr.runtime) {
+  if (WM_xr_session_is_ready(&wm->xr)) {
+    /* The error can come from anywhere in the session update or drawing, which still use the
+     * runtime data: #wm_xr_events_handle() frees it. */
+    wm->xr.runtime->is_failed = true;
+  }
+  else if (wm->xr.runtime) {
     /* Just play safe and destroy the entire runtime data, including context. */
     wm_xr_runtime_data_free(&wm->xr.runtime);
   }
@@ -167,8 +180,14 @@ bool wm_xr_events_handle(wmWindowManager *wm)
     GHOST_XrEventsHandle(wm->xr.runtime->ghost_context);
 
     /* Process OpenXR action events. */
-    if (WM_xr_session_is_ready(&wm->xr)) {
+    if (WM_xr_session_is_ready(&wm->xr) && !wm->xr.runtime->is_failed) {
       wm_xr_session_actions_update(wm);
+    }
+
+    if (wm->xr.runtime && wm->xr.runtime->is_failed) {
+      wm_xr_tool_window_close(WM_xr_session_context_ensure(&wm->xr, wm), wm);
+      /* Just play safe and destroy the entire runtime data, including context. */
+      wm_xr_runtime_data_free(&wm->xr.runtime);
     }
 
     /* #wm_window_events_process() uses the return value to determine if it can put the main thread
@@ -210,6 +229,13 @@ void wm_xr_runtime_data_free(wmXrRuntimeData **runtime)
 
     wmWindowManager *wm = G_MAIN->wm.first();
     wmWindow *xr_win = wm_xr_session_root_window_or_fallback_get(wm, (*runtime));
+    if (bContext *xr_context = WM_xr_session_context_get(&wm->xr)) {
+      /* Operators that still run (e.g. grabbing) restore what they changed, nothing would end them
+       * later. On exit and file load this was done already for all operators. */
+      for (wmWindow &win : wm->windows) {
+        wm_event_remove_modal_handlers_by_area(xr_context, &win, xr_offscreen_area);
+      }
+    }
     WM_event_remove_handlers_by_area(&xr_win->runtime->handlers, xr_offscreen_area);
     ED_area_offscreen_free(wm, xr_win, xr_offscreen_area);
 

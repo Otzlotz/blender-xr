@@ -13,8 +13,9 @@
  *   with a precision mode (virtual Shift, the movement is damped), axis constraints and snapping to
  *   increments or geometry with the snap settings of the scene (virtual Ctrl inverts them, the
  *   radial menu changes them, see `wm_xr_snap.cc`). In pose mode it moves the selected bones,
- *   connected bones turn towards the hand. In mesh edit mode it uses the proportional editing
- *   settings of the scene, the thumbstick changes the size.
+ *   connected bones turn towards the hand. In edit mode it moves the points of all objects in edit
+ *   mode (see `wm_xr_points.hh` for what is not a mesh). There and in object mode it uses the
+ *   proportional editing settings of the scene, the thumbstick changes the size.
  * - #WM_OT_xr_ui_command: runs commands of VR-only buttons that need a context (undo, save, add
  *   objects, ...), queued by the radial and wrist menus (see `wm_xr_ui_panel.cc`).
  *
@@ -29,12 +30,14 @@
  * - Thumbstick: fly and turn, a click opens the menus.
  */
 
+#include <memory>
 #include <optional>
 
 #include "BLI_array.hh"
 #include "BLI_bounds.hh"
 #include "BLI_kdtree_new.hh"
 #include "BLI_listbase.hh"
+#include "BLI_map.hh"
 #include "BLI_math_base.hh"
 #include "BLI_math_constants.hh"
 #include "BLI_math_geom_c.hh"
@@ -101,6 +104,7 @@
 #include "wm_event_system.hh"
 #include "wm_xr_intern.hh"
 #include "wm_xr_model.hh"
+#include "wm_xr_points.hh"
 
 namespace blender {
 
@@ -161,25 +165,6 @@ static void wm_xr_tools_pose_to_mat(const float loc[3], const float rot[4], floa
 /** \name Per Update: Mode and Active Tool
  * \{ */
 
-/**
- * The hand tools work in object mode, mesh edit mode and pose mode (on the bones). In other modes
- * (sculpt, paint, ...) the trigger uses the active Blender tool and the grip navigates.
- */
-static bool wm_xr_tools_mode_supported(bContext *C)
-{
-  const Object *obact = CTX_data_active_object(C);
-  if (!obact) {
-    return true;
-  }
-  if (obact->mode == OB_MODE_OBJECT) {
-    return true;
-  }
-  if ((obact->mode & OB_MODE_POSE) && obact->type == OB_ARMATURE && obact->pose) {
-    return true;
-  }
-  return (obact->mode == OB_MODE_EDIT) && (obact->type == OB_MESH);
-}
-
 /** Identifier of the active toolbar tool of the 3D viewport in the current mode. */
 static const char *wm_xr_tools_active_tool_get(const WorkSpace *workspace, const int ctx_mode)
 {
@@ -199,9 +184,10 @@ void wm_xr_tools_update(bContext *C, wmXrSessionState *state)
   wmXrToolsState &tools = state->tools;
   const Object *obact = CTX_data_active_object(C);
   tools.active_is_armature = obact && obact->type == OB_ARMATURE;
-  tools.hand_tools_supported = wm_xr_tools_mode_supported(C);
+  tools.hand_tools_supported = wm_xr_direct_mode_supported(C);
   if (const Scene *scene = CTX_data_scene(C)) {
     tools.snap = (scene->toolsettings->snap_flag & SCE_SNAP) != 0;
+    tools.snap_align_rotation = (scene->toolsettings->snap_flag & SCE_SNAP_ROTATE) != 0;
     tools.snap_mode = scene->toolsettings->snap_mode;
   }
 
@@ -372,6 +358,59 @@ struct XrPoseChannelStart {
   float rot_angle;
 };
 
+/** What moves of one object in edit mode. */
+struct XrTransformEdit {
+  Object *ob = nullptr;
+  /** The moved vertices of a mesh, or else the points (see `wm_xr_points.hh`). The selected ones
+   * are followed by those moved by proportional editing. */
+  Vector<BMVert *> verts;
+  Vector<int> points;
+  int selected_num = 0;
+  /** Their locations in world space before the grab. */
+  Vector<float3> start;
+  /** How much each of them moves along (0..1), empty without proportional editing. */
+  Vector<float> factors;
+  /** Mirror options of the mesh: vertices that follow mirrored, and for each of #verts the bits
+   * of the axes on whose mirror plane it stays. */
+  Vector<XrMirrorVert> verts_mirror;
+  Vector<int> verts_on_plane;
+  /** Moves #verts and #verts_mirror. */
+  XrMeshDeform deform;
+  /** Moves #points. */
+  XrPointsDeform points_deform;
+
+  /** Something unselected that proportional editing can reach. */
+  struct Neighbor {
+    BMVert *vert = nullptr;
+    int point = -1;
+    /** World space. */
+    float3 co;
+    /** Distance from the selection (world space). */
+    float dist = FLT_MAX;
+    /** The closest selected vertex, null if it is part of another object. */
+    const BMVert *closest = nullptr;
+  };
+  Vector<Neighbor> neighbors;
+
+  int elems_num() const
+  {
+    return this->start.size();
+  }
+};
+
+/** An unselected object that proportional editing can reach. */
+struct XrTransformNeighbor {
+  Object *ob;
+  /** World space matrix and channels before the grab. */
+  float4x4 start;
+  ObjectTfmProtectedChannels channels;
+  /** Distance from the closest moved object, and its index. */
+  float dist;
+  int closest;
+  /** How much it moves along (0..1), zero if it is out of reach. */
+  float factor = 0.0f;
+};
+
 struct XrTransformData {
   char user_path[64];
   /** Moving, false as long as it can still be a tap. */
@@ -401,33 +440,29 @@ struct XrTransformData {
   Vector<float4x4> object_start;
   Vector<ObjectTfmProtectedChannels> object_channels;
 
+  /** World space matrices before the grab, #object_start changes with the number of hands. */
+  Vector<float4x4> object_original;
+  Vector<XrTransformNeighbor> object_neighbors;
+
   /* Edit mode. */
-  Object *obedit = nullptr;
-  /** The selected vertices, followed by those moved by proportional editing. */
-  Vector<BMVert *> verts;
-  int verts_selected_num = 0;
-  /** Vertex locations in world space before the grab. */
-  Vector<float3> vert_start;
-  /** How much each vertex moves along (0..1), empty without proportional editing. */
-  Vector<float> vert_factors;
-  /** Center of the selected vertices before the grab (world space). */
-  float3 vert_center;
+  bool is_edit = false;
+  /** The objects of which something is moved. */
+  Vector<std::unique_ptr<XrTransformEdit>> edits;
+  /** The selected vertices or points of all objects before the grab (world space). */
+  Vector<float3> selected_start;
   /** Change since the start (world space): the latest, and when the number of hands changed. */
   float4x4 edit_delta = float4x4::identity();
   float4x4 edit_delta_start = float4x4::identity();
-  /** Mirror options of the mesh: vertices that follow mirrored, and for each of #verts the bits
-   * of the axes on whose mirror plane it stays. */
-  Vector<XrMirrorVert> verts_mirror;
-  Vector<int> verts_on_plane;
-  /** Moves #verts and #verts_mirror. */
-  XrMeshDeform deform;
+  /** Direction the selection faces before the grab (world space). */
+  float3 selected_normal;
+  /** The puller extruded the selection for this grab. */
+  bool is_extruded = false;
 
-  /** Proportional editing: the unselected vertices that can be reached, their distance from the
-   * selection (world space) and the closest selected vertex. */
+  /** Proportional editing (edit and object mode). */
   bool use_proportional = false;
-  Vector<BMVert *> prop_verts;
-  Vector<float> prop_dists;
-  Vector<BMVert *> prop_closest;
+  /** Center of the selection before the grab and now (world space). */
+  float3 center;
+  float3 center_current;
 
   /* Pose mode: the moved bones (their parents are not selected) and their armatures. */
   Vector<Object *> pchan_objects;
@@ -450,7 +485,7 @@ struct XrTransformData {
   wmXrSnapTargets *snap_targets = nullptr;
   /** Moved points: in the space of their item (object, bone), world space in edit mode. */
   Vector<float3> snap_sources;
-  /** Item of each moved point: index of the object or bone, 0 in edit mode. */
+  /** Item of each moved point: index of the object or bone, zero in edit mode. */
   Vector<int> snap_source_items;
 
   /* What the controller vibrated for, to notice when the selection snaps to something else. */
@@ -465,8 +500,8 @@ struct XrTransformData {
 /** Number of transformed items: objects, bones or (edit mode) one for all vertices. */
 static int wm_xr_transform_items_num(const XrTransformData *data)
 {
-  return data->obedit ? 1 :
-                        (!data->pchans.is_empty() ? data->pchans.size() : data->objects.size());
+  return data->is_edit ? 1 :
+                         (!data->pchans.is_empty() ? data->pchans.size() : data->objects.size());
 }
 
 /**
@@ -475,7 +510,7 @@ static int wm_xr_transform_items_num(const XrTransformData *data)
  */
 static float4x4 wm_xr_transform_item_start(const XrTransformData *data, const int item)
 {
-  if (data->obedit) {
+  if (data->is_edit) {
     return data->edit_delta_start;
   }
   return !data->pchans.is_empty() ? data->pchan_start[item] : data->object_start[item];
@@ -536,13 +571,17 @@ static float wm_xr_transform_snap(const float value, const float increment)
   return (increment > 0.0f) ? roundf(value / increment) * increment : value;
 }
 
+/** Increments the change of a transform is snapped to, zero for none. */
+struct XrTransformSteps {
+  float location = 0.0f;
+  float rotation = 0.0f;
+  float scale = 0.0f;
+};
+
 struct XrTransformSettings {
   int axes;
   bool local;
-  bool snap;
-  float snap_location;
-  float snap_rotation;
-  float snap_scale;
+  XrTransformSteps steps;
 };
 
 /**
@@ -580,9 +619,7 @@ static void wm_xr_transform_constrain(const XrTransformSettings &settings,
     if (axis_mask && (axis_mask & (1 << i)) == 0) {
       dloc_axes[i] = 0.0f;
     }
-    if (settings.snap) {
-      dloc_axes[i] = wm_xr_transform_snap(dloc_axes[i], settings.snap_location);
-    }
+    dloc_axes[i] = wm_xr_transform_snap(dloc_axes[i], settings.steps.location);
   }
   copy_v3_v3(loc1, loc0);
   for (int i = 0; i < 3; i++) {
@@ -611,17 +648,16 @@ static void wm_xr_transform_constrain(const XrTransformSettings &settings,
     copy_v3_v3(rot_axis, axes[around]);
     rot_angle = twist_angle;
   }
-  if (settings.snap) {
-    rot_angle = wm_xr_transform_snap(rot_angle, settings.snap_rotation);
-  }
+  rot_angle = wm_xr_transform_snap(rot_angle, settings.steps.rotation);
   axis_angle_to_quat(dquat, rot_axis, rot_angle);
   mul_qt_qtqt(quat1, dquat, quat0);
   normalize_qt(quat1);
 
   /* Scale (uniform change from two-handed grabbing). */
   float scale_fac = (size0[0] > 1e-8f) ? size1[0] / size0[0] : 1.0f;
-  if (settings.snap) {
-    scale_fac = max_ff(wm_xr_transform_snap(scale_fac, settings.snap_scale), settings.snap_scale);
+  if (settings.steps.scale > 0.0f) {
+    scale_fac = max_ff(wm_xr_transform_snap(scale_fac, settings.steps.scale),
+                       settings.steps.scale);
   }
   for (int i = 0; i < 3; i++) {
     /* With local constraints only the constrained axes scale. */
@@ -709,52 +745,201 @@ static float wm_xr_transform_falloff(const int prop_mode,
   return 1.0f;
 }
 
-/** Distances of the unselected vertices from the selection, for proportional editing. */
-static void wm_xr_transform_proportional_init(XrTransformData *data,
-                                              BMesh *bm,
-                                              const bool use_connected)
+/** Collect the vertices of a mesh in edit mode, \a use_proportional: also the unselected ones. */
+static void wm_xr_transform_edit_init_mesh(XrTransformData *data, XrTransformEdit &edit)
 {
-  const float4x4 &obmat = data->obedit->object_to_world();
-  BMIter iter;
-  BMVert *v;
-  if (use_connected) {
-    float mtx[3][3];
-    copy_m3_m4(mtx, obmat.ptr());
-    Array<float> dists(bm->totvert);
-    Array<int> closest(bm->totvert);
-    ed::transform::mesh_connectivity_distance(bm, mtx, dists.data(), closest.data());
-    BM_mesh_elem_table_ensure(bm, BM_VERT);
-    int i;
-    BM_ITER_MESH_INDEX (v, &iter, bm, BM_VERTS_OF_MESH, i) {
-      if (dists[i] == FLT_MAX || BM_elem_flag_test(v, BM_ELEM_SELECT) ||
-          BM_elem_flag_test(v, BM_ELEM_HIDDEN))
-      {
-        continue;
-      }
-      data->prop_verts.append(v);
-      data->prop_dists.append(dists[i]);
-      data->prop_closest.append(BM_vert_at_index(bm, closest[i]));
-    }
+  EditMesh *em = BKE_editmesh_from_object(edit.ob);
+  if (!em) {
     return;
   }
-
-  BM_ITER_MESH (v, &iter, bm, BM_VERTS_OF_MESH) {
-    if (!BM_elem_flag_test(v, BM_ELEM_SELECT) && !BM_elem_flag_test(v, BM_ELEM_HIDDEN)) {
-      data->prop_verts.append(v);
+  const float4x4 &obmat = edit.ob->object_to_world();
+  const float4x4 normal_mat = math::transpose(edit.ob->world_to_object());
+  BMIter iter;
+  BMVert *v;
+  BM_ITER_MESH (v, &iter, em->bm, BM_VERTS_OF_MESH) {
+    if (BM_elem_flag_test(v, BM_ELEM_HIDDEN)) {
+      continue;
+    }
+    const float3 co = math::transform_point(obmat, float3(v->co));
+    if (BM_elem_flag_test(v, BM_ELEM_SELECT)) {
+      edit.verts.append(v);
+      edit.start.append(co);
+      data->selected_start.append(co);
+      data->selected_normal += math::normalize(
+          math::transform_direction(normal_mat, float3(v->no)));
+    }
+    else if (data->use_proportional) {
+      edit.neighbors.append({});
+      edit.neighbors.last().vert = v;
+      edit.neighbors.last().co = co;
     }
   }
-  data->prop_dists.resize(data->prop_verts.size());
-  data->prop_closest.resize(data->prop_verts.size());
-  const KDTree<float3> tree(data->vert_start.as_span());
-  threading::parallel_for(data->prop_verts.index_range(), 1024, [&](const IndexRange range) {
-    for (const int64_t i : range) {
-      const float3 co = math::transform_point(obmat, float3(data->prop_verts[i]->co));
-      float dist_sq = 0.0f;
-      const int index = tree.find_nearest(co, FLT_MAX, &dist_sq);
-      data->prop_dists[i] = sqrtf(dist_sq);
-      data->prop_closest[i] = data->verts[max_ii(index, 0)];
+}
+
+/** Collect the points of an object in edit mode that is not a mesh. */
+static void wm_xr_transform_edit_init_points(const Scene &scene,
+                                             XrTransformData *data,
+                                             XrTransformEdit &edit)
+{
+  const float4x4 &obmat = edit.ob->object_to_world();
+  wm_xr_points_foreach(scene, *edit.ob, [&](const int index, const XrEditPoint &point) {
+    const float3 co = math::transform_point(obmat, point.co);
+    if (point.select || point.is_follower) {
+      edit.points.append(index);
+      edit.start.append(co);
+      if (!point.is_follower) {
+        data->selected_start.append(co);
+      }
+    }
+    else if (data->use_proportional) {
+      edit.neighbors.append({});
+      edit.neighbors.last().point = index;
+      edit.neighbors.last().co = co;
     }
   });
+}
+
+/** Distances of the vertices from the selection along the mesh, for "Connected Only". */
+static void wm_xr_transform_edit_distances_mesh(XrTransformEdit &edit)
+{
+  BMesh *bm = BKE_editmesh_from_object(edit.ob)->bm;
+  float mtx[3][3];
+  copy_m3_m4(mtx, edit.ob->object_to_world().ptr());
+  Array<float> dists(bm->totvert);
+  Array<int> closest(bm->totvert);
+  ed::transform::mesh_connectivity_distance(bm, mtx, dists.data(), closest.data());
+  BM_mesh_elem_index_ensure(bm, BM_VERT);
+  BM_mesh_elem_table_ensure(bm, BM_VERT);
+  for (XrTransformEdit::Neighbor &neighbor : edit.neighbors) {
+    const int index = BM_elem_index_get(neighbor.vert);
+    neighbor.dist = dists[index];
+    if (dists[index] != FLT_MAX) {
+      neighbor.closest = BM_vert_at_index(bm, closest[index]);
+    }
+  }
+}
+
+/** Distances of the points from the selection along their curve, for "Connected Only". */
+static void wm_xr_transform_edit_distances_points(const Scene &scene, XrTransformEdit &edit)
+{
+  struct Knot {
+    int index;
+    int strand;
+    float3 co;
+    float dist;
+  };
+  const float4x4 &obmat = edit.ob->object_to_world();
+  Vector<Knot> knots;
+  /* Distance to the closest selected handle of a control point. */
+  Map<int, float> handle_dists;
+  Map<int, float3> knot_co;
+  wm_xr_points_foreach(scene, *edit.ob, [&](const int index, const XrEditPoint &point) {
+    if (!point.is_handle && point.strand != -1) {
+      const float3 co = math::transform_point(obmat, point.co);
+      knots.append({index, point.strand, co, point.select ? 0.0f : FLT_MAX});
+      knot_co.add(index, co);
+    }
+  });
+  wm_xr_points_foreach(scene, *edit.ob, [&](const int /*index*/, const XrEditPoint &point) {
+    if (point.is_handle && point.select) {
+      if (const float3 *co = knot_co.lookup_ptr(point.parent)) {
+        const float dist = math::distance(*co, math::transform_point(obmat, point.co));
+        float &handle_dist = handle_dists.lookup_or_add(point.parent, dist);
+        handle_dist = min_ff(handle_dist, dist);
+      }
+    }
+  });
+  for (Knot &knot : knots) {
+    knot.dist = min_ff(knot.dist, handle_dists.lookup_default(knot.index, FLT_MAX));
+  }
+  auto pass = [](Knot &knot, const Knot &other) {
+    if (knot.strand == other.strand && other.dist != FLT_MAX) {
+      knot.dist = min_ff(knot.dist, other.dist + math::distance(knot.co, other.co));
+    }
+  };
+  for (int64_t i = 1; i < knots.size(); i++) {
+    pass(knots[i], knots[i - 1]);
+  }
+  for (int64_t i = knots.size() - 2; i >= 0; i--) {
+    pass(knots[i], knots[i + 1]);
+  }
+  Map<int, float> dists;
+  for (const Knot &knot : knots) {
+    dists.add(knot.index, knot.dist);
+  }
+  for (XrTransformEdit::Neighbor &neighbor : edit.neighbors) {
+    if (const float *dist = dists.lookup_ptr(neighbor.point)) {
+      neighbor.dist = *dist;
+    }
+  }
+}
+
+/** The handles of a control point move as much as the control point itself. */
+static void wm_xr_transform_edit_distances_handles(const Scene &scene, XrTransformEdit &edit)
+{
+  Map<int, float> dists;
+  for (const XrTransformEdit::Neighbor &neighbor : edit.neighbors) {
+    dists.add(neighbor.point, neighbor.dist);
+  }
+  Map<int, int> parents;
+  wm_xr_points_foreach(scene, *edit.ob, [&](const int index, const XrEditPoint &point) {
+    if (point.is_handle && point.parent != -1) {
+      parents.add(index, point.parent);
+    }
+  });
+  for (XrTransformEdit::Neighbor &neighbor : edit.neighbors) {
+    if (const int *parent = parents.lookup_ptr(neighbor.point)) {
+      neighbor.dist = dists.lookup_default(*parent, neighbor.dist);
+    }
+  }
+}
+
+/** Distances of what is not selected from the selection, for proportional editing. */
+static void wm_xr_transform_edit_distances(const Scene &scene, XrTransformData *data)
+{
+  const bool use_connected = (scene.toolsettings->proportional_edit & PROP_EDIT_CONNECTED) != 0;
+  Array<const BMVert *> selected_verts(data->selected_start.size(), nullptr);
+  Array<const XrTransformEdit *> selected_edits(data->selected_start.size(), nullptr);
+  int64_t selected_i = 0;
+  for (const std::unique_ptr<XrTransformEdit> &edit : data->edits) {
+    for (const int i : IndexRange(edit->verts.size())) {
+      selected_verts[selected_i] = edit->verts[i];
+      selected_edits[selected_i] = edit.get();
+      selected_i++;
+    }
+  }
+
+  const KDTree<float3> tree(data->selected_start.as_span());
+  for (const std::unique_ptr<XrTransformEdit> &edit : data->edits) {
+    const bool is_mesh = edit->ob->type == OB_MESH;
+    const bool has_curves = ELEM(
+        edit->ob->type, OB_CURVES_LEGACY, OB_SURF, OB_CURVES, OB_GREASE_PENCIL);
+    if (use_connected && edit->selected_num == 0) {
+      edit->neighbors.clear();
+    }
+    else if (use_connected && is_mesh) {
+      wm_xr_transform_edit_distances_mesh(*edit);
+    }
+    else if (use_connected && has_curves) {
+      wm_xr_transform_edit_distances_points(scene, *edit);
+    }
+    else {
+      threading::parallel_for(edit->neighbors.index_range(), 1024, [&](const IndexRange range) {
+        for (const int64_t i : range) {
+          XrTransformEdit::Neighbor &neighbor = edit->neighbors[i];
+          float dist_sq = 0.0f;
+          const int index = tree.find_nearest(neighbor.co, FLT_MAX, &dist_sq);
+          neighbor.dist = sqrtf(dist_sq);
+          neighbor.closest = (index != -1 && selected_edits[index] == edit.get()) ?
+                                 selected_verts[index] :
+                                 nullptr;
+        }
+      });
+    }
+    if (!is_mesh) {
+      wm_xr_transform_edit_distances_handles(scene, *edit);
+    }
+  }
 }
 
 /** Are \a a and \a b on different sides of an enabled mirror plane of the mesh? */
@@ -769,104 +954,202 @@ static bool wm_xr_transform_is_mirrored_side(const Mesh *mesh, const BMVert *a, 
 }
 
 /**
- * Collect the vertices that move: the selected ones, those in the radius of proportional editing
- * and their mirrored counterparts. All of them have to be at their start locations.
+ * Collect what moves: the selection, what is in the radius of proportional editing and their
+ * mirrored counterparts. All of it has to be at the start locations.
  */
-static void wm_xr_transform_edit_verts_update(const ToolSettings *ts, XrTransformData *data)
+static void wm_xr_transform_edit_update(const Scene &scene, XrTransformData *data)
 {
-  const float4x4 &obmat = data->obedit->object_to_world();
-  data->verts.resize(data->verts_selected_num);
-  data->vert_start.resize(data->verts_selected_num);
-  data->vert_factors.clear();
-  data->verts_mirror.clear();
+  const ToolSettings *ts = scene.toolsettings;
+  const float size = max_ff(ts->proportional_size, 1e-6f);
+  RandomNumberGenerator rng(uint32_t(0));
+  for (const std::unique_ptr<XrTransformEdit> &edit_ptr : data->edits) {
+    XrTransformEdit &edit = *edit_ptr;
+    const bool is_mesh = edit.ob->type == OB_MESH;
+    if (is_mesh) {
+      edit.verts.resize(edit.selected_num);
+    }
+    else {
+      edit.points.resize(edit.selected_num);
+    }
+    edit.start.resize(edit.selected_num);
+    edit.factors.clear();
+    edit.verts_mirror.clear();
 
-  const bool use_mirror = wm_xr_model_mirror_enabled(data->obedit);
-  /* When both sides are selected, they are moved together without mirroring. */
-  bool mirrored = use_mirror &&
-                  wm_xr_model_mirror_find(
-                      data->obedit, data->verts, data->verts_on_plane, data->verts_mirror);
+    /* When both sides are selected, they are moved together without mirroring. */
+    bool mirrored = is_mesh && wm_xr_model_mirror_enabled(edit.ob) &&
+                    wm_xr_model_mirror_find(
+                        edit.ob, edit.verts, edit.verts_on_plane, edit.verts_mirror);
 
+    if (data->use_proportional) {
+      const Mesh *mesh = is_mesh ? id_cast<const Mesh *>(edit.ob->data) : nullptr;
+      edit.factors.append_n_times(1.0f, edit.selected_num);
+      for (const XrTransformEdit::Neighbor &neighbor : edit.neighbors) {
+        if (neighbor.dist > size) {
+          continue;
+        }
+        if (mirrored && neighbor.closest &&
+            wm_xr_transform_is_mirrored_side(mesh, neighbor.vert, neighbor.closest))
+        {
+          /* Follows its mirrored counterpart. */
+          continue;
+        }
+        if (is_mesh) {
+          edit.verts.append(neighbor.vert);
+        }
+        else {
+          edit.points.append(neighbor.point);
+        }
+        edit.start.append(neighbor.co);
+        edit.factors.append(
+            wm_xr_transform_falloff(ts->prop_mode, 1.0f - neighbor.dist / size, rng));
+      }
+      if (mirrored) {
+        mirrored = wm_xr_model_mirror_find(
+            edit.ob, edit.verts, edit.verts_on_plane, edit.verts_mirror);
+      }
+    }
+    if (!is_mesh) {
+      edit.points_deform.init(scene, *edit.ob, edit.points);
+      continue;
+    }
+    if (!mirrored) {
+      edit.verts_on_plane.clear();
+      edit.verts_on_plane.append_n_times(0, edit.verts.size());
+      edit.verts_mirror.clear();
+    }
+
+    Vector<BMVert *> moved(edit.verts);
+    for (const XrMirrorVert &mirror : edit.verts_mirror) {
+      moved.append(mirror.vert);
+    }
+    edit.deform.init(edit.ob, moved);
+  }
+}
+
+static bool wm_xr_transform_data_init_edit(bContext *C, XrTransformData *data)
+{
+  const Scene &scene = *CTX_data_scene(C);
+  data->use_proportional = (scene.toolsettings->proportional_edit & PROP_EDIT_USE) != 0;
+  data->selected_normal = float3(0.0f);
+  for (Object *ob : wm_xr_direct_edit_objects(C)) {
+    if (!BKE_id_is_editable(CTX_data_main(C), static_cast<const ID *>(ob->data))) {
+      continue;
+    }
+    std::unique_ptr<XrTransformEdit> edit = std::make_unique<XrTransformEdit>();
+    edit->ob = ob;
+    if (ob->type == OB_MESH) {
+      wm_xr_transform_edit_init_mesh(data, *edit);
+    }
+    else if (wm_xr_points_supported(ob)) {
+      wm_xr_transform_edit_init_points(scene, data, *edit);
+    }
+    edit->selected_num = edit->elems_num();
+    if (edit->selected_num > 0 || !edit->neighbors.is_empty()) {
+      data->edits.append(std::move(edit));
+    }
+  }
+  if (data->selected_start.is_empty()) {
+    data->edits.clear();
+    return false;
+  }
+  data->is_edit = true;
+  data->center = float3(0.0f);
+  for (const float3 &co : data->selected_start) {
+    data->center += co;
+  }
+  data->center /= float(data->selected_start.size());
+  data->center_current = data->center;
+  if (math::length(data->selected_normal) < 1e-3f * float(data->selected_start.size())) {
+    /* A closed surface, or no surface at all. */
+    data->selected_normal = CTX_data_edit_object(C)->object_to_world().z_axis();
+  }
+  data->selected_normal = math::normalize(data->selected_normal);
   if (data->use_proportional) {
-    const Mesh *mesh = id_cast<const Mesh *>(data->obedit->data);
-    const float size = max_ff(ts->proportional_size, 1e-6f);
-    RandomNumberGenerator rng(uint32_t(0));
-    data->vert_factors.append_n_times(1.0f, data->verts_selected_num);
-    for (const int i : data->prop_verts.index_range()) {
-      if (data->prop_dists[i] > size) {
-        continue;
-      }
-      BMVert *v = data->prop_verts[i];
-      if (mirrored && wm_xr_transform_is_mirrored_side(mesh, v, data->prop_closest[i])) {
-        /* Follows its mirrored counterpart. */
-        continue;
-      }
-      data->verts.append(v);
-      data->vert_start.append(math::transform_point(obmat, float3(v->co)));
-      data->vert_factors.append(
-          wm_xr_transform_falloff(ts->prop_mode, 1.0f - data->prop_dists[i] / size, rng));
-    }
-    if (mirrored) {
-      mirrored = wm_xr_model_mirror_find(
-          data->obedit, data->verts, data->verts_on_plane, data->verts_mirror);
-    }
+    wm_xr_transform_edit_distances(scene, data);
   }
-  if (!mirrored) {
-    data->verts_on_plane.clear();
-    data->verts_on_plane.append_n_times(0, data->verts.size());
-    data->verts_mirror.clear();
-  }
+  wm_xr_transform_edit_update(scene, data);
+  return true;
+}
 
-  Vector<BMVert *> moved(data->verts);
-  for (const XrMirrorVert &mirror : data->verts_mirror) {
-    moved.append(mirror.vert);
+/** How much the objects move along for the current size of proportional editing. */
+static void wm_xr_transform_object_neighbors_update(const ToolSettings *ts, XrTransformData *data)
+{
+  const float size = max_ff(ts->proportional_size, 1e-6f);
+  RandomNumberGenerator rng(uint32_t(0));
+  for (XrTransformNeighbor &neighbor : data->object_neighbors) {
+    neighbor.factor = (neighbor.dist > size) ?
+                          0.0f :
+                          wm_xr_transform_falloff(ts->prop_mode, 1.0f - neighbor.dist / size, rng);
   }
-  data->deform.init(data->obedit, moved);
+}
+
+/** Proportional editing in object mode: the objects that are not selected. */
+static void wm_xr_transform_object_neighbors_init(bContext *C,
+                                                  XrTransformData *data,
+                                                  const Set<Object *> &selected)
+{
+  Main *bmain = CTX_data_main(C);
+  const Scene *scene = CTX_data_scene(C);
+  ViewLayer *view_layer = CTX_data_view_layer(C);
+  const View3D *v3d = CTX_wm_view3d(C);
+
+  /* The parents of selected objects would move those a second time. */
+  Set<const Object *> skip;
+  for (Object *ob : selected) {
+    for (const Object *parent = ob; parent; parent = parent->parent) {
+      skip.add(parent);
+    }
+  }
+  Vector<float3> locations;
+  for (const float4x4 &mat : data->object_original) {
+    locations.append(mat.location());
+  }
+  const KDTree<float3> tree(locations.as_span());
+
+  BKE_view_layer_synced_ensure(*bmain, scene, view_layer);
+  Set<const Object *> candidates;
+  for (Base &base : *BKE_view_layer_object_bases_get(view_layer)) {
+    if (!skip.contains(base.object) && BASE_SELECTABLE(v3d, &base) &&
+        BKE_id_is_editable(bmain, &base.object->id))
+    {
+      candidates.add(base.object);
+    }
+  }
+  for (Base &base : *BKE_view_layer_object_bases_get(view_layer)) {
+    Object *ob = base.object;
+    if (!candidates.contains(ob)) {
+      continue;
+    }
+    /* Children move with their parent already. */
+    bool parent_moves = false;
+    for (Object *parent = ob->parent; parent && !parent_moves; parent = parent->parent) {
+      parent_moves = selected.contains(parent) || candidates.contains(parent);
+    }
+    if (parent_moves) {
+      continue;
+    }
+    XrTransformNeighbor neighbor;
+    neighbor.ob = ob;
+    neighbor.start = ob->object_to_world();
+    BKE_object_tfm_protected_backup(ob, &neighbor.channels);
+    float dist_sq = 0.0f;
+    neighbor.closest = max_ii(0, tree.find_nearest(neighbor.start.location(), FLT_MAX, &dist_sq));
+    neighbor.dist = sqrtf(dist_sq);
+    data->object_neighbors.append(neighbor);
+  }
+  wm_xr_transform_object_neighbors_update(scene->toolsettings, data);
 }
 
 static bool wm_xr_transform_data_init(bContext *C, XrTransformData *data)
 {
-  if (!wm_xr_tools_mode_supported(C)) {
+  if (!wm_xr_direct_mode_supported(C)) {
     return false;
   }
   if (wm_xr_tools_pose_mode(C)) {
     return wm_xr_transform_data_init_pose(C, data);
   }
-  Object *obedit = CTX_data_edit_object(C);
-  if (obedit) {
-    if (obedit->type != OB_MESH) {
-      /* TODO: other edit modes. */
-      return false;
-    }
-    EditMesh *em = BKE_editmesh_from_object(obedit);
-    if (!em) {
-      return false;
-    }
-    BMIter iter;
-    BMVert *v;
-    BM_ITER_MESH (v, &iter, em->bm, BM_VERTS_OF_MESH) {
-      if (BM_elem_flag_test(v, BM_ELEM_SELECT) && !BM_elem_flag_test(v, BM_ELEM_HIDDEN)) {
-        data->verts.append(v);
-      }
-    }
-    if (data->verts.is_empty()) {
-      return false;
-    }
-    data->obedit = obedit;
-    data->verts_selected_num = data->verts.size();
-    data->vert_center = float3(0.0f);
-    for (const BMVert *vert : data->verts) {
-      data->vert_start.append(math::transform_point(obedit->object_to_world(), float3(vert->co)));
-      data->vert_center += data->vert_start.last();
-    }
-    data->vert_center /= float(data->verts.size());
-    const ToolSettings *ts = CTX_data_scene(C)->toolsettings;
-    data->use_proportional = (ts->proportional_edit & PROP_EDIT_USE) != 0;
-    if (data->use_proportional) {
-      wm_xr_transform_proportional_init(
-          data, em->bm, (ts->proportional_edit & PROP_EDIT_CONNECTED) != 0);
-    }
-    wm_xr_transform_edit_verts_update(ts, data);
-    return true;
+  if (CTX_data_edit_object(C)) {
+    return wm_xr_transform_data_init_edit(C, data);
   }
 
   Vector<PointerRNA> selected;
@@ -888,27 +1171,38 @@ static bool wm_xr_transform_data_init(bContext *C, XrTransformData *data)
       data->objects.append(ob);
     }
   }
+  if (data->objects.is_empty()) {
+    return false;
+  }
   data->object_start.resize(data->objects.size());
   data->object_channels.resize(data->objects.size());
+  data->center = float3(0.0f);
   for (const int i : data->objects.index_range()) {
     BKE_object_tfm_protected_backup(data->objects[i], &data->object_channels[i]);
+    data->object_original.append(data->objects[i]->object_to_world());
+    data->center += data->object_original[i].location() / float(data->objects.size());
   }
-  return !data->objects.is_empty();
+  data->center_current = data->center;
+  data->use_proportional = CTX_data_scene(C)->toolsettings->proportional_objects != 0;
+  if (data->use_proportional) {
+    wm_xr_transform_object_neighbors_init(C, data, selected_set);
+  }
+  return true;
 }
 
-/** Move the vertices by \a delta (world space), with proportional editing only partially. */
+/** Move the vertices and points by \a delta (world space), with proportional editing partially. */
 static void wm_xr_transform_write_edit(bContext *C, XrTransformData *data, const float4x4 &delta)
 {
-  const float4x4 &imat = data->obedit->world_to_object();
   data->edit_delta = delta;
+  data->center_current = math::transform_point(delta, data->center);
 
   /* The partial transforms around the center, like the desktop transform: rotated by a part of
    * the angle. For a few steps of the falloff, in between they are blended. */
   Array<float4x4> partial;
-  if (!data->vert_factors.is_empty()) {
+  if (data->use_proportional) {
     partial.reinitialize(tools_falloff_steps + 1);
-    const float4x4 from_center = math::from_location<float4x4>(data->vert_center);
-    const float4x4 to_center = math::from_location<float4x4>(-data->vert_center);
+    const float4x4 from_center = math::from_location<float4x4>(data->center);
+    const float4x4 to_center = math::from_location<float4x4>(-data->center);
     const float4x4 local = to_center * delta * from_center;
     const float4x4 identity = float4x4::identity();
     for (const int i : partial.index_range()) {
@@ -919,34 +1213,85 @@ static void wm_xr_transform_write_edit(bContext *C, XrTransformData *data, const
     }
   }
 
-  auto co_get = [&](const int i) {
-    float3 co;
-    if (partial.is_empty() || i < data->verts_selected_num) {
-      co = math::transform_point(delta, data->vert_start[i]);
+  for (const std::unique_ptr<XrTransformEdit> &edit_ptr : data->edits) {
+    XrTransformEdit &edit = *edit_ptr;
+    const float4x4 &imat = edit.ob->world_to_object();
+    /* New location in object space. */
+    auto co_get = [&](const int i) {
+      float3 co;
+      if (partial.is_empty() || i < edit.selected_num) {
+        co = math::transform_point(delta, edit.start[i]);
+      }
+      else {
+        const float step = edit.factors[i] * float(tools_falloff_steps);
+        const int step_i = clamp_i(int(step), 0, tools_falloff_steps - 1);
+        co = math::interpolate(math::transform_point(partial[step_i], edit.start[i]),
+                               math::transform_point(partial[step_i + 1], edit.start[i]),
+                               step - float(step_i));
+      }
+      return math::transform_point(imat, co);
+    };
+    if (edit.elems_num() == 0) {
+      continue;
     }
-    else {
-      const float step = data->vert_factors[i] * float(tools_falloff_steps);
-      const int step_i = clamp_i(int(step), 0, tools_falloff_steps - 1);
-      co = math::interpolate(math::transform_point(partial[step_i], data->vert_start[i]),
-                             math::transform_point(partial[step_i + 1], data->vert_start[i]),
-                             step - float(step_i));
+    if (edit.ob->type != OB_MESH) {
+      edit.points_deform.apply(C, imat * delta * edit.ob->object_to_world(), co_get);
+      continue;
     }
-    return wm_xr_model_mirror_co(math::transform_point(imat, co), 0, data->verts_on_plane[i]);
-  };
-  const int verts_num = data->verts.size();
-  data->deform.apply(C, [&](const int i) {
-    if (i < verts_num) {
-      return co_get(i);
-    }
-    const XrMirrorVert &mirror = data->verts_mirror[i - verts_num];
-    return wm_xr_model_mirror_co(co_get(mirror.source), mirror.flip, 0);
-  });
+    const int verts_num = edit.verts.size();
+    edit.deform.apply(C, [&](const int i) {
+      if (i < verts_num) {
+        return wm_xr_model_mirror_co(co_get(i), 0, edit.verts_on_plane[i]);
+      }
+      const XrMirrorVert &mirror = edit.verts_mirror[i - verts_num];
+      return wm_xr_model_mirror_co(
+          co_get(mirror.source), mirror.flip, edit.verts_on_plane[mirror.source]);
+    });
+  }
+}
+
+/** Move the vertices and points back to their start locations. */
+static void wm_xr_transform_restore_edit(bContext *C, XrTransformData *data)
+{
+  for (const std::unique_ptr<XrTransformEdit> &edit : data->edits) {
+    edit->deform.restore(C);
+    edit->points_deform.restore(C);
+  }
+}
+
+/** Move an object, \a channels are its values before the grab. */
+static void wm_xr_transform_write_object(bContext *C,
+                                         Object *ob,
+                                         const float4x4 &object_to_world,
+                                         ObjectTfmProtectedChannels channels)
+{
+  BKE_object_apply_mat4(ob, object_to_world.ptr(), true, true);
+  /* The locks of the object, from the values before the grab. */
+  int protectflag = ob->protectflag;
+  if ((protectflag & OB_LOCK_ROT) == OB_LOCK_ROT) {
+    /* All of the rotation, also as quaternion and axis angle. */
+    protectflag |= OB_LOCK_ROTW | OB_LOCK_ROT4D;
+  }
+  BKE_object_tfm_protected_restore(ob, &channels, short(protectflag));
+  DEG_id_tag_update(&ob->id, ID_RECALC_TRANSFORM);
+  WM_event_add_notifier(C, NC_OBJECT | ND_TRANSFORM, ob);
+}
+
+/** Move an object back to where it was before the grab. */
+static void wm_xr_transform_restore_object(bContext *C,
+                                           Object *ob,
+                                           ObjectTfmProtectedChannels channels)
+{
+  BKE_object_tfm_protected_restore(
+      ob, &channels, OB_LOCK_LOC | OB_LOCK_ROT | OB_LOCK_SCALE | OB_LOCK_ROTW | OB_LOCK_ROT4D);
+  DEG_id_tag_update(&ob->id, ID_RECALC_TRANSFORM);
+  WM_event_add_notifier(C, NC_OBJECT | ND_TRANSFORM, ob);
 }
 
 /** Write the end matrices (world space) of the items to the objects, bones or vertices. */
 static void wm_xr_transform_write(bContext *C, XrTransformData *data, Span<float4x4> ends)
 {
-  if (data->obedit) {
+  if (data->is_edit) {
     wm_xr_transform_write_edit(C, data, ends[0]);
     return;
   }
@@ -982,26 +1327,47 @@ static void wm_xr_transform_write(bContext *C, XrTransformData *data, Span<float
     return;
   }
 
-  for (int i = 0; i < data->objects.size(); i++) {
-    Object *ob = data->objects[i];
-    BKE_object_apply_mat4(ob, ends[i].ptr(), true, true);
-    /* The locks of the object, from the values before the grab. */
-    int protectflag = ob->protectflag;
-    if ((protectflag & OB_LOCK_ROT) == OB_LOCK_ROT) {
-      /* All of the rotation, also as quaternion and axis angle. */
-      protectflag |= OB_LOCK_ROTW | OB_LOCK_ROT4D;
+  data->center_current = float3(0.0f);
+  for (const int i : data->objects.index_range()) {
+    wm_xr_transform_write_object(C, data->objects[i], ends[i], data->object_channels[i]);
+    data->center_current += ends[i].location() / float(ends.size());
+  }
+
+  /* Proportional editing: a part of the change of the closest object, like in edit mode. */
+  const float4x4 from_center = math::from_location<float4x4>(data->center);
+  const float4x4 to_center = math::from_location<float4x4>(-data->center);
+  const float4x4 identity = float4x4::identity();
+  for (const XrTransformNeighbor &neighbor : data->object_neighbors) {
+    if (neighbor.factor == 0.0f) {
+      continue;
     }
-    BKE_object_tfm_protected_restore(ob, &data->object_channels[i], short(protectflag));
-    DEG_id_tag_update(&ob->id, ID_RECALC_TRANSFORM);
-    WM_event_add_notifier(C, NC_OBJECT | ND_TRANSFORM, ob);
+    const float4x4 local = to_center * ends[neighbor.closest] *
+                           math::invert(data->object_original[neighbor.closest]) * from_center;
+    float4x4 partial;
+    interp_m4_m4m4(partial.ptr(), identity.ptr(), local.ptr(), neighbor.factor);
+    wm_xr_transform_write_object(
+        C, neighbor.ob, from_center * partial * to_center * neighbor.start, neighbor.channels);
+  }
+}
+
+/** Move the objects of proportional editing back to where they were before the grab. */
+static void wm_xr_transform_restore_object_neighbors(bContext *C, const XrTransformData *data)
+{
+  for (const XrTransformNeighbor &neighbor : data->object_neighbors) {
+    if (neighbor.factor != 0.0f) {
+      wm_xr_transform_restore_object(C, neighbor.ob, neighbor.channels);
+    }
   }
 }
 
 /** Go back to the state before the grab. */
 static void wm_xr_transform_restore(bContext *C, XrTransformData *data)
 {
-  if (data->obedit) {
-    data->deform.restore(C);
+  if (data->is_edit) {
+    wm_xr_transform_restore_edit(C, data);
+    if (data->is_extruded) {
+      wm_xr_points_extrude_cancel(C);
+    }
     return;
   }
   for (const int i : data->pchans.index_range()) {
@@ -1018,14 +1384,9 @@ static void wm_xr_transform_restore(bContext *C, XrTransformData *data)
     WM_event_add_notifier(C, NC_OBJECT | ND_POSE, ob);
   }
   for (const int i : data->objects.index_range()) {
-    Object *ob = data->objects[i];
-    BKE_object_tfm_protected_restore(ob,
-                                     &data->object_channels[i],
-                                     OB_LOCK_LOC | OB_LOCK_ROT | OB_LOCK_SCALE | OB_LOCK_ROTW |
-                                         OB_LOCK_ROT4D);
-    DEG_id_tag_update(&ob->id, ID_RECALC_TRANSFORM);
-    WM_event_add_notifier(C, NC_OBJECT | ND_TRANSFORM, ob);
+    wm_xr_transform_restore_object(C, data->objects[i], data->object_channels[i]);
   }
+  wm_xr_transform_restore_object_neighbors(C, data);
 }
 
 /**
@@ -1037,8 +1398,12 @@ static bool wm_xr_transform_is_valid(const bContext *C, const XrTransformData *d
   if (data->undo_step != wm_xr_tools_undo_step_get(C)) {
     return false;
   }
+  const Scene *scene = CTX_data_scene(C);
   ViewLayer *view_layer = CTX_data_view_layer(C);
-  BKE_view_layer_synced_ensure(*CTX_data_main(C), CTX_data_scene(C), view_layer);
+  if (!scene || !view_layer) {
+    return false;
+  }
+  BKE_view_layer_synced_ensure(*CTX_data_main(C), scene, view_layer);
   for (const Span<Object *> objects : {data->objects.as_span(), data->pchan_objects.as_span()}) {
     for (Object *ob : objects) {
       /* Only compares the pointer, a deleted object is not in the view layer. */
@@ -1047,8 +1412,27 @@ static bool wm_xr_transform_is_valid(const bContext *C, const XrTransformData *d
       }
     }
   }
-  if (data->is_started && data->obedit) {
-    return data->obedit == CTX_data_edit_object(C) && data->deform.is_valid();
+  for (const XrTransformNeighbor &neighbor : data->object_neighbors) {
+    if (!BKE_view_layer_base_find(view_layer, neighbor.ob)) {
+      return false;
+    }
+  }
+  if (data->is_started) {
+    const Vector<Object *> edit_objects = wm_xr_direct_edit_objects(C);
+    if (data->is_edit == edit_objects.is_empty()) {
+      return false;
+    }
+    for (const std::unique_ptr<XrTransformEdit> &edit : data->edits) {
+      if (!edit_objects.contains(edit->ob)) {
+        return false;
+      }
+      if (edit->elems_num() > 0 &&
+          !(edit->ob->type == OB_MESH ? edit->deform.is_valid() :
+                                        edit->points_deform.is_valid(*scene)))
+      {
+        return false;
+      }
+    }
   }
   return true;
 }
@@ -1058,10 +1442,9 @@ static bool wm_xr_transform_is_valid(const bContext *C, const XrTransformData *d
  * controller location relative to the handle center. The change in world space is written to
  * \a r_delta.
  */
-static void wm_xr_transform_handle_delta(wmOperator *op,
-                                         XrTransformData *data,
+static void wm_xr_transform_handle_delta(const XrTransformData *data,
                                          const wmXrActionData *actiondata,
-                                         const bool snap,
+                                         const XrTransformSteps &steps,
                                          const bool precision,
                                          float r_delta[4][4])
 {
@@ -1079,10 +1462,7 @@ static void wm_xr_transform_handle_delta(wmOperator *op,
     case XR_HANDLE_MOVE: {
       float d[3];
       sub_v3_v3v3(d, loc, data->handle_loc_start);
-      float dist = dot_v3v3(d, axis);
-      if (snap) {
-        dist = wm_xr_transform_snap(dist, RNA_float_get(op->ptr, "snap_location"));
-      }
+      const float dist = wm_xr_transform_snap(dot_v3v3(d, axis), steps.location);
       mul_v3_v3fl(r_delta[3], axis, dist);
       break;
     }
@@ -1098,9 +1478,7 @@ static void wm_xr_transform_handle_delta(wmOperator *op,
       float cross[3];
       cross_v3_v3v3(cross, v0, v1);
       float angle = atan2f(dot_v3v3(cross, axis), dot_v3v3(v0, v1));
-      if (snap) {
-        angle = wm_xr_transform_snap(angle, RNA_float_get(op->ptr, "snap_rotation"));
-      }
+      angle = wm_xr_transform_snap(angle, steps.rotation);
       float rot[3][3], rot4[4][4], pivot[4][4], pivot_inv[4][4];
       axis_angle_normalized_to_mat3(rot, axis, angle);
       copy_m4_m3(rot4, rot);
@@ -1119,10 +1497,7 @@ static void wm_xr_transform_handle_delta(wmOperator *op,
       if (fabsf(p0) < 1e-6f) {
         break;
       }
-      float fac = p1 / p0;
-      if (snap) {
-        fac = wm_xr_transform_snap(fac, RNA_float_get(op->ptr, "snap_scale"));
-      }
+      const float fac = wm_xr_transform_snap(p1 / p0, steps.scale);
       /* Scale along the axis around the center: I + (fac - 1) * axis * axis^T. */
       float scale[4][4], pivot[4][4], pivot_inv[4][4];
       unit_m4(scale);
@@ -1148,16 +1523,18 @@ static void wm_xr_transform_snap_init(bContext *C, XrTransformData *data)
 {
   data->snap_init = true;
   Vector<const Object *> exclude;
-  if (data->obedit) {
-    if (data->use_proportional) {
-      /* The rest of the mesh moves along. */
-      exclude.append(data->obedit);
+  if (data->is_edit) {
+    for (Object *ob : wm_xr_direct_edit_objects(C)) {
+      /* Of meshes the part that doesn't move is left. */
+      if (data->use_proportional || ob->type != OB_MESH) {
+        exclude.append(ob);
+      }
     }
-    /* Selected vertices (indices into #XrTransformData::vert_start). */
-    const int stride = std::max<int>(1, data->verts_selected_num / tools_snap_sources_max);
-    for (int i = 0; i < data->verts_selected_num; i += stride) {
-      data->snap_sources.append(float3(0.0f));
-      data->snap_source_items.append(i);
+    const int64_t stride = std::max<int64_t>(1,
+                                             data->selected_start.size() / tools_snap_sources_max);
+    for (int64_t i = 0; i < data->selected_start.size(); i += stride) {
+      data->snap_sources.append(data->selected_start[i]);
+      data->snap_source_items.append(0);
     }
   }
   else if (!data->pchans.is_empty()) {
@@ -1183,6 +1560,11 @@ static void wm_xr_transform_snap_init(bContext *C, XrTransformData *data)
       total += mesh ? mesh->verts_num : 1;
       exclude.append(ob);
     }
+    for (const XrTransformNeighbor &neighbor : data->object_neighbors) {
+      if (neighbor.factor != 0.0f) {
+        exclude.append(neighbor.ob);
+      }
+    }
     const int64_t stride = std::max<int64_t>(1, total / tools_snap_sources_max);
     for (int i = 0; i < data->objects.size(); i++) {
       if (!meshes[i]) {
@@ -1200,28 +1582,41 @@ static void wm_xr_transform_snap_init(bContext *C, XrTransformData *data)
   data->snap_targets = wm_xr_snap_targets_create(C, exclude);
 }
 
+static void wm_xr_transform_snap_uninit(XrTransformData *data)
+{
+  wm_xr_snap_targets_free(data->snap_targets);
+  data->snap_targets = nullptr;
+  data->snap_sources.clear();
+  data->snap_source_items.clear();
+  data->snap_init = false;
+}
+
+/** Index of the active object if it is moved, otherwise the first one. */
+static int wm_xr_transform_active_item(const bContext *C, const XrTransformData *data)
+{
+  return max_ii(0, int(data->objects.first_index_of_try(CTX_data_active_object(C))));
+}
+
 /**
  * The points that may snap, for the items at \a ends: all moved points, or one point following
- * the "Snap Base" setting of the scene.
+ * \a source, the "Snap Base" setting of the scene.
  */
 static Vector<float3> wm_xr_transform_snap_points(bContext *C,
                                                   const XrTransformData *data,
+                                                  const eSnapSourceOP source,
                                                   const Span<float4x4> ends)
 {
   Vector<float3> points;
-  const eSnapSourceOP source = CTX_data_scene(C)->toolsettings->snap_target;
   if (source == SCE_SNAP_SOURCE_CLOSEST) {
     points.resize(data->snap_sources.size());
     for (const int i : points.index_range()) {
-      const int item = data->snap_source_items[i];
-      points[i] = data->obedit ? math::transform_point(ends[0], data->vert_start[item]) :
-                                 math::transform_point(ends[item], data->snap_sources[i]);
+      points[i] = math::transform_point(ends[data->snap_source_items[i]], data->snap_sources[i]);
     }
     return points;
   }
 
-  if (data->obedit) {
-    for (const float3 &co : data->vert_start.as_span().take_front(data->verts_selected_num)) {
+  if (data->is_edit) {
+    for (const float3 &co : data->selected_start) {
       points.append(math::transform_point(ends[0], co));
     }
   }
@@ -1258,27 +1653,34 @@ static Vector<float3> wm_xr_transform_snap_points(bContext *C,
 /**
  * Geometry snapping: the offset (world space) that moves the moved point closest to an element in
  * \a mode onto it, for the items at \a ends. \return False if nothing is close enough.
+ * \param r_item: Index of the item of that point.
+ * \param r_normal: Normal of the element, zero if it has none.
  */
 static bool wm_xr_transform_snap_geometry(bContext *C,
                                           wmXrSessionState *state,
                                           XrTransformData *data,
                                           const eSnapMode mode,
                                           Span<float4x4> ends,
-                                          float r_offset[3])
+                                          float r_offset[3],
+                                          int &r_item,
+                                          float3 &r_normal)
 {
   if (!data->snap_init) {
     wm_xr_transform_snap_init(C, data);
   }
-  const Vector<float3> points = wm_xr_transform_snap_points(C, data, ends);
+  const eSnapSourceOP source_type = CTX_data_scene(C)->toolsettings->snap_target;
+  const Vector<float3> points = wm_xr_transform_snap_points(C, data, source_type, ends);
   int source;
   float target[3];
   const eSnapMode type = wm_xr_snap_targets_find(C,
+                                                 state,
                                                  data->snap_targets,
                                                  mode,
                                                  points,
                                                  wm_xr_snap_radius(CTX_wm_manager(C), state),
                                                  &source,
-                                                 target);
+                                                 target,
+                                                 r_normal);
   if (type == SCE_SNAP_TO_NONE) {
     return false;
   }
@@ -1286,7 +1688,54 @@ static bool wm_xr_transform_snap_geometry(bContext *C,
   copy_v3_v3(state->tools.snap_point_source, points[source]);
   copy_v3_v3(state->tools.snap_point_target, target);
   state->tools.snap_point_type = type;
+  r_item = (source_type == SCE_SNAP_SOURCE_CLOSEST) ? data->snap_source_items[source] :
+                                                      wm_xr_transform_active_item(C, data);
   return true;
+}
+
+/** The offset (world space) that moves the selection onto the grid of the world. */
+static bool wm_xr_transform_snap_grid(bContext *C,
+                                      const XrTransformData *data,
+                                      const float step,
+                                      const Span<float4x4> ends,
+                                      float r_offset[3])
+{
+  /* There is no closest target, use the origin (of an object) or the center. */
+  const eSnapSourceOP source = CTX_data_scene(C)->toolsettings->snap_target;
+  const Vector<float3> points = wm_xr_transform_snap_points(
+      C, data, (source == SCE_SNAP_SOURCE_CLOSEST) ? SCE_SNAP_SOURCE_MEDIAN : source, ends);
+  if (points.is_empty()) {
+    return false;
+  }
+  for (const int i : IndexRange(3)) {
+    r_offset[i] = wm_xr_transform_snap(points[0][i], step) - points[0][i];
+  }
+  return true;
+}
+
+/** "Align Rotation to Target": turn the Z axis of the item \a item towards \a normal. */
+static void wm_xr_transform_align_rotation(const XrTransformData *data,
+                                           const int item,
+                                           const float3 &pivot,
+                                           const float3 &normal,
+                                           MutableSpan<float4x4> ends)
+{
+  const float3 z_axis = math::normalize(
+      data->is_edit ? math::transform_direction(ends[item], data->selected_normal) :
+                      ends[item].z_axis());
+  if (math::is_zero(z_axis)) {
+    return;
+  }
+  float rot[3][3];
+  float4x4 rot4;
+  rotation_between_vecs_to_mat3(rot, z_axis, normal);
+  copy_m4_m3(rot4.ptr(), rot);
+  /* All items together, so that they keep their arrangement. */
+  const float4x4 rotation = math::from_location<float4x4>(pivot) * rot4 *
+                            math::from_location<float4x4>(-pivot);
+  for (float4x4 &end : ends) {
+    end = rotation * end;
+  }
 }
 
 /** Vibrate when the selection snaps to something else or to the next increment. */
@@ -1333,16 +1782,15 @@ static void wm_xr_transform_snap_haptic(bContext *C,
 
 /**
  * World space matrices of the moved items for the pose of the controllers, with the axis
- * constraints and optionally snapped to increments.
+ * constraints and snapped to increments.
  * \param r_axis_mask, r_axes: Axes the geometry snapping offset is limited to.
  * \param r_can_snap_location: False when the location doesn't change (rotate and scale handles).
  */
 static void wm_xr_transform_ends_calc(bContext *C,
-                                      wmOperator *op,
                                       const wmXrSessionState *state,
                                       XrTransformData *data,
                                       const wmXrActionData *actiondata,
-                                      const bool snap_increment,
+                                      const XrTransformSteps &steps,
                                       MutableSpan<float4x4> r_ends,
                                       int &r_axis_mask,
                                       float r_axes[3][3],
@@ -1356,8 +1804,7 @@ static void wm_xr_transform_ends_calc(bContext *C,
 
   if (data->handle != -1) {
     float delta[4][4];
-    wm_xr_transform_handle_delta(
-        op, data, actiondata, snap_increment, (modifier & KM_SHIFT) != 0, delta);
+    wm_xr_transform_handle_delta(data, actiondata, steps, (modifier & KM_SHIFT) != 0, delta);
     for (int i = 0; i < items_num; i++) {
       r_ends[i] = float4x4(delta) * wm_xr_transform_item_start(data, i);
     }
@@ -1398,20 +1845,17 @@ static void wm_xr_transform_ends_calc(bContext *C,
     XrTransformSettings settings;
     settings.axes = state ? state->tools.constraint_axes : 0;
     settings.local = state ? state->tools.constraint_local : false;
-    settings.snap = snap_increment;
-    settings.snap_location = RNA_float_get(op->ptr, "snap_location");
-    settings.snap_rotation = RNA_float_get(op->ptr, "snap_rotation");
-    settings.snap_scale = RNA_float_get(op->ptr, "snap_scale");
+    settings.steps = steps;
 
-    if (data->obedit) {
+    if (data->is_edit) {
       /* Edit mode: transform the selection as one rigid piece around its center. */
-      const float3 center = math::transform_point(data->edit_delta_start, data->vert_center);
+      const float3 center = math::transform_point(data->edit_delta_start, data->center);
       float start[4][4], end[4][4], end_constrained[4][4];
       unit_m4(start);
       copy_v3_v3(start[3], center);
       mul_m4_m4m4(end, delta, start);
       float basis[3][3];
-      copy_m3_m4(basis, data->obedit->object_to_world().ptr());
+      copy_m3_m4(basis, CTX_data_edit_object(C)->object_to_world().ptr());
       wm_xr_transform_constrain(settings, start, end, basis, end_constrained);
 
       float start_inv[4][4], vert_delta[4][4];
@@ -1475,26 +1919,56 @@ static void wm_xr_transform_apply(bContext *C,
   const bool snap_geometry = state && wm_xr_snap_mode_is_geometry(snap_mode) &&
                              (ts->snap_transform_mode_flag & SCE_SNAP_TRANSFORM_MODE_TRANSLATE);
 
+  /* The grid gets coarser when the viewer is larger, like it does when zooming out. */
+  XrTransformSteps steps;
+  if (snap_increment) {
+    steps.location = RNA_float_get(op->ptr, "snap_location") *
+                     (state ? powf(10.0f, roundf(log10f(max_ff(state->viewer_scale, 1e-6f)))) :
+                              1.0f);
+    steps.rotation = RNA_float_get(op->ptr, "snap_rotation");
+    steps.scale = RNA_float_get(op->ptr, "snap_scale");
+  }
+  const float grid_step = (snap_mode & SCE_SNAP_TO_GRID) ? steps.location : 0.0f;
+  if (grid_step != 0.0f) {
+    /* The location is snapped, not its change. */
+    steps.location = 0.0f;
+  }
+
   Vector<float4x4> ends(wm_xr_transform_items_num(data));
   int axis_mask;
   float axes[3][3];
   bool can_snap_location;
   wm_xr_transform_ends_calc(C,
-                            op,
                             state,
                             data,
                             actiondata,
-                            snap_increment && !snap_geometry,
+                            snap_geometry ? XrTransformSteps() : steps,
                             ends,
                             axis_mask,
                             axes,
                             can_snap_location);
 
   bool snapped = false;
+  bool has_offset = false;
   float offset[3];
+  int snap_item = 0;
+  float3 snap_normal(0.0f);
   if (snap_geometry && can_snap_location && !ends.is_empty() &&
-      wm_xr_transform_snap_geometry(C, state, data, snap_mode, ends, offset))
+      wm_xr_transform_snap_geometry(
+          C, state, data, snap_mode, ends, offset, snap_item, snap_normal))
   {
+    snapped = has_offset = true;
+  }
+  else if (snap_increment) {
+    if (snap_geometry) {
+      /* Both enabled and no geometry in reach: increments. */
+      wm_xr_transform_ends_calc(
+          C, state, data, actiondata, steps, ends, axis_mask, axes, can_snap_location);
+    }
+    has_offset = grid_step != 0.0f && can_snap_location &&
+                 wm_xr_transform_snap_grid(C, data, grid_step, ends, offset);
+  }
+  if (has_offset) {
     if (axis_mask) {
       /* Only along the constraint axes. */
       normalize_m3(axes);
@@ -1509,12 +1983,12 @@ static void wm_xr_transform_apply(bContext *C,
     for (float4x4 &end : ends) {
       end.location() += float3(offset);
     }
-    snapped = true;
   }
-  else if (snap_geometry && snap_increment) {
-    /* Both enabled and no geometry in reach: increments. */
-    wm_xr_transform_ends_calc(
-        C, op, state, data, actiondata, true, ends, axis_mask, axes, can_snap_location);
+  if (snapped && (ts->snap_flag & SCE_SNAP_ROTATE) && !axis_mask && data->pchans.is_empty() &&
+      !math::is_zero(snap_normal))
+  {
+    wm_xr_transform_align_rotation(
+        data, snap_item, float3(state->tools.snap_point_target), snap_normal, ends);
   }
   if (state) {
     state->tools.snap_point_visible = snapped;
@@ -1539,7 +2013,7 @@ static Vector<RNAPath> wm_xr_transform_key_paths(const short rotmode, const bool
 static void wm_xr_transform_autokey(bContext *C, XrTransformData *data)
 {
   Scene *scene = CTX_data_scene(C);
-  if (!scene || data->obedit || !animrig::is_autokey_on(scene)) {
+  if (!scene || data->is_edit || !animrig::is_autokey_on(scene)) {
     return;
   }
   for (int i = 0; i < data->pchans.size(); i++) {
@@ -1555,6 +2029,12 @@ static void wm_xr_transform_autokey(bContext *C, XrTransformData *data)
   for (Object *ob : data->objects) {
     animrig::autokeyframe_object(C, scene, ob, wm_xr_transform_key_paths(ob->rotmode, true));
   }
+  for (const XrTransformNeighbor &neighbor : data->object_neighbors) {
+    if (neighbor.factor != 0.0f) {
+      animrig::autokeyframe_object(
+          C, scene, neighbor.ob, wm_xr_transform_key_paths(neighbor.ob->rotmode, true));
+    }
+  }
   WM_event_add_notifier(C, NC_ANIMATION | ND_KEYFRAME | NA_EDITED, nullptr);
 }
 
@@ -1562,7 +2042,7 @@ static void wm_xr_transform_uninit(bContext *C, wmOperator *op)
 {
   XrTransformData *data = static_cast<XrTransformData *>(op->customdata);
   if (data) {
-    wm_xr_snap_targets_free(data->snap_targets);
+    wm_xr_transform_snap_uninit(data);
   }
   if (wmXrSessionState *state = wm_xr_tools_state_get(C)) {
     state->tools.snap_point_visible = false;
@@ -1630,17 +2110,24 @@ static void wm_xr_transform_proportional_update(bContext *C,
   ToolSettings *ts = CTX_data_scene(C)->toolsettings;
   const wmXrController *controller = static_cast<const wmXrController *>(BLI_findstring(
       &state->controllers, data->user_path, offsetof(wmXrController, subaction_path)));
-  /* Changing the size collects the vertices again. */
+  /* Changing the size collects what moves along again. */
   if (controller && fabsf(controller->stick[1]) > 0.3f && data->rate.is_due()) {
     ts->proportional_size = clamp_f(
         ts->proportional_size * (1.0f + controller->stick[1] * 0.03f), 1e-4f, 1e5f);
-    data->deform.restore(C);
-    wm_xr_transform_edit_verts_update(ts, data);
+    if (data->is_edit) {
+      wm_xr_transform_restore_edit(C, data);
+      wm_xr_transform_edit_update(*CTX_data_scene(C), data);
+    }
+    else {
+      wm_xr_transform_restore_object_neighbors(C, data);
+      wm_xr_transform_object_neighbors_update(ts, data);
+      /* Other objects are left to snap to. */
+      wm_xr_transform_snap_uninit(data);
+    }
     data->is_dirty = true;
     WM_event_add_notifier(C, NC_SCENE | ND_TOOLSETTINGS, nullptr);
   }
-  copy_v3_v3(state->tools.proportional_center,
-             math::transform_point(data->edit_delta, data->vert_center));
+  copy_v3_v3(state->tools.proportional_center, data->center_current);
   state->tools.proportional_size = ts->proportional_size;
   state->tools.proportional_visible = true;
 }
@@ -1700,6 +2187,11 @@ static wmOperatorStatus wm_xr_transform_grab_exec(bContext * /*C*/, wmOperator *
 
 static void wm_xr_transform_grab_cancel(bContext *C, wmOperator *op)
 {
+  /* Also called when the session ends while the trigger is held. */
+  XrTransformData *data = static_cast<XrTransformData *>(op->customdata);
+  if (data && data->is_started && !data->is_cancelled && wm_xr_transform_is_valid(C, data)) {
+    wm_xr_transform_restore(C, data);
+  }
   wm_xr_transform_uninit(C, op);
 }
 
@@ -1714,8 +2206,14 @@ static void wm_xr_transform_grab_update(bContext *C,
     if (!wm_xr_transform_is_drag(C, state, data, actiondata)) {
       return;
     }
+    /* The puller extrudes curves and bones, then the new points follow the hand. */
+    data->is_extruded = wm_xr_direct_drag_extrudes(C, state, data->user_path) &&
+                        wm_xr_points_extrude(C);
     /* From here, so that nothing jumps. */
     if (!wm_xr_transform_start(C, state, data, actiondata, -1)) {
+      if (data->is_extruded) {
+        wm_xr_points_extrude_cancel(C);
+      }
       data->is_cancelled = true;
       return;
     }
@@ -1723,7 +2221,7 @@ static void wm_xr_transform_grab_update(bContext *C,
   wm_xr_transform_proportional_update(C, state, data);
   data->is_dirty = true;
   /* Dense meshes take longer to update. */
-  if (!data->obedit || data->rate.is_due()) {
+  if (!data->is_edit || data->rate.is_due()) {
     data->rate.begin();
     wm_xr_transform_apply(C, op, data, actiondata);
     data->rate.end();
@@ -1731,7 +2229,7 @@ static void wm_xr_transform_grab_update(bContext *C,
   }
   /* Auto-keying during playback records the movement of the hand, like the desktop transform. */
   const Scene *scene = CTX_data_scene(C);
-  if (!data->obedit && data->recorded_frame != scene->r.cfra &&
+  if (!data->is_edit && data->recorded_frame != scene->r.cfra &&
       ED_screen_animation_no_scrub(CTX_wm_manager(C)))
   {
     data->recorded_frame = scene->r.cfra;
@@ -1764,7 +2262,7 @@ static bool wm_xr_transform_grab_finish(bContext *C,
   }
   wm_xr_transform_autokey(C, data);
   ED_undo_push(C,
-               data->obedit             ? "XR Transform Mesh" :
+               data->is_edit            ? "XR Transform Mesh" :
                !data->pchans.is_empty() ? "XR Transform Pose" :
                                           "XR Transform");
   return true;
@@ -2033,22 +2531,33 @@ void wm_xr_tools_command_add(wmXrSessionState *state, const int command, const f
   tools.commands_len++;
 }
 
-void wm_xr_tools_command_event_ensure(wmXrSessionState *state, wmWindow *win)
+void wm_xr_tools_command_event_ensure(const wmWindowManager *wm,
+                                      wmXrSessionState *state,
+                                      wmWindow *win)
 {
-  wmXrToolsState &tools = state->tools;
-  if (tools.commands_len == 0 || tools.command_event_added || !win) {
+  if (state->tools.commands_len == 0 || !win) {
     return;
   }
   wmOperatorType *ot = WM_operatortype_find(ot_idname_command, false);
   if (!ot) {
     return;
   }
+  /* Look for the event instead of remembering that it was added: it is lost when its window is
+   * closed before the event is handled. */
+  for (const wmWindow &win_iter : wm->windows) {
+    for (const wmEvent &event : win_iter.runtime->event_queue) {
+      if (event.type == EVT_XR_ACTION &&
+          static_cast<const wmXrActionData *>(event.customdata)->ot == ot)
+      {
+        return;
+      }
+    }
+  }
   wmXrActionData *actiondata = MEM_new_zeroed<wmXrActionData>(__func__);
   STRNCPY(actiondata->action, "ui_command");
   actiondata->type = XR_BOOLEAN_INPUT;
   actiondata->ot = ot;
   wm_event_add_xrevent(win, actiondata, KM_PRESS);
-  tools.command_event_added = true;
 }
 
 void wm_xr_tools_snap_settings_change(const eSnapMode mode,
@@ -2088,6 +2597,16 @@ static void wm_xr_tools_operator_call(bContext *C,
   }
   WM_operator_name_call_ptr(C, ot, wm::OpCallContext::ExecDefault, &ptr, nullptr);
   WM_operator_properties_free(&ptr);
+}
+
+/** Delete or duplicate in the edit modes of objects that are not meshes. */
+static void wm_xr_tools_points_operator_call(bContext *C,
+                                             const Object &obedit,
+                                             const XrPointsOperator type)
+{
+  if (wm_xr_points_supported(&obedit)) {
+    wm_xr_points_operator_call(C, obedit, type);
+  }
 }
 
 static void wm_xr_tools_add_object(bContext *C,
@@ -2216,7 +2735,10 @@ static void wm_xr_tools_command_exec(bContext *C,
                                                                      "FACE");
         });
       }
-      else if (!obedit) {
+      else if (obedit) {
+        wm_xr_tools_points_operator_call(C, *obedit, XrPointsOperator::Delete);
+      }
+      else {
         wm_xr_tools_operator_call(C, "OBJECT_OT_delete", [](PointerRNA &ptr) {
           RNA_boolean_set(&ptr, "confirm", false);
         });
@@ -2227,7 +2749,10 @@ static void wm_xr_tools_command_exec(bContext *C,
       if (obedit && obedit->type == OB_MESH) {
         wm_xr_tools_operator_call(C, "MESH_OT_duplicate", nullptr);
       }
-      else if (!obedit) {
+      else if (obedit) {
+        wm_xr_tools_points_operator_call(C, *obedit, XrPointsOperator::Duplicate);
+      }
+      else {
         wm_xr_tools_operator_call(C, "OBJECT_OT_duplicate", nullptr);
       }
       break;
@@ -2326,6 +2851,10 @@ static void wm_xr_tools_command_exec(bContext *C,
         wm_xr_tool_window_open(C, state);
       }
       break;
+    case XR_UI_COMMAND_SNAP_ALIGN_ROTATION:
+      CTX_data_scene(C)->toolsettings->snap_flag ^= SCE_SNAP_ROTATE;
+      WM_event_add_notifier(C, NC_SCENE | ND_TOOLSETTINGS, nullptr);
+      break;
     case XR_UI_COMMAND_ADD_EMPTY:
       if (!obedit) {
         wm_xr_tools_add_object(C, "OBJECT_OT_empty_add", location, [&](PointerRNA &ptr) {
@@ -2385,7 +2914,6 @@ static wmOperatorStatus wm_xr_ui_command_exec(bContext *C, wmOperator *op)
   memcpy(commands, tools.commands, sizeof(int) * len);
   memcpy(locations, tools.command_locations, sizeof(float[3]) * len);
   tools.commands_len = 0;
-  tools.command_event_added = false;
 
   for (int i = 0; i < len; i++) {
     wm_xr_tools_command_exec(C, op, commands[i], locations[i]);

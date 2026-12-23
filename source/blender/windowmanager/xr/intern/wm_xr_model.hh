@@ -104,9 +104,14 @@ class XrMeshDeform {
  */
 class XrLiveOperator {
  private:
-  Object *obedit_ = nullptr;
-  const EditMesh *em_ = nullptr;
-  BMBackup backup_ = {};
+  struct Item {
+    Object *obedit;
+    const EditMesh *em;
+    BMBackup backup;
+  };
+  Vector<Item> items_;
+
+  void clear();
 
  public:
   XrLiveOperator() = default;
@@ -114,8 +119,11 @@ class XrLiveOperator {
   XrLiveOperator &operator=(const XrLiveOperator &) = delete;
   ~XrLiveOperator();
 
-  /** Remember the current mesh as start state. */
-  void init(Object *obedit);
+  /**
+   * Remember the current mesh as start state. Mesh operators change the selected elements of all
+   * objects in edit mode (\a objects), so those are remembered too.
+   */
+  void init(Object *obedit, Span<Object *> objects);
   bool is_valid() const;
   /** Restore the start state and run the operator on it. \return False if it did nothing. */
   bool run(bContext *C, const char *idname, FunctionRef<void(PointerRNA &ptr)> set_props);

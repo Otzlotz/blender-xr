@@ -365,8 +365,10 @@ void GHOST_XrAction::updateState(XrSession session,
   }
 }
 
+/* Errors of haptic feedback are ignored, a missing vibration is no reason to end the session. */
+
 void GHOST_XrAction::applyHapticFeedback(XrSession session,
-                                         const char *action_name,
+                                         const char * /*action_name*/,
                                          const char *subaction_path_str,
                                          const int64_t &duration,
                                          const float &frequency,
@@ -385,23 +387,19 @@ void GHOST_XrAction::applyHapticFeedback(XrSession session,
     SubactionIndexMap::iterator it = subaction_indices_.find(subaction_path_str);
     if (it != subaction_indices_.end()) {
       haptic_info.subactionPath = subaction_paths_[it->second];
-      CHECK_XR(
-          xrApplyHapticFeedback(session, &haptic_info, (const XrHapticBaseHeader *)&vibration),
-          (std::string("Failed to apply haptic action \"") + action_name + "\".").data());
+      xrApplyHapticFeedback(session, &haptic_info, (const XrHapticBaseHeader *)&vibration);
     }
   }
   else {
     for (const XrPath &subaction_path : subaction_paths_) {
       haptic_info.subactionPath = subaction_path;
-      CHECK_XR(
-          xrApplyHapticFeedback(session, &haptic_info, (const XrHapticBaseHeader *)&vibration),
-          (std::string("Failed to apply haptic action \"") + action_name + "\".").data());
+      xrApplyHapticFeedback(session, &haptic_info, (const XrHapticBaseHeader *)&vibration);
     }
   }
 }
 
 void GHOST_XrAction::stopHapticFeedback(XrSession session,
-                                        const char *action_name,
+                                        const char * /*action_name*/,
                                         const char *subaction_path_str)
 {
   XrHapticActionInfo haptic_info{XR_TYPE_HAPTIC_ACTION_INFO};
@@ -411,15 +409,13 @@ void GHOST_XrAction::stopHapticFeedback(XrSession session,
     SubactionIndexMap::iterator it = subaction_indices_.find(subaction_path_str);
     if (it != subaction_indices_.end()) {
       haptic_info.subactionPath = subaction_paths_[it->second];
-      CHECK_XR(xrStopHapticFeedback(session, &haptic_info),
-               (std::string("Failed to stop haptic action \"") + action_name + "\".").data());
+      xrStopHapticFeedback(session, &haptic_info);
     }
   }
   else {
     for (const XrPath &subaction_path : subaction_paths_) {
       haptic_info.subactionPath = subaction_path;
-      CHECK_XR(xrStopHapticFeedback(session, &haptic_info),
-               (std::string("Failed to stop haptic action \"") + action_name + "\".").data());
+      xrStopHapticFeedback(session, &haptic_info);
     }
   }
 }
