@@ -2022,22 +2022,33 @@ void wm_xr_tools_command_add(wmXrSessionState *state, const int command, const f
   tools.commands_len++;
 }
 
-void wm_xr_tools_command_event_ensure(wmXrSessionState *state, wmWindow *win)
+void wm_xr_tools_command_event_ensure(const wmWindowManager *wm,
+                                      wmXrSessionState *state,
+                                      wmWindow *win)
 {
-  wmXrToolsState &tools = state->tools;
-  if (tools.commands_len == 0 || tools.command_event_added || !win) {
+  if (state->tools.commands_len == 0 || !win) {
     return;
   }
   wmOperatorType *ot = WM_operatortype_find(ot_idname_command, false);
   if (!ot) {
     return;
   }
+  /* Look for the event instead of remembering that it was added: it is lost when its window is
+   * closed before the event is handled. */
+  for (const wmWindow &win_iter : wm->windows) {
+    for (const wmEvent &event : win_iter.runtime->event_queue) {
+      if (event.type == EVT_XR_ACTION &&
+          static_cast<const wmXrActionData *>(event.customdata)->ot == ot)
+      {
+        return;
+      }
+    }
+  }
   wmXrActionData *actiondata = MEM_new_zeroed<wmXrActionData>(__func__);
   STRNCPY(actiondata->action, "ui_command");
   actiondata->type = XR_BOOLEAN_INPUT;
   actiondata->ot = ot;
   wm_event_add_xrevent(win, actiondata, KM_PRESS);
-  tools.command_event_added = true;
 }
 
 void wm_xr_tools_snap_settings_change(const eSnapMode mode,
@@ -2370,7 +2381,6 @@ static wmOperatorStatus wm_xr_ui_command_exec(bContext *C, wmOperator *op)
   memcpy(commands, tools.commands, sizeof(int) * len);
   memcpy(locations, tools.command_locations, sizeof(float[3]) * len);
   tools.commands_len = 0;
-  tools.command_event_added = false;
 
   for (int i = 0; i < len; i++) {
     wm_xr_tools_command_exec(C, op, commands[i], locations[i]);
