@@ -104,9 +104,11 @@ struct wmXrViewfinderState {
  * \{ */
 
 /** Maximum number of buttons of a #wmXrUiSurface. */
-#define XR_UI_SURFACE_BUTTONS_MAX 64
+#define XR_UI_SURFACE_BUTTONS_MAX 80
 /** Maximum number of windows shown in VR at the same time. */
 #define XR_UI_PANELS_MAX 8
+/** Maximum number of editors in the "Windows" menu, see `wm_xr_editors.cc`. */
+#define XR_UI_EDITORS_MAX 24
 
 enum eXrUiButtonFlag {
   /** Toggled on (e.g. a virtual modifier key that applies to the next click). */
@@ -217,10 +219,14 @@ struct wmXrUiPanel {
 
   /** Controller that is pressing a mouse button on the window, empty if none. */
   char press_path[64];
-  /** #LEFTMOUSE or #RIGHTMOUSE. */
+  /** #LEFTMOUSE, #RIGHTMOUSE or #MIDDLEMOUSE (B/Y held and moved: pan the view). */
   int press_type;
+  /** B/Y is held but nothing was sent yet: a click if it is let go, panning if it moves. */
+  bool press_is_pending;
   /** Virtual modifier keys at the time of the press, used until the release. */
   int press_modifier;
+  /** Time (seconds) of the last trigger press, to keep double clicks at the same location. */
+  double press_time;
   /** Cursor position of the press, the cursor stays there until the ray moved far enough. */
   int press_xy[2];
   /** Ray hit (window pixels, not snapped to buttons) at the time of the press. */
@@ -235,6 +241,9 @@ struct wmXrUiPanel {
   bool has_cursor;
   /** Last cursor position inside the window, key presses of the virtual keyboard go there. */
   int last_inside_xy[2];
+
+  /** Frame everything (Home key) once the window was drawn, for new node and image editors. */
+  bool view_all_pending;
 
   /** Buttons below the panel (virtual modifier keys, keyboard, pin, close, ...). */
   wmXrUiSurface toolbar;
@@ -268,6 +277,14 @@ struct wmXrUiPanelState {
   int auto_seen_len;
   /** Show the next temporary window, also if its parent is not shown in VR. */
   bool show_next_window;
+
+  /** Editors opened from the "Windows" menu, by #wm_xr_editor_count() index, null if closed. */
+  wmWindow *editors[XR_UI_EDITORS_MAX];
+
+  /** Controller that drags something (asset, material, file, ...), empty if none. */
+  char drag_path[64];
+  /** Panel that gets the events of the drag, -1 for the scene (VR Tool View). */
+  int drag_panel;
 
   /** Radial menu (#eXrUiRadialMenu), opened at the controller #radial_path. */
   wmXrUiSurface radial;
@@ -361,10 +378,16 @@ enum eXrUiCommand {
   XR_UI_COMMAND_CAMERA_TO_VIEW,
   XR_UI_COMMAND_CAMERA_GO_TO,
   XR_UI_COMMAND_CAMERA_SET_ACTIVE,
+  /** Open Blender's preferences. */
+  XR_UI_COMMAND_PREFERENCES,
+  /** Render an image and show it. */
+  XR_UI_COMMAND_RENDER,
   /** Activate a tool of the toolbar: the index into the VR tool list is added to this. */
   XR_UI_COMMAND_TOOL_SET_FIRST = 1000,
   /** Activate a brush: the index into the VR brush list is added to this. */
   XR_UI_COMMAND_BRUSH_SET_FIRST = 2000,
+  /** Open or close an editor: the #wm_xr_editor_count() index is added to this. */
+  XR_UI_COMMAND_EDITOR_FIRST = 3000,
   /**
    * Change the snap settings of the scene: the snap element (#eSnapMode) is added to this,
    * #SCE_SNAP_TO_NONE turns snapping off.
@@ -644,6 +667,10 @@ struct wmXrToolWindowState {
 
   /** Controller that moves the cursor. */
   char pointer_path[64];
+  /** Controller that drags something from a window over the scene, empty if none. */
+  char drag_path[64];
+  /** The view and cursor followed the drag, so it can be dropped. */
+  bool drag_is_ready;
   /** Controller that holds a mouse button, empty if none. */
   char press_path[64];
   /** #LEFTMOUSE or #RIGHTMOUSE. */
@@ -1409,9 +1436,41 @@ int wm_xr_tools_toolbar_count(int ctx_mode);
  */
 int wm_xr_tools_toolbar_get(int ctx_mode, int index, const char **r_idname, const char **r_label);
 
+/* `wm_xr_editors.cc` */
+
+/** Number of editors in the "Windows" menu. */
+int wm_xr_editor_count();
+/** Name for the menu. */
+const char *wm_xr_editor_label(int index);
+/** Identifier of the editor type (#rna_Area_ui_type), to save it in VR window layouts. */
+const char *wm_xr_editor_identifier(int index);
+/** \return The index of the editor with this identifier, -1 if there is none. */
+int wm_xr_editor_from_identifier(const char *identifier);
+/** \return The index of the editor shown in the window \a win, -1 if it was not opened in VR. */
+int wm_xr_editor_from_window(const wmXrUiPanelState &ui, const wmWindow *win);
+/** The editor is shown in VR. */
+bool wm_xr_editor_is_shown(const wmXrUiPanelState &ui, int index);
+/** Forget editors whose window was closed. */
+void wm_xr_editors_validate(const wmWindowManager *wm, wmXrUiPanelState &ui);
+/** Open an editor in its own window (without showing it in VR). \return Null if it failed. */
+wmWindow *wm_xr_editor_window_ensure(bContext *C, wmXrSessionState *state, int index);
+/** Show the editor in VR, or close it if it is shown already. */
+void wm_xr_editor_toggle(bContext *C, wmXrSessionState *state, int index);
+/** A window that shows a node, image or animation editor should frame its content once. */
+bool wm_xr_editor_use_view_all(int index);
+/** Physical size factor of the panel. */
+float wm_xr_editor_panel_scale(int index);
+
 /* `wm_xr_tool_window.cc` */
 
 wmWindow *wm_xr_tool_window_get(const wmWindowManager *wm, wmXrSessionState *state);
+/**
+ * Something dragged from a window in VR (asset, material, ...) is over the scene: the view follows
+ * the controller \a subaction_path like for a Blender tool. An empty path ends it.
+ */
+void wm_xr_tool_window_drag_set(wmXrSessionState *state, const char *subaction_path);
+/** Drop it where the ray points. \return False if the window was not ready yet. */
+bool wm_xr_tool_window_drag_drop(wmXrSessionState *state);
 void wm_xr_tool_window_open(bContext *C, wmXrSessionState *state);
 /** Per actions update: view and cursor of the tool window follow the pointing controller. */
 void wm_xr_tool_window_update(bContext *C, wmXrSessionState *state);

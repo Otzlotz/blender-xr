@@ -500,6 +500,7 @@ void wm_xr_tool_window_open(bContext *C, wmXrSessionState *state)
   tw_new.pending_type = tw.pending_type;
   tw_new.pending_modifier = tw.pending_modifier;
   STRNCPY(tw_new.pending_path, tw.pending_path);
+  STRNCPY(tw_new.drag_path, tw.drag_path);
   tw = tw_new;
   tw.win = win;
 
@@ -760,6 +761,61 @@ static void wm_xr_tool_window_release_send(wmXrSessionState *state)
   tw.hold_updates = tool_window_hold_updates;
 }
 
+/**
+ * Something is dragged over the scene: the cursor stays in the center of the view, which follows
+ * the ray.
+ */
+static void wm_xr_tool_window_drag_move(bContext *C,
+                                        wmXrSessionState *state,
+                                        wmWindow *win,
+                                        ScrArea *area,
+                                        ARegion *region,
+                                        const int center[2])
+{
+  wmXrToolWindowState &tw = state->tool_window;
+  /* Alternate by a pixel: the snap cursor, which places dropped objects, only updates when the
+   * cursor moves. */
+  const int xy[2] = {center[0] + (tw.cursor_xy[0] == center[0] ? 1 : 0), center[1]};
+  wm_xr_tool_window_cursor_move(state, xy, true);
+  tw.drag_is_ready = true;
+
+  if (ED_view3d_cursor_snap_state_active_get()) {
+    /* On the desktop this happens when the cursor is drawn. */
+    const XrToolWindowContextPrev prev = wm_xr_tool_window_context_set(C, win, area, region);
+    ED_view3d_cursor_snap_data_update(
+        nullptr, C, region, int2(xy[0] - region->winrct.xmin, xy[1] - region->winrct.ymin));
+    wm_xr_tool_window_context_restore(C, prev);
+  }
+}
+
+void wm_xr_tool_window_drag_set(wmXrSessionState *state, const char *subaction_path)
+{
+  wmXrToolWindowState &tw = state->tool_window;
+  if (tw.drag_path[0] && !subaction_path[0] && tw.win && tw.has_cursor) {
+    const int xy[2] = {-1, -1};
+    wm_xr_tool_window_cursor_move(state, xy, true);
+    tw.has_cursor = false;
+  }
+  STRNCPY(tw.drag_path, subaction_path);
+  tw.drag_is_ready = false;
+}
+
+bool wm_xr_tool_window_drag_drop(wmXrSessionState *state)
+{
+  wmXrToolWindowState &tw = state->tool_window;
+  const bool is_ready = tw.win && tw.drag_path[0] && tw.drag_is_ready;
+  if (is_ready) {
+    wm_event_add_xr_ui(
+        tw.win, LEFTMOUSE, KM_RELEASE, tw.cursor_xy, wmEventModifierFlag(0), nullptr);
+    /* Keep the view until the drop is handled. */
+    tw.is_frozen = true;
+    tw.hold_updates = tool_window_hold_updates;
+  }
+  tw.drag_path[0] = '\0';
+  tw.drag_is_ready = false;
+  return is_ready;
+}
+
 void wm_xr_tool_window_update(bContext *C, wmXrSessionState *state)
 {
   wmWindowManager *wm = CTX_wm_manager(C);
@@ -775,13 +831,14 @@ void wm_xr_tool_window_update(bContext *C, wmXrSessionState *state)
   }
 
   const bool is_pressed = tw.press_path[0] != '\0';
+  const bool is_drag = tw.drag_path[0] != '\0';
   if (tw.hold_updates > 0) {
     tw.hold_updates--;
   }
   const bool frozen = win &&
                       (is_pressed || tw.hold_updates > 0 || wm_xr_tool_window_modal_running(win));
   tw.has_popup = win && wm_xr_tool_window_has_popup(win);
-  tw.is_busy = frozen || tw.pending_type != 0;
+  tw.is_busy = frozen || tw.pending_type != 0 || is_drag;
   tw.is_active = wm_xr_tools_trigger_uses_blender(state);
 
   if (tw.is_active && !tw.is_busy && !tw.panel_offered && !state->tools.teleport_next &&
@@ -834,7 +891,11 @@ void wm_xr_tool_window_update(bContext *C, wmXrSessionState *state)
 
   /* The controller that moves the cursor: the pressing one, else the last one that clicked in
    * the scene (so pointing at a menu with the other hand doesn't move the cursor). */
-  wmXrController *pointer = wm_xr_tool_window_controller_find(state, tw.press_path);
+  wmXrController *pointer = wm_xr_tool_window_controller_find(
+      state, is_drag ? tw.drag_path : tw.press_path);
+  if (is_drag && pointer) {
+    STRNCPY(tw.pointer_path, pointer->subaction_path);
+  }
   wm_xr_tool_window_brush_type_update(C, state, win, area, region);
   if (!pointer && is_pending) {
     pointer = wm_xr_tool_window_controller_find(state, tw.pending_path);
@@ -868,7 +929,7 @@ void wm_xr_tool_window_update(bContext *C, wmXrSessionState *state)
   const bool panel_blocks = frozen ?
                                 wm_xr_tool_window_panel_in_use(state, pointer->subaction_path) :
                                 (panel_in_use && tw.brush.press_path[0] == '\0');
-  if (!is_pending && !is_panel_sync && (tw.has_popup || panel_blocks)) {
+  if (!is_pending && !is_panel_sync && !is_drag && (tw.has_popup || panel_blocks)) {
     /* The window is operated through its VR panel, leave the cursor alone. */
     tw.is_frozen = frozen;
     return;
@@ -935,6 +996,10 @@ void wm_xr_tool_window_update(bContext *C, wmXrSessionState *state)
 
     int xy[2];
     wm_xr_tool_window_region_center(region, xy);
+    if (is_drag) {
+      wm_xr_tool_window_drag_move(C, state, win, area, region, xy);
+      return;
+    }
     /* The view moved, so the scene under the cursor changed even if the cursor did not: always
      * send the move (pre-selection highlight, gizmo highlight). */
     const bool moved = !equals_m4m4(tw.view_mat_sent, aim_mat);
@@ -1336,6 +1401,26 @@ static void wm_xr_tool_window_brush_draw(const wmXrToolWindowState &tw)
   }
 }
 
+/** Where something that is dragged over the scene would be dropped. */
+static void wm_xr_tool_window_drag_draw(const wmXrToolWindowState &tw, const float viewer_scale)
+{
+  if (!tw.drag_path[0] || !tw.drag_is_ready) {
+    return;
+  }
+  float normal[3];
+  if (tw.overlay_hit) {
+    copy_v3_v3(normal, tw.overlay_normal);
+  }
+  else {
+    negate_v3_v3(normal, tw.view_mat[2]);
+  }
+  for (const float radius : {0.01f, 0.04f}) {
+    Vector<float3> points;
+    wm_xr_tool_window_circle_points(tw.overlay_location, normal, radius * viewer_scale, points);
+    wm_xr_tool_window_lines_draw(points, true, wmXrUiPanelState::hover_color);
+  }
+}
+
 void wm_xr_tool_window_draw(const bContext *C, const wmXrSessionState *state)
 {
   const wmXrToolWindowState &tw = state->tool_window;
@@ -1375,6 +1460,7 @@ void wm_xr_tool_window_draw(const bContext *C, const wmXrSessionState *state)
   GPU_blend(GPU_BLEND_ALPHA);
   wm_xr_tool_window_gestures_draw(tw, tw.win, v3d, region);
   wm_xr_tool_window_brush_draw(tw);
+  wm_xr_tool_window_drag_draw(tw, max_ff(state->viewer_scale, 1e-4f));
   GPU_blend(GPU_BLEND_NONE);
   GPU_depth_test(depth_test_prev);
 }
