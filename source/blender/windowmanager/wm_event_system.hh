@@ -166,6 +166,8 @@ void wm_event_add_ghostevent(wmWindowManager *wm,
                              const uint64_t event_time_ms);
 #ifdef WITH_XR_OPENXR
 void wm_event_add_xrevent(wmWindow *win, wmXrActionData *actiondata, short val);
+/** Cancel and free the modal operators of \a win that run in \a area, changes the context. */
+void wm_event_remove_modal_handlers_by_area(bContext *C, wmWindow *win, const ScrArea *area);
 /**
  * Add a mouse or keyboard event to \a win as if it came from the OS (for the VR UI panel).
  * \param xy: Cursor position in window coordinates, null to keep the current one.
