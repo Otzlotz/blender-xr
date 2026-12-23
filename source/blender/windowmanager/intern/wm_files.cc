@@ -156,6 +156,7 @@
 #include "wm_event_system.hh"
 #include "wm_files.hh"
 #include "wm_window.hh"
+#include "wm_xr.hh"
 
 #include "CLG_log.h"
 
@@ -1114,6 +1115,9 @@ bool WM_file_read(bContext *C,
         WM_file_autoexec_init(bmain->filepath);
       }
 
+#ifdef WITH_XR_OPENXR
+      wm_xr_saved_windows_remove(C);
+#endif
       WM_check(C); /* Opens window(s), checks keymaps. */
 
       if (do_history_file_update) {
@@ -1572,6 +1576,9 @@ void wm_homefile_read_ex(bContext *C,
   }
 
   if (use_data) {
+#ifdef WITH_XR_OPENXR
+    wm_xr_saved_windows_remove(C);
+#endif
     WM_check(C); /* Opens window(s), checks keymaps. */
 
     bmain->filepath[0] = '\0';

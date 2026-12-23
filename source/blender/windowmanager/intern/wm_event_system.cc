@@ -86,6 +86,7 @@
 #include "wm_event_types.hh"
 #include "wm_surface.hh"
 #include "wm_window.hh"
+#include "wm_xr.hh"
 #include "wm_window_private.hh"
 
 #include "DEG_depsgraph.hh"
@@ -4359,6 +4360,11 @@ void wm_event_do_handlers(bContext *C)
         BLI_remlink(&win.runtime->event_queue, event);
         wm_event_free_last_handled(&win, event);
         /* Skip mouse event handling below, which is unnecessary for XR events. */
+        continue;
+      }
+      if (wm_xr_tool_window_blocks_event(wm, &win, event)) {
+        BLI_remlink(&win.runtime->event_queue, event);
+        wm_event_free_last_handled(&win, event);
         continue;
       }
 #endif

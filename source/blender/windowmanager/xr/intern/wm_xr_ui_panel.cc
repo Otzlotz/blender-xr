@@ -17,9 +17,13 @@
  *   #MOUSEMOVE event.
  * - Dedicated XR actions are handled directly (#wm_xr_ui_panel_action_handle):
  *   - #WM_OT_xr_ui_click (trigger): #LEFTMOUSE press/release, presses VR-only buttons.
- *   - #WM_OT_xr_ui_context (B/Y button): #RIGHTMOUSE press/release (context menus).
+ *   - #WM_OT_xr_ui_context (B/Y button): #RIGHTMOUSE click (context menus). Held and moved it
+ *     is the #MIDDLEMOUSE button, which pans node editors, images and lists.
  *   - #WM_OT_xr_ui_grab (grip): move the panel with the controller.
- *   - #WM_OT_xr_ui_scroll (thumbstick up/down): repeated mouse wheel events.
+ *   - #WM_OT_xr_ui_scroll (thumbstick up/down): repeated mouse wheel events. Left/right scrolls
+ *     sideways.
+ * - Dragging (assets, materials, files, ...) works between windows, and from a window into the
+ *   scene (#wm_xr_ui_panel_drag_update).
  * - To make the desktop UI easier to use with a shaky ray, the cursor is smoothed, snaps to the
  *   nearest interactive button when close to it, stays at the pressed location until the ray
  *   moved clearly (so clicks don't turn into drags), and the window can use a larger UI scale
@@ -59,6 +63,7 @@
 #include "BKE_wm_runtime.hh"
 
 #include "DNA_screen_types.h"
+#include "DNA_userdef_types.h"
 #include "DNA_windowmanager_types.h"
 #include "DNA_workspace_types.h"
 
@@ -77,6 +82,7 @@
 #include "RNA_define.hh"
 
 #include "UI_interface_c.hh"
+#include "UI_view2d.hh"
 #include "interface_intern.hh"
 
 #include "WM_api.hh"
@@ -116,6 +122,19 @@ static constexpr float ui_panel_smooth_min_factor = 0.2f;
 static constexpr float ui_panel_drag_threshold = 12.0f;
 /** Interval of repeated scroll steps while the thumbstick is held (seconds). */
 static constexpr double ui_panel_scroll_interval = 0.08;
+/** Interval when the thumbstick is only pushed a little, for scrolling step by step. */
+static constexpr double ui_panel_scroll_interval_slow = 0.25;
+/** Thumbstick deflection that scrolls sideways. */
+static constexpr float ui_panel_scroll_side_threshold = 0.6f;
+/**
+ * Presses in quick succession within this distance (window pixels) are at the same location:
+ * otherwise double clicks fail with a shaky ray.
+ */
+static constexpr float ui_panel_double_click_radius = 30.0f;
+/** Steps and range of the interface scale of a window. */
+static constexpr float ui_panel_ui_scale_step = 0.15f;
+static constexpr float ui_panel_ui_scale_min = 0.75f;
+static constexpr float ui_panel_ui_scale_max = 3.0f;
 
 /** Gap between a panel and the widgets attached to it (base space units, unscaled). */
 static constexpr float ui_panel_widget_gap = 0.01f;
@@ -142,6 +161,9 @@ enum eXrUiToolbarButton {
   XR_UI_TOOLBAR_SHIFT,
   XR_UI_TOOLBAR_ALT,
   XR_UI_TOOLBAR_KEYBOARD,
+  XR_UI_TOOLBAR_TEXT_SMALLER,
+  XR_UI_TOOLBAR_TEXT_LARGER,
+  XR_UI_TOOLBAR_VIEW_ALL,
   XR_UI_TOOLBAR_PIN,
   XR_UI_TOOLBAR_INFO,
   XR_UI_TOOLBAR_CLOSE,
@@ -204,6 +226,20 @@ static int wm_xr_ui_panel_index_of_window(const wmXrUiPanelState &ui, const wmWi
   return -1;
 }
 
+/** A modal operator (moving nodes, box select, ...) runs in the window. */
+static bool wm_xr_ui_panel_window_modal_running(const wmWindow *win)
+{
+  for (const wmEventHandler &handler : win->runtime->modalhandlers) {
+    if (handler.type == WM_HANDLER_TYPE_OP) {
+      const wmEventHandler_Op &op_handler = reinterpret_cast<const wmEventHandler_Op &>(handler);
+      if (op_handler.op && !op_handler.is_fileselect) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 static int wm_xr_ui_panel_count(const wmXrUiPanelState &ui)
 {
   int count = 0;
@@ -262,7 +298,13 @@ static void wm_xr_ui_panel_remove(const wmWindowManager *wm, wmXrSessionState *s
   wmXrUiPanelState &ui = state->ui_panel;
   wmXrUiPanel &panel = ui.panels[index];
   if (wm_xr_ui_panel_window_is_valid(wm, panel.win)) {
-    if (panel.press_path[0] != '\0') {
+    if (ui.drag_path[0] && ui.drag_panel == index) {
+      /* The release of the button below must not drop it here. Not with an event, the window may
+       * be closed before it is handled. */
+      wm_drags_exit(const_cast<wmWindowManager *>(wm), panel.win);
+      WM_drag_free_list(&wm->runtime->drags);
+    }
+    if (panel.press_path[0] != '\0' && !panel.press_is_pending) {
       /* Don't leave the window with a mouse button that is held down forever. */
       wm_event_add_xr_ui(panel.win,
                          wmEventType(panel.press_type),
@@ -294,6 +336,9 @@ static void wm_xr_ui_panel_remove(const wmWindowManager *wm, wmXrSessionState *s
   }
   if (ui.info_panel == index) {
     ui.info_panel = -1;
+  }
+  if (ui.drag_panel == index) {
+    ui.drag_path[0] = '\0';
   }
 
   for (wmXrController &controller : state->controllers) {
@@ -374,15 +419,34 @@ static bool wm_xr_ui_panel_place(wmXrSessionState *state, wmXrUiPanel &panel)
     distance = panel.placement_distance;
   }
   else {
-    /* 0, +1, -1, +2, -2, ... steps for each panel that is placed already. */
-    int placed = 0;
-    for (const wmXrUiPanel &other : state->ui_panel.panels) {
-      if (other.win && other.is_placed && &other != &panel) {
-        placed++;
+    /* 0, +1, -1, +2, -2, ... steps, until the place is free. */
+    for (int i = 0; i <= XR_UI_PANELS_MAX; i++) {
+      const int step = (i + 1) / 2 * ((i % 2) ? -1 : 1);
+      yaw = ui_panel_placement_angle * float(step);
+      float rot[3][3], dir[3];
+      axis_angle_to_mat3_single(rot, 'Z', DEG2RADF(yaw));
+      mul_v3_m3v3(dir, rot, forward);
+      bool is_free = true;
+      for (const wmXrUiPanel &other : state->ui_panel.panels) {
+        if (!other.win || !other.is_placed || &other == &panel) {
+          continue;
+        }
+        float to_other[3];
+        sub_v3_v3v3(to_other, other.mat_base[3], viewer_mat[3]);
+        to_other[2] = 0.0f;
+        /* Panels far away are not in the way. */
+        const float other_distance = normalize_v3(to_other);
+        if (other_distance > 1e-4f && other_distance < distance * 2.5f &&
+            dot_v3v3(dir, to_other) > cosf(DEG2RADF(ui_panel_placement_angle * 0.7f)))
+        {
+          is_free = false;
+          break;
+        }
+      }
+      if (is_free) {
+        break;
       }
     }
-    const int step = (placed + 1) / 2 * ((placed % 2) ? -1 : 1);
-    yaw = ui_panel_placement_angle * float(step);
   }
   if (yaw != 0.0f) {
     float rot[3][3];
@@ -491,19 +555,22 @@ static void wm_xr_ui_panel_toolbar_build(const wmXrUiPanelState &ui,
     int width;
     const char *label;
   } items[] = {
-      {XR_UI_TOOLBAR_CTRL, 80, "Ctrl"},
-      {XR_UI_TOOLBAR_SHIFT, 80, "Shift"},
-      {XR_UI_TOOLBAR_ALT, 80, "Alt"},
-      {0, 16, nullptr},
-      {XR_UI_TOOLBAR_KEYBOARD, 120, "Keyboard"},
-      {0, 16, nullptr},
+      {XR_UI_TOOLBAR_CTRL, 64, "Ctrl"},
+      {XR_UI_TOOLBAR_SHIFT, 68, "Shift"},
+      {XR_UI_TOOLBAR_ALT, 56, "Alt"},
+      {0, 8, nullptr},
+      {XR_UI_TOOLBAR_KEYBOARD, 110, "Keyboard"},
+      {XR_UI_TOOLBAR_TEXT_SMALLER, 48, "A-"},
+      {XR_UI_TOOLBAR_TEXT_LARGER, 48, "A+"},
+      {XR_UI_TOOLBAR_VIEW_ALL, 96, "View All"},
+      {0, 8, nullptr},
       {XR_UI_TOOLBAR_PIN,
-       140,
+       126,
        (panel.anchor == XR_UI_PANEL_ANCHOR_HAND)  ? "Pin: Hand" :
        (panel.anchor == XR_UI_PANEL_ANCHOR_WORLD) ? "Pin: World" :
                                                     "Pin: Room"},
-      {XR_UI_TOOLBAR_INFO, 70, "Info"},
-      {XR_UI_TOOLBAR_CLOSE, 80, "Close"},
+      {XR_UI_TOOLBAR_INFO, 60, "Info"},
+      {XR_UI_TOOLBAR_CLOSE, 72, "Close"},
   };
 
   int width = 0;
@@ -555,6 +622,10 @@ enum eXrUiKey {
   XR_UI_KEY_SPACE,
   XR_UI_KEY_LEFT,
   XR_UI_KEY_RIGHT,
+  XR_UI_KEY_UP,
+  XR_UI_KEY_DOWN,
+  XR_UI_KEY_HOME,
+  XR_UI_KEY_END,
   XR_UI_KEY_DELETE,
   XR_UI_KEY_HIDE,
 };
@@ -630,12 +701,18 @@ static const XrUiKeyDef keyboard_keys[] = {
     {3, 1, 0, "-", "_", EVT_MINUSKEY},
     {3, 1.5f, 0, "#", "'", EVT_UNKNOWNKEY},
 
-    {4, 2.0f, XR_UI_KEY_HIDE, "Hide", "Hide", EVENT_NONE},
-    {4, 1.5f, 0, "@", "@", EVT_UNKNOWNKEY},
-    {4, 6.0f, XR_UI_KEY_SPACE, "Space", "Space", EVT_SPACEKEY},
-    {4, 1.5f, XR_UI_KEY_LEFT, "Left", "Left", EVT_LEFTARROWKEY},
-    {4, 1.5f, XR_UI_KEY_RIGHT, "Right", "Right", EVT_RIGHTARROWKEY},
-    {4, 1.5f, 0, "€", "€", EVT_UNKNOWNKEY},
+    {4, 1.25f, XR_UI_KEY_HIDE, "Hide", "Hide", EVENT_NONE},
+    {4, 1, 0, "@", "€", EVT_UNKNOWNKEY},
+    {4, 1, 0, "[", "{", EVT_LEFTBRACKETKEY},
+    {4, 1, 0, "]", "}", EVT_RIGHTBRACKETKEY},
+    {4, 1, 0, "\\", "|", EVT_BACKSLASHKEY},
+    {4, 2.5f, XR_UI_KEY_SPACE, "Space", "Space", EVT_SPACEKEY},
+    {4, 1, XR_UI_KEY_LEFT, "Left", "Left", EVT_LEFTARROWKEY},
+    {4, 1, XR_UI_KEY_RIGHT, "Right", "Right", EVT_RIGHTARROWKEY},
+    {4, 1, XR_UI_KEY_UP, "Up", "Up", EVT_UPARROWKEY},
+    {4, 1.15f, XR_UI_KEY_DOWN, "Down", "Down", EVT_DOWNARROWKEY},
+    {4, 1.15f, XR_UI_KEY_HOME, "Home", "Home", EVT_HOMEKEY},
+    {4, 0.95f, XR_UI_KEY_END, "End", "End", EVT_ENDKEY},
 };
 
 /** Size of one key unit in pixels. */
@@ -1019,6 +1096,27 @@ static void wm_xr_ui_panel_pin_toggle(wmXrSessionState *state,
   panel.toolbar.is_dirty = true;
 }
 
+/**
+ * Frame everything in the largest editor of the window (Home key), or the one last pointed at.
+ */
+static void wm_xr_ui_panel_view_all(const wmXrUiPanel &panel)
+{
+  bScreen *screen = WM_window_get_active_screen(panel.win);
+  ScrArea *area = screen ? BKE_screen_find_area_xy(
+                               screen, SPACE_TYPE_ANY, panel.last_inside_xy) :
+                           nullptr;
+  if (screen && !area) {
+    area = BKE_screen_find_big_area(screen, SPACE_TYPE_ANY, 0);
+  }
+  const ARegion *region = area ? BKE_area_find_region_type(area, RGN_TYPE_WINDOW) : nullptr;
+  if (!region) {
+    return;
+  }
+  const int xy[2] = {BLI_rcti_cent_x(&region->winrct), BLI_rcti_cent_y(&region->winrct)};
+  wm_event_add_xr_ui(panel.win, EVT_HOMEKEY, KM_PRESS, xy, wmEventModifierFlag(0), nullptr);
+  wm_event_add_xr_ui(panel.win, EVT_HOMEKEY, KM_RELEASE, xy, wmEventModifierFlag(0), nullptr);
+}
+
 /** A toolbar button was clicked. */
 static void wm_xr_ui_panel_toolbar_exec(const wmWindowManager *wm,
                                         wmXrSessionState *state,
@@ -1047,6 +1145,19 @@ static void wm_xr_ui_panel_toolbar_exec(const wmWindowManager *wm,
         ui.keyboard_forced = true;
         ui.keyboard_panel = panel_index;
       }
+      break;
+    case XR_UI_TOOLBAR_TEXT_SMALLER:
+    case XR_UI_TOOLBAR_TEXT_LARGER: {
+      const float step = (button_id == XR_UI_TOOLBAR_TEXT_LARGER) ? ui_panel_ui_scale_step :
+                                                                    -ui_panel_ui_scale_step;
+      wm_xr_ui_panel_window_ui_scale_set(panel.win,
+                                         clamp_f(panel.win->runtime->xr_ui_scale + step,
+                                                 ui_panel_ui_scale_min,
+                                                 ui_panel_ui_scale_max));
+      break;
+    }
+    case XR_UI_TOOLBAR_VIEW_ALL:
+      wm_xr_ui_panel_view_all(panel);
       break;
     case XR_UI_TOOLBAR_PIN:
       wm_xr_ui_panel_pin_toggle(state, panel, controller);
@@ -1152,6 +1263,21 @@ static eXrUiSnapResult wm_xr_ui_panel_snap_to_button(wmWindow *win, int xy[2])
   }
   for (ARegion &region : screen->regionbase) {
     test_region(&region);
+  }
+  ED_screen_areas_iter (win, screen, area) {
+    if (!ELEM(area->spacetype, SPACE_ACTION, SPACE_GRAPH, SPACE_NLA, SPACE_SEQ)) {
+      continue;
+    }
+    /* The scrubbing area is a narrow strip next to the header, dragging there changes the frame.
+     * Don't move the cursor to the header buttons. */
+    for (const ARegion &region : area->regionbase) {
+      if (region.regiontype == RGN_TYPE_WINDOW && region.runtime->visible &&
+          BLI_rcti_isect_pt_v(&region.winrct, xy) &&
+          xy[1] > region.winrct.ymax - int(UI_TIME_SCRUB_MARGIN_Y))
+      {
+        return XR_UI_SNAP_NONE;
+      }
+    }
   }
   ED_screen_areas_iter (win, screen, area) {
     for (ARegion &region : area->regionbase) {
@@ -1267,7 +1393,9 @@ static void wm_xr_ui_panel_anchor_store(wmXrSessionState *state,
 static bool wm_xr_ui_panel_controller_is_busy(const wmXrUiPanelState &ui,
                                               const wmXrController &controller)
 {
-  if (controller.ui_press_surface) {
+  if (controller.ui_press_surface ||
+      (ui.drag_path[0] && STREQ(ui.drag_path, controller.subaction_path)))
+  {
     return true;
   }
   for (const wmXrUiPanel &panel : ui.panels) {
@@ -1295,6 +1423,8 @@ enum eXrUiRadialMenu {
   XR_UI_RADIAL_MENU_CONSTRAINT,
   XR_UI_RADIAL_MENU_SNAP,
   XR_UI_RADIAL_MENU_KEYS,
+  XR_UI_RADIAL_MENU_ANIMATION,
+  XR_UI_RADIAL_MENU_CAMERA,
   /** Tools of the toolbar for the current mode (opened with the left hand). */
   XR_UI_RADIAL_MENU_TOOLS,
   XR_UI_RADIAL_MENU_MODES,
@@ -1302,6 +1432,8 @@ enum eXrUiRadialMenu {
   XR_UI_RADIAL_MENU_HAND_TOOLS,
   /** Brushes in sculpt and paint modes (opened with the left hand). */
   XR_UI_RADIAL_MENU_BRUSHES,
+  /** Blender's editors, file menu, preferences and render. */
+  XR_UI_RADIAL_MENU_WINDOWS,
 };
 
 /** Button IDs of the radial and wrist menus that are not an #eXrUiCommand. */
@@ -1331,6 +1463,11 @@ enum eXrUiMenuItem {
   /** Virtual modifier keys on the wrist menu: off, once, locked. */
   XR_UI_MENU_ITEM_MODIFIER_SHIFT,
   XR_UI_MENU_ITEM_MODIFIER_CTRL,
+  XR_UI_MENU_ITEM_SUBMENU_ANIMATION,
+  XR_UI_MENU_ITEM_SUBMENU_CAMERA,
+  XR_UI_MENU_ITEM_SUBMENU_WINDOWS,
+  /** Blender's File menu, in the tool window. */
+  XR_UI_MENU_ITEM_FILE_MENU,
   /** Hand tool (#eXrHandTool) for the other hand: the tool is added to this. */
   XR_UI_MENU_ITEM_HAND_TOOL = 180,
   /** Constraint axes: the bit mask is added to this. */
@@ -1343,7 +1480,17 @@ enum eXrUiMenuItem {
   XR_UI_MENU_ITEM_TOOL = 400,
   /** Brush: the index into the mode's brush list is added to this. */
   XR_UI_MENU_ITEM_BRUSH = 500,
+  /** Editor: the #wm_xr_editor_count() index is added to this. */
+  XR_UI_MENU_ITEM_EDITOR = 700,
 };
+
+/** Pages of the "Windows" menu: the editors, and at the end the other windows. */
+static constexpr int radial_editors_per_page = 6;
+
+static int wm_xr_ui_radial_windows_pages()
+{
+  return int(divide_ceil_u(uint(wm_xr_editor_count()), uint(radial_editors_per_page))) + 1;
+}
 
 /** The "Snap" radial menu: elements of the snap settings of the scene, "Off" disables it. */
 struct XrUiSnapItem {
@@ -1557,10 +1704,8 @@ static void wm_xr_ui_radial_build(wmXrSessionState *state)
       }
       add(XR_UI_MENU_ITEM_TELEPORT, wm_xr_ui_teleport_label(tools), tools.teleport_next);
       add(XR_UI_MENU_ITEM_SUBMENU_KEYS, "Keys...");
-      add(XR_UI_MENU_ITEM_TOOL_WINDOW,
-          "Tool Window",
-          state->tool_window.win &&
-              wm_xr_ui_panel_index_of_window(ui, state->tool_window.win) != -1);
+      add(XR_UI_MENU_ITEM_SUBMENU_ANIMATION, "Animation...", state->animation.is_playing);
+      add(XR_UI_MENU_ITEM_SUBMENU_WINDOWS, "Windows...");
       add(XR_UI_MENU_ITEM_SUBMENU_CONSTRAINT, "Axes...", tools.constraint_axes != 0);
       add(XR_UI_MENU_ITEM_SUBMENU_SNAP, "Snap...", tools.snap);
       add(XR_UI_COMMAND_DUPLICATE, "Duplicate");
@@ -1587,6 +1732,40 @@ static void wm_xr_ui_radial_build(wmXrSessionState *state)
       add(XR_UI_MENU_ITEM_MORE, "More...");
       add(XR_UI_MENU_ITEM_BACK, "Back");
       break;
+    case XR_UI_RADIAL_MENU_ANIMATION: {
+      const wmXrAnimationState &animation = state->animation;
+      SNPRINTF(radial.title, "Frame %d", animation.frame);
+      add(XR_UI_COMMAND_ANIM_PLAY, animation.is_playing ? "Pause" : "Play", animation.is_playing);
+      add(XR_UI_COMMAND_ANIM_KEY_NEXT, "Next Key");
+      add(XR_UI_COMMAND_ANIM_KEY_INSERT, "Insert Key");
+      add(XR_UI_COMMAND_ANIM_KEY_DELETE, "Delete Key");
+      add(XR_UI_COMMAND_ANIM_AUTOKEY, "Auto Key", animation.use_autokey);
+      add(XR_UI_COMMAND_ANIM_TIMELINE,
+          "Timeline",
+          wm_xr_ui_panel_window_is_shown(state, animation.timeline_win));
+      add(XR_UI_MENU_ITEM_SUBMENU_CAMERA, "Camera...");
+      add(XR_UI_MENU_ITEM_BACK, "Back");
+      add(XR_UI_COMMAND_ANIM_START, "To Start");
+      add(XR_UI_COMMAND_ANIM_KEY_PREV, "Prev Key");
+      break;
+    }
+    case XR_UI_RADIAL_MENU_CAMERA: {
+      const wmXrAnimationState &animation = state->animation;
+      STRNCPY(radial.title, "Camera");
+      if (animation.has_camera) {
+        add(XR_UI_COMMAND_CAMERA_VIEW,
+            "Preview",
+            wm_xr_ui_panel_window_is_shown(state, animation.camera_win));
+        add(XR_UI_COMMAND_CAMERA_TO_VIEW, "Move to Me");
+        add(XR_UI_COMMAND_CAMERA_GO_TO, "Go to Camera");
+      }
+      if (animation.can_set_camera) {
+        add(XR_UI_COMMAND_CAMERA_SET_ACTIVE, "Use Selected");
+      }
+      add(XR_UI_COMMAND_CAMERA_ADD_AT_VIEW, "New Camera");
+      add(XR_UI_MENU_ITEM_BACK, "Back");
+      break;
+    }
     case XR_UI_RADIAL_MENU_CONSTRAINT: {
       STRNCPY(radial.title, tools.constraint_local ? "Axes (Local)" : "Axes (Global)");
       struct {
@@ -1685,6 +1864,35 @@ static void wm_xr_ui_radial_build(wmXrSessionState *state)
       add(XR_UI_MENU_ITEM_SUBMENU_TOOLS,
           "Blender Tools...",
           wm_xr_ui_blender_tool_in_use(tools));
+      break;
+    }
+    case XR_UI_RADIAL_MENU_WINDOWS: {
+      const int pages = wm_xr_ui_radial_windows_pages();
+      const int page = ui.radial_page % pages;
+      SNPRINTF(radial.title, "Windows %d/%d", page + 1, pages);
+      if (page < pages - 1) {
+        for (int i = 0; i < radial_editors_per_page; i++) {
+          const int index = page * radial_editors_per_page + i;
+          if (index >= wm_xr_editor_count()) {
+            break;
+          }
+          add(XR_UI_MENU_ITEM_EDITOR + index,
+              wm_xr_editor_label(index),
+              wm_xr_editor_is_shown(ui, index));
+        }
+      }
+      else {
+        add(XR_UI_MENU_ITEM_FILE_MENU, "File Menu");
+        add(XR_UI_COMMAND_SAVE, "Save");
+        add(XR_UI_COMMAND_RENDER, "Render Image");
+        add(XR_UI_COMMAND_PREFERENCES, "Preferences");
+        add(XR_UI_MENU_ITEM_TOOL_WINDOW,
+            "Tool Window",
+            state->tool_window.win &&
+                wm_xr_ui_panel_index_of_window(ui, state->tool_window.win) != -1);
+      }
+      add(XR_UI_MENU_ITEM_MORE, "More...");
+      add(XR_UI_MENU_ITEM_BACK, "Back");
       break;
     }
     case XR_UI_RADIAL_MENU_BRUSHES: {
@@ -1786,6 +1994,11 @@ static bool wm_xr_ui_menu_item_exec(wmXrSessionState *state,
       tools.snap_align_rotation = !tools.snap_align_rotation;
       return true;
     }
+    return wm_xr_animation_command_keeps_menu(id);
+  }
+  if (id >= XR_UI_MENU_ITEM_EDITOR) {
+    wm_xr_tools_command_add(
+        state, XR_UI_COMMAND_EDITOR_FIRST + (id - XR_UI_MENU_ITEM_EDITOR), nullptr);
     return false;
   }
   if (id >= XR_UI_MENU_ITEM_BRUSH) {
@@ -1849,9 +2062,11 @@ static bool wm_xr_ui_menu_item_exec(wmXrSessionState *state,
       ui.radial_menu = XR_UI_RADIAL_MENU_CONSTRAINT;
       return true;
     case XR_UI_MENU_ITEM_BACK:
-      ui.radial_menu = (ui.radial_menu != XR_UI_RADIAL_MENU_MODES) ?
-                           XR_UI_RADIAL_MENU_ROOT :
-                           wm_xr_ui_radial_menu_tools_get(state);
+      ui.radial_menu = (ui.radial_menu == XR_UI_RADIAL_MENU_MODES) ?
+                           wm_xr_ui_radial_menu_tools_get(state) :
+                       (ui.radial_menu == XR_UI_RADIAL_MENU_CAMERA) ?
+                           XR_UI_RADIAL_MENU_ANIMATION :
+                           XR_UI_RADIAL_MENU_ROOT;
       ui.radial_page = 0;
       return true;
     case XR_UI_MENU_ITEM_MORE:
@@ -1861,6 +2076,8 @@ static bool wm_xr_ui_menu_item_exec(wmXrSessionState *state,
                                                    wm_xr_ui_radial_tools_pages(state) :
                                                (ui.radial_menu == XR_UI_RADIAL_MENU_BRUSHES) ?
                                                    wm_xr_ui_radial_brushes_pages(state) :
+                                               (ui.radial_menu == XR_UI_RADIAL_MENU_WINDOWS) ?
+                                                   wm_xr_ui_radial_windows_pages() :
                                                    2);
       return true;
     case XR_UI_MENU_ITEM_SUBMENU_TOOLS:
@@ -1901,6 +2118,24 @@ static bool wm_xr_ui_menu_item_exec(wmXrSessionState *state,
       ui.radial_menu = XR_UI_RADIAL_MENU_KEYS;
       ui.radial_page = 0;
       return true;
+    case XR_UI_MENU_ITEM_SUBMENU_ANIMATION:
+      ui.radial_menu = XR_UI_RADIAL_MENU_ANIMATION;
+      return true;
+    case XR_UI_MENU_ITEM_SUBMENU_CAMERA:
+      ui.radial_menu = XR_UI_RADIAL_MENU_CAMERA;
+      return true;
+    case XR_UI_MENU_ITEM_SUBMENU_WINDOWS:
+      ui.radial_menu = XR_UI_RADIAL_MENU_WINDOWS;
+      ui.radial_page = 0;
+      return true;
+    case XR_UI_MENU_ITEM_FILE_MENU:
+      /* Its window is shown in VR while a menu is open. File browsers opened from there are shown
+       * next to it. */
+      if (const wmWindowManager *wm = G_MAIN ? G_MAIN->wm.first() : nullptr) {
+        wm_xr_ui_panel_next_window_show(wm, state);
+      }
+      wm_xr_tool_window_key_send(state, EVT_F4KEY, 0);
+      return false;
     case XR_UI_MENU_ITEM_TELEPORT:
       /* Only for the next trigger press. */
       tools.teleport_next = !tools.teleport_next;
@@ -1941,10 +2176,44 @@ static bool wm_xr_ui_menu_item_exec(wmXrSessionState *state,
     case XR_UI_MENU_ITEM_TOOL:
     case XR_UI_MENU_ITEM_HAND_TOOL:
     case XR_UI_MENU_ITEM_BRUSH:
+    case XR_UI_MENU_ITEM_EDITOR:
       /* Handled above. */
       break;
   }
   return false;
+}
+
+/**
+ * The commands of the animation menu run later and the frame changes during playback: update the
+ * labels of the open menu.
+ */
+static void wm_xr_ui_radial_animation_update(wmXrSessionState *state)
+{
+  wmXrUiSurface &radial = state->ui_panel.radial;
+  if (!radial.is_visible || state->ui_panel.radial_menu != XR_UI_RADIAL_MENU_ANIMATION ||
+      radial.buttons_len == 0)
+  {
+    return;
+  }
+  const wmXrAnimationState &animation = state->animation;
+  char title[sizeof(radial.title)];
+  SNPRINTF(title, "Frame %d", animation.frame);
+  bool changed = !STREQ(title, radial.title);
+  for (int i = 0; i < radial.buttons_len; i++) {
+    const wmXrUiButton &button = radial.buttons[i];
+    const bool is_on = (button.flag & XR_UI_BUTTON_ACTIVE) != 0;
+    changed |= (button.id == XR_UI_COMMAND_ANIM_PLAY && is_on != animation.is_playing) ||
+               (button.id == XR_UI_COMMAND_ANIM_AUTOKEY && is_on != animation.use_autokey);
+  }
+  if (!changed) {
+    return;
+  }
+  /* The items stay the same, so does what is pointed at. */
+  const int hover = radial.hover_button;
+  const int press = radial.press_button;
+  wm_xr_ui_radial_build(state);
+  radial.hover_button = hover;
+  radial.press_button = press;
 }
 
 static void wm_xr_ui_radial_activate(wmXrSessionState *state, const int button_index)
@@ -2238,7 +2507,10 @@ static void wm_xr_ui_panel_controller_hit_test(wmXrSessionState *state,
       continue;
     }
     if (STREQ(panel.press_path, controller.subaction_path)) {
-      force_panel = i;
+      if (!STREQ(ui.drag_path, controller.subaction_path)) {
+        force_panel = i;
+      }
+      /* Else something is dragged, it can be dropped anywhere. */
     }
     else if (STREQ(panel.resize_path, controller.subaction_path)) {
       force_panel = i;
@@ -2426,6 +2698,145 @@ void wm_xr_ui_panel_next_window_show(const wmWindowManager *wm, wmXrSessionState
   ui.panels_hidden = false;
 }
 
+/** End a drag that can't be dropped. */
+static void wm_xr_ui_panel_drag_cancel(wmXrSessionState *state)
+{
+  const wmXrUiPanelState &ui = state->ui_panel;
+  /* Any window can end it, the drag is global. */
+  wmWindow *win = (ui.drag_panel != -1) ? ui.panels[ui.drag_panel].win : nullptr;
+  if (!win) {
+    for (const wmXrUiPanel &panel : ui.panels) {
+      if (panel.win) {
+        win = panel.win;
+        break;
+      }
+    }
+  }
+  if (!win) {
+    win = state->tool_window.win;
+  }
+  if (win) {
+    const int xy[2] = {-1, -1};
+    wm_event_add_xr_ui(win, EVT_ESCKEY, KM_PRESS, xy, wmEventModifierFlag(0), nullptr);
+    wm_event_add_xr_ui(win, EVT_ESCKEY, KM_RELEASE, xy, wmEventModifierFlag(0), nullptr);
+  }
+}
+
+/**
+ * Something is dragged (asset, material, file, data-block, ...): the events go to the window the
+ * ray points at, or to the VR Tool View while it points into the scene. So the drop is handled by
+ * Blender like on the desktop when dragging from one window to another.
+ */
+static void wm_xr_ui_panel_drag_update(const wmWindowManager *wm, wmXrSessionState *state)
+{
+  wmXrUiPanelState &ui = state->ui_panel;
+  if (wm->runtime->drags.is_empty()) {
+    if (ui.drag_path[0]) {
+      ui.drag_path[0] = '\0';
+      wm_xr_tool_window_drag_set(state, "");
+    }
+    return;
+  }
+  if (ui.drag_path[0] == '\0') {
+    for (int i = 0; i < XR_UI_PANELS_MAX; i++) {
+      const wmXrUiPanel &panel = ui.panels[i];
+      if (panel.win && panel.press_path[0] && panel.press_type == LEFTMOUSE) {
+        STRNCPY(ui.drag_path, panel.press_path);
+        ui.drag_panel = i;
+        break;
+      }
+    }
+    /* The ray is free to leave the window from the next update on. */
+    return;
+  }
+
+  wmXrController *controller = wm_xr_ui_panel_controller_find(state, ui.drag_path);
+  if (!controller || !controller->aim_active) {
+    return;
+  }
+  int target = ui.drag_panel;
+  if (controller->ui_ray_target == XR_UI_RAY_TARGET_NONE) {
+    target = -1;
+  }
+  else if (ELEM(controller->ui_ray_target,
+                XR_UI_RAY_TARGET_WINDOW,
+                XR_UI_RAY_TARGET_WINDOW_BUTTON))
+  {
+    target = controller->ui_panel_index;
+  }
+  if (target == ui.drag_panel ||
+      (target != -1 && ui.panels[target].press_path[0] != '\0'))
+  {
+    return;
+  }
+
+  int modifier = 0;
+  if (ui.drag_panel != -1) {
+    /* Leave the window, it doesn't get the release of the button. */
+    wmXrUiPanel &panel = ui.panels[ui.drag_panel];
+    modifier = panel.press_modifier;
+    panel.press_path[0] = '\0';
+    panel.press_is_drag = false;
+    panel.has_cursor = false;
+    const int xy[2] = {-1, -1};
+    wm_event_add_xr_ui(panel.win, MOUSEMOVE, KM_NOTHING, xy, wmEventModifierFlag(0), nullptr);
+    panel.win->runtime->eventstate->type = LEFTMOUSE;
+    panel.win->runtime->eventstate->val = KM_RELEASE;
+  }
+  else {
+    wm_xr_tool_window_drag_set(state, "");
+  }
+
+  if (target != -1) {
+    wmXrUiPanel &panel = ui.panels[target];
+    STRNCPY(panel.press_path, ui.drag_path);
+    STRNCPY(panel.pointer_path, ui.drag_path);
+    panel.press_type = LEFTMOUSE;
+    panel.press_modifier = modifier;
+    panel.press_is_pending = false;
+    /* The cursor follows the ray, there is no press to stay at. */
+    panel.press_is_drag = true;
+    zero_v2_int(panel.press_xy);
+    zero_v2_int(panel.press_raw_xy);
+  }
+  else {
+    wm_xr_tool_window_drag_set(state, ui.drag_path);
+  }
+  ui.drag_panel = target;
+}
+
+/** Scroll with the thumbstick of the controller that points at a window. */
+static void wm_xr_ui_panel_scroll_update(const wmXrUiPanelState &ui,
+                                         const wmXrUiPanel &panel,
+                                         wmXrController &pointer)
+{
+  /* (+-2 is a single wheel step for the VR Tool View, see #wm_xr_ui_panel_scroll().) */
+  const bool is_vertical = ELEM(pointer.ui_panel_scroll_dir, 1, -1);
+  const bool is_side = pointer.ui_panel_scroll_dir == 0 &&
+                       fabsf(pointer.stick[0]) > ui_panel_scroll_side_threshold &&
+                       fabsf(pointer.stick[0]) > fabsf(pointer.stick[1]);
+  if (!is_vertical && !is_side) {
+    return;
+  }
+  const double time = BLI_time_now_seconds();
+  if (time < pointer.ui_panel_scroll_next_time) {
+    return;
+  }
+  const wmEventType type = is_side ?
+                               ((pointer.stick[0] > 0.0f) ? WHEELRIGHTMOUSE : WHEELLEFTMOUSE) :
+                               ((pointer.ui_panel_scroll_dir > 0) ? WHEELUPMOUSE :
+                                                                    WHEELDOWNMOUSE);
+  wm_event_add_xr_ui(
+      panel.win, type, KM_PRESS, panel.cursor_xy, wm_xr_ui_panel_modifier_get(ui), nullptr);
+  /* Faster the further the stick is pushed. Its position is unknown (zero) with action maps saved
+   * by older versions. */
+  const float deflection = max_ff(fabsf(pointer.stick[0]), fabsf(pointer.stick[1]));
+  const double fac = (deflection > 0.0f) ? clamp_f((deflection - 0.3f) / 0.5f, 0.0f, 1.0f) : 1.0f;
+  pointer.ui_panel_scroll_next_time = time + ui_panel_scroll_interval_slow +
+                                      (ui_panel_scroll_interval - ui_panel_scroll_interval_slow) *
+                                          fac;
+}
+
 void wm_xr_ui_panel_actions_update(const wmWindowManager *wm, wmXrSessionState *state)
 {
   wmXrUiPanelState &ui = state->ui_panel;
@@ -2438,6 +2849,7 @@ void wm_xr_ui_panel_actions_update(const wmWindowManager *wm, wmXrSessionState *
     }
   }
 
+  wm_xr_editors_validate(wm, ui);
   wm_xr_ui_panel_child_windows_show(wm, state);
 
   /* Panels may be closed at any time, the radial and wrist menus work without them. */
@@ -2508,10 +2920,12 @@ void wm_xr_ui_panel_actions_update(const wmWindowManager *wm, wmXrSessionState *
   if (ui.radial.is_visible && !wm_xr_ui_panel_controller_find(state, ui.radial_path)) {
     wm_xr_ui_radial_close(state);
   }
+  wm_xr_ui_radial_animation_update(state);
 
   for (wmXrController &controller : state->controllers) {
     wm_xr_ui_panel_controller_hit_test(state, controller, nav_mat);
   }
+  wm_xr_ui_panel_drag_update(wm, state);
 
   /* Hover highlight of VR-only buttons (only changes tag the surface for redraw). */
   auto surface_hover_update = [&](wmXrUiSurface &surface) {
@@ -2548,6 +2962,10 @@ void wm_xr_ui_panel_actions_update(const wmWindowManager *wm, wmXrSessionState *
     if (!panel.win || panel.win_size[0] < 1) {
       continue;
     }
+    if (panel.view_all_pending) {
+      panel.view_all_pending = false;
+      wm_xr_ui_panel_view_all(panel);
+    }
 
     wmXrController *pointer = nullptr;
     for (wmXrController &controller : state->controllers) {
@@ -2579,23 +2997,22 @@ void wm_xr_ui_panel_actions_update(const wmWindowManager *wm, wmXrSessionState *
       {
         pointer->ui_ray_target = XR_UI_RAY_TARGET_WINDOW_BUTTON;
       }
+      if (panel.press_is_pending && panel.press_is_drag) {
+        /* B/Y is held and moved: pan the view, from where the button was pressed. */
+        panel.press_is_pending = false;
+        panel.press_type = MIDDLEMOUSE;
+        wm_event_add_xr_ui(panel.win,
+                           MIDDLEMOUSE,
+                           KM_PRESS,
+                           panel.press_xy,
+                           wmEventModifierFlag(panel.press_modifier),
+                           nullptr);
+      }
       wm_xr_ui_panel_cursor_move(ui, panel, xy);
       STRNCPY(panel.pointer_path, pointer->subaction_path);
 
       /* Repeated scrolling while the thumbstick is held. */
-      /* (+-2 is a single wheel step for the VR Tool View, see #wm_xr_ui_panel_scroll().) */
-      if (ELEM(pointer->ui_panel_scroll_dir, 1, -1)) {
-        const double time = BLI_time_now_seconds();
-        if (time >= pointer->ui_panel_scroll_next_time) {
-          wm_event_add_xr_ui(panel.win,
-                             (pointer->ui_panel_scroll_dir > 0) ? WHEELUPMOUSE : WHEELDOWNMOUSE,
-                             KM_PRESS,
-                             panel.cursor_xy,
-                             wm_xr_ui_panel_modifier_get(ui),
-                             nullptr);
-          pointer->ui_panel_scroll_next_time = time + ui_panel_scroll_interval;
-        }
-      }
+      wm_xr_ui_panel_scroll_update(ui, panel, *pointer);
     }
     else if (panel.has_cursor && panel.press_path[0] == '\0') {
       /* Cursor left the window: move it out so hover highlights are cleared. */
@@ -2624,6 +3041,10 @@ static void wm_xr_ui_panel_mouse_button(const wmWindowManager *wm,
       state->tools.gesture_cancel = true;
       return;
     }
+    if (type == RIGHTMOUSE && ui.drag_path[0]) {
+      wm_xr_ui_panel_drag_cancel(state);
+      return;
+    }
     if (wm_xr_ui_panel_controller_is_busy(ui, controller) || controller.gesture_action) {
       return;
     }
@@ -2641,20 +3062,40 @@ static void wm_xr_ui_panel_mouse_button(const wmWindowManager *wm,
         }
         int xy[2];
         wm_xr_ui_panel_controller_cursor_get(panel, controller, xy);
+        const double time = BLI_time_now_seconds();
+        int raw_xy[2];
+        wm_xr_ui_panel_uv_to_window_xy(panel, controller.ui_panel_uv, raw_xy);
+        if (type == LEFTMOUSE && panel.press_type == LEFTMOUSE &&
+            (time - panel.press_time) * 1000.0 < double(U.dbl_click_time))
+        {
+          const float delta[2] = {float(raw_xy[0] - panel.press_raw_xy[0]),
+                                  float(raw_xy[1] - panel.press_raw_xy[1])};
+          if (len_v2(delta) < ui_panel_double_click_radius) {
+            /* Double click: at the location of the first one. */
+            copy_v2_v2_int(xy, panel.press_xy);
+          }
+        }
         wm_xr_ui_panel_cursor_move(ui, panel, xy);
         STRNCPY(panel.pointer_path, controller.subaction_path);
 
         panel.press_type = type;
+        panel.press_time = time;
         panel.press_modifier = wm_xr_ui_panel_modifier_get(ui);
         copy_v2_v2_int(panel.press_xy, panel.cursor_xy);
-        wm_xr_ui_panel_uv_to_window_xy(panel, controller.ui_panel_uv, panel.press_raw_xy);
+        copy_v2_v2_int(panel.press_raw_xy, raw_xy);
         panel.press_is_drag = false;
-        wm_event_add_xr_ui(panel.win,
-                           type,
-                           KM_PRESS,
-                           panel.cursor_xy,
-                           wmEventModifierFlag(panel.press_modifier),
-                           nullptr);
+        /* Decide later whether this is a click or pans the view. A running operator is cancelled
+         * right away, and with a modifier key Blender has its own actions (e.g. cutting links). */
+        panel.press_is_pending = type == RIGHTMOUSE && panel.press_modifier == 0 &&
+                                 !wm_xr_ui_panel_window_modal_running(panel.win);
+        if (!panel.press_is_pending) {
+          wm_event_add_xr_ui(panel.win,
+                             type,
+                             KM_PRESS,
+                             panel.cursor_xy,
+                             wmEventModifierFlag(panel.press_modifier),
+                             nullptr);
+        }
         STRNCPY(panel.press_path, controller.subaction_path);
         break;
       }
@@ -2708,6 +3149,14 @@ static void wm_xr_ui_panel_mouse_button(const wmWindowManager *wm,
     return;
   }
 
+  if (type == LEFTMOUSE && ui.drag_path[0] && STREQ(ui.drag_path, controller.subaction_path)) {
+    /* The drop itself is handled by the window, below or here for the scene. */
+    if (ui.drag_panel == -1 && !wm_xr_tool_window_drag_drop(state)) {
+      wm_xr_ui_panel_drag_cancel(state);
+    }
+    ui.drag_path[0] = '\0';
+  }
+
   wm_xr_tool_window_mouse_button(state, controller, type, val);
 
   for (int i = 0; i < XR_UI_PANELS_MAX; i++) {
@@ -2715,9 +3164,21 @@ static void wm_xr_ui_panel_mouse_button(const wmWindowManager *wm,
     if (!panel.win) {
       continue;
     }
-    if (STREQ(panel.press_path, controller.subaction_path) && panel.press_type == type) {
+    if (STREQ(panel.press_path, controller.subaction_path) &&
+        (panel.press_type == type || (type == RIGHTMOUSE && panel.press_type == MIDDLEMOUSE)))
+    {
+      if (panel.press_is_pending) {
+        /* Not moved: a click. */
+        panel.press_is_pending = false;
+        wm_event_add_xr_ui(panel.win,
+                           type,
+                           KM_PRESS,
+                           panel.cursor_xy,
+                           wmEventModifierFlag(panel.press_modifier),
+                           nullptr);
+      }
       wm_event_add_xr_ui(panel.win,
-                         type,
+                         wmEventType(panel.press_type),
                          KM_RELEASE,
                          panel.cursor_xy,
                          wmEventModifierFlag(panel.press_modifier),
@@ -3081,7 +3542,31 @@ int wm_xr_ui_panel_window_show(wmXrSessionState *state, wmWindow *win, const flo
   if (index != -1) {
     return index;
   }
+  /* When its panel is closed, the window must not come back as child of another one. */
+  wm_xr_ui_panel_auto_seen_add(state->ui_panel, win);
   return wm_xr_ui_panel_add(state, win, ui_scale);
+}
+
+bool wm_xr_ui_panel_window_is_shown(const wmXrSessionState *state, const wmWindow *win)
+{
+  return win && wm_xr_ui_panel_index_of_window(state->ui_panel, win) != -1;
+}
+
+void wm_xr_session_windows_close(bContext *C, wmWindowManager *wm)
+{
+  if (!wm->xr.runtime) {
+    return;
+  }
+  if (wm->xr.runtime->session_state.ui_panel.drag_path[0]) {
+    /* No controller can drop it anymore. */
+    if (wmWindow *win = wm->windows.first()) {
+      wm_drags_exit(wm, win);
+    }
+    WM_drag_free_list(&wm->runtime->drags);
+  }
+  wm_xr_tool_window_close(C, wm);
+  wm_xr_animation_windows_close(C, wm);
+  wm_xr_editors_close(C, wm);
 }
 
 void wm_xr_ui_panel_window_hide(const wmWindowManager *wm, wmXrSessionState *state, wmWindow *win)
@@ -3261,8 +3746,8 @@ static void WM_OT_xr_ui_scroll(wmOperatorType *ot)
  *
  * Save and load which windows are shown in VR and where (a "VR workspace"). A layout is a text
  * file in the user configuration (`vr_layouts/<name>.txt`), one line per window:
- * workspace name, size, UI scale, pin mode and transforms. Windows are matched by the name of
- * their workspace; missing windows are opened.
+ * workspace name (or editor type, see `wm_xr_editors.cc`), size, UI scale, pin mode and
+ * transforms. Windows are matched by the name of their workspace; missing windows are opened.
  * \{ */
 
 static constexpr const char *ui_layout_header = "# Blender VR window layout 1";
@@ -3338,7 +3823,13 @@ static wmOperatorStatus wm_xr_ui_layout_save_exec(bContext *C, wmOperator *op)
   fprintf(fp, "%s\n", ui_layout_header);
   int count = 0;
   for (wmXrUiPanel &panel : ui.panels) {
-    if (!panel.win || !panel.is_placed || WM_window_is_temp_screen(panel.win)) {
+    const int editor = wm_xr_editor_from_window(ui, panel.win);
+    const char *editor_identifier = (editor != -1) ?
+                                        wm_xr_editor_identifier(editor) :
+                                        wm_xr_animation_window_identifier(state, panel.win);
+    if (!panel.win || !panel.is_placed ||
+        (!editor_identifier && WM_window_is_temp_screen(panel.win)))
+    {
       /* Temporary windows (VR Tool View, file browser) would come back as a whole workspace. */
       continue;
     }
@@ -3349,8 +3840,9 @@ static wmOperatorStatus wm_xr_ui_layout_save_exec(bContext *C, wmOperator *op)
     wm_xr_ui_panel_anchor_store(state, panel, nav_mat);
     /* Tab separated: the workspace name may contain spaces. */
     fprintf(fp,
-            "panel\t%s\t%.4f\t%.4f\t%d\t%s\t",
-            workspace->id.name + 2,
+            "%s\t%s\t%.4f\t%.4f\t%d\t%s\t",
+            editor_identifier ? "editor" : "panel",
+            editor_identifier ? editor_identifier : workspace->id.name + 2,
             panel.scale,
             panel.win->runtime->xr_ui_scale,
             panel.anchor,
@@ -3368,6 +3860,8 @@ static wmOperatorStatus wm_xr_ui_layout_save_exec(bContext *C, wmOperator *op)
 }
 
 struct XrUiLayoutEntry {
+  /** A single editor (#wm_xr_editor_identifier) instead of a window with a workspace. */
+  bool is_editor;
   char workspace[MAX_ID_NAME];
   float scale;
   float ui_scale;
@@ -3380,8 +3874,10 @@ struct XrUiLayoutEntry {
 
 static bool wm_xr_ui_layout_parse_line(const char *line, XrUiLayoutEntry &r_entry)
 {
-  /* panel \t workspace \t scale \t ui_scale \t anchor \t anchor_path \t matrices. */
-  if (!STRPREFIX(line, "panel\t")) {
+  /* panel (or editor) \t workspace (or editor type) \t scale \t ui_scale \t anchor \t
+   * anchor_path \t matrices. */
+  r_entry.is_editor = STRPREFIX(line, "editor\t");
+  if (!r_entry.is_editor && !STRPREFIX(line, "panel\t")) {
     return false;
   }
   const char *fields[6];
@@ -3450,6 +3946,19 @@ static wmWindow *wm_xr_ui_layout_window_ensure(bContext *C,
   return win;
 }
 
+/** Windows with another workspace can change the object mode, which frees the data of a stroke. */
+static bool wm_xr_ui_layout_change_poll(bContext *C)
+{
+  if (!wm_xr_ui_panel_toggle_poll(C)) {
+    return false;
+  }
+  if (wm_xr_tool_window_operator_running(CTX_wm_manager(C))) {
+    CTX_wm_operator_poll_msg_set(C, "Finish the running tool first");
+    return false;
+  }
+  return true;
+}
+
 static wmOperatorStatus wm_xr_ui_layout_load_exec(bContext *C, wmOperator *op)
 {
   Main *bmain = CTX_data_main(C);
@@ -3486,10 +3995,17 @@ static wmOperatorStatus wm_xr_ui_layout_load_exec(bContext *C, wmOperator *op)
 
   int loaded = 0, skipped = 0;
   for (const XrUiLayoutEntry &entry : entries) {
-    WorkSpace *workspace = static_cast<WorkSpace *>(
-        BLI_findstring(&bmain->workspaces, entry.workspace, offsetof(ID, name) + 2));
-    wmWindow *win = workspace ? wm_xr_ui_layout_window_ensure(C, wm, ui, win_ctx, workspace) :
-                                nullptr;
+    wmWindow *win = nullptr;
+    if (entry.is_editor) {
+      const int editor = wm_xr_editor_from_identifier(entry.workspace);
+      win = (editor != -1) ? wm_xr_editor_window_ensure(C, state, editor) :
+                             wm_xr_animation_window_from_identifier(C, state, entry.workspace);
+    }
+    else if (WorkSpace *workspace = static_cast<WorkSpace *>(
+                 BLI_findstring(&bmain->workspaces, entry.workspace, offsetof(ID, name) + 2)))
+    {
+      win = wm_xr_ui_layout_window_ensure(C, wm, ui, win_ctx, workspace);
+    }
     if (!win) {
       skipped++;
       continue;
@@ -3557,7 +4073,7 @@ static void WM_OT_xr_ui_layout_load(wmOperatorType *ot)
       "Show the windows of a saved VR layout at their saved places (windows are matched by "
       "workspace name, missing ones are opened)";
   ot->exec = wm_xr_ui_layout_load_exec;
-  ot->poll = wm_xr_ui_panel_toggle_poll;
+  ot->poll = wm_xr_ui_layout_change_poll;
   wm_xr_ui_layout_name_prop(ot);
 }
 
@@ -3702,7 +4218,7 @@ static void WM_OT_xr_ui_layout_template(wmOperatorType *ot)
       "Show a ready-made arrangement of windows in VR (missing workspaces are added to the "
       "file)";
   ot->exec = wm_xr_ui_layout_template_exec;
-  ot->poll = wm_xr_ui_panel_toggle_poll;
+  ot->poll = wm_xr_ui_layout_change_poll;
   ot->flag = OPTYPE_REGISTER;
 
   /* Same order as #ui_layout_templates. */

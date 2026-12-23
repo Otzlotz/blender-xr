@@ -185,7 +185,7 @@ bool wm_xr_events_handle(wmWindowManager *wm)
     }
 
     if (wm->xr.runtime && wm->xr.runtime->is_failed) {
-      wm_xr_tool_window_close(WM_xr_session_context_ensure(&wm->xr, wm), wm);
+      wm_xr_session_windows_close(WM_xr_session_context_ensure(&wm->xr, wm), wm);
       /* Just play safe and destroy the entire runtime data, including context. */
       wm_xr_runtime_data_free(&wm->xr.runtime);
     }
