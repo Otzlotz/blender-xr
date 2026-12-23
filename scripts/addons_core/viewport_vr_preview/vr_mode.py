@@ -8,9 +8,13 @@ One-button switch between VR and the desktop.
 Desktop -> VR: start the VR session and show the windows of the last VR session (or a layout
 template, see the add-on preferences) once the session runs.
 VR -> desktop: save the windows shown in VR as the layout "Last Session" and stop the session.
+
+Opening another file ends the session (it belongs to the closed file), it is started again with the
+same windows.
 """
 
 import bpy
+from bpy.app.handlers import persistent
 from bpy.app.translations import pgettext_iface as iface_
 from bpy.props import EnumProperty
 from bpy.types import (
@@ -73,6 +77,19 @@ def session_toggle(context):
         return 'FINISHED' in bpy.ops.wm.xr_session_toggle()
 
 
+def save_session_layout(context):
+    # Saving needs a window, which the context lacks when this runs from a VR menu.
+    found = find_view3d(context)
+    win = context.window or (found[0] if found else None)
+    if win is None:
+        return
+    try:
+        with context.temp_override(window=win, screen=win.screen):
+            bpy.ops.wm.xr_ui_layout_save(name=LAST_SESSION_LAYOUT)
+    except RuntimeError:
+        pass  # Session not ready (e.g. headset off), nothing to save.
+
+
 def stop_session_deferred():
     # Not from the operator itself: it may run from a VR menu while the session processes events.
     context = bpy.context
@@ -110,13 +127,47 @@ class StartLayoutTimer:
         choice = self.start_windows
         if choice == 'NONE':
             return
-        if choice == 'LAST' and layout_exists(LAST_SESSION_LAYOUT):
+        if choice in {'LAST', 'LAST_ONLY'} and layout_exists(LAST_SESSION_LAYOUT):
             bpy.ops.wm.xr_ui_layout_load(name=LAST_SESSION_LAYOUT)
+        elif choice == 'LAST_ONLY':
+            return
         elif choice in {item[0] for item in LAYOUT_TEMPLATES}:
             bpy.ops.wm.xr_ui_layout_template(template=choice)
         else:
             # 'WINDOW', or 'LAST' without a saved layout: the window the switch was used in.
             bpy.ops.wm.xr_ui_panel_toggle()
+
+
+# The session ran when loading of another file started.
+restart_after_load = False
+
+
+@persistent
+def load_pre_handler(*_args):
+    global restart_after_load
+    context = bpy.context
+    restart_after_load = bpy.types.XrSessionState.is_running(context)
+    if restart_after_load:
+        save_session_layout(context)
+
+
+def restart_session_deferred():
+    context = bpy.context
+    # Still running when the file was loaded without its interface ("Load UI" off).
+    if bpy.types.XrSessionState.is_running(context):
+        return None
+    if session_toggle(context):
+        bpy.app.timers.register(StartLayoutTimer(None, 'LAST_ONLY'), first_interval=START_POLL_INTERVAL)
+    return None
+
+
+@persistent
+def load_post_handler(*_args):
+    global restart_after_load
+    if restart_after_load:
+        restart_after_load = False
+        # Not from the handler itself, the interface of the new file is not set up yet.
+        bpy.app.timers.register(restart_session_deferred, first_interval=0.1)
 
 
 class WM_OT_xr_mode_switch(Operator):
@@ -129,16 +180,8 @@ class WM_OT_xr_mode_switch(Operator):
 
     def execute(self, context):
         if bpy.types.XrSessionState.is_running(context):
-            # Leaving VR: remember the windows for the next start. Saving needs a window, which the
-            # context lacks when this runs from a VR menu.
-            found = find_view3d(context)
-            win = context.window or (found[0] if found else None)
-            if win is not None:
-                try:
-                    with context.temp_override(window=win, screen=win.screen):
-                        bpy.ops.wm.xr_ui_layout_save(name=LAST_SESSION_LAYOUT)
-                except RuntimeError:
-                    pass  # Session not ready (e.g. headset off), nothing to save.
+            # Leaving VR: remember the windows for the next start.
+            save_session_layout(context)
             bpy.app.timers.register(stop_session_deferred, first_interval=0.0)
             return {'FINISHED'}
 
@@ -208,9 +251,13 @@ def register():
     for cls in classes:
         bpy.utils.register_class(cls)
     bpy.types.TOPBAR_HT_upper_bar.prepend(draw_topbar_switch)
+    bpy.app.handlers.load_pre.append(load_pre_handler)
+    bpy.app.handlers.load_post.append(load_post_handler)
 
 
 def unregister():
+    bpy.app.handlers.load_post.remove(load_post_handler)
+    bpy.app.handlers.load_pre.remove(load_pre_handler)
     bpy.types.TOPBAR_HT_upper_bar.remove(draw_topbar_switch)
     for cls in reversed(classes):
         bpy.utils.unregister_class(cls)

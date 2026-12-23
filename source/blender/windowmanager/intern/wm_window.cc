@@ -1345,6 +1345,11 @@ wmWindow *WM_window_open(bContext *C,
   if (temp) {
     for (wmWindow &win_iter : wm->windows) {
       const bScreen *screen = WM_window_get_active_screen(&win_iter);
+#ifdef WITH_XR_OPENXR
+      if (wm_xr_editor_window_is_used(wm, &win_iter)) {
+        continue;
+      }
+#endif
       if (screen && screen->temp && BLI_listbase_is_single(&screen->areabase)) {
         ScrArea *area = screen->areabase.first();
         if (space_type == (area->butspacetype ? area->butspacetype : area->spacetype)) {

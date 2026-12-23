@@ -2116,16 +2116,22 @@ static void wm_xr_tools_tool_window_call(bContext *C, FunctionRef<void()> fn)
   CTX_wm_region_set(C, region_prev);
 }
 
-/** Open Blender's file browser to save a new file and show its window in VR. */
-static void wm_xr_tools_save_as(bContext *C)
+/**
+ * Invoke an operator that opens a window (file browser, preferences, render result) and show that
+ * window in VR.
+ * \param use_fullscreen: The operator opens it in the window it is called from instead.
+ */
+static void wm_xr_tools_window_operator_call(bContext *C,
+                                             const char *idname,
+                                             const bool use_fullscreen = false)
 {
   wmXrSessionState *state = wm_xr_tools_state_get(C);
   wmWindow *win = CTX_wm_window(C);
-  wmOperatorType *ot = WM_operatortype_find("WM_OT_save_as_mainfile", false);
+  wmOperatorType *ot = WM_operatortype_find(idname, false);
   if (!state || !win || !ot) {
     return;
   }
-  if (U.filebrowser_display_type == USER_TEMP_SPACE_DISPLAY_FULLSCREEN) {
+  if (use_fullscreen) {
     /* It opens in the window itself. */
     wm_xr_ui_panel_window_show(state, win, 1.5f);
     state->ui_panel.panels_hidden = false;
@@ -2146,6 +2152,15 @@ static void wm_xr_tools_save_as(bContext *C)
   CTX_wm_window_set(C, win);
   CTX_wm_area_set(C, area_prev);
   CTX_wm_region_set(C, region_prev);
+}
+
+/** Open Blender's file browser to save a new file and show its window in VR. */
+static void wm_xr_tools_save_as(bContext *C)
+{
+  wm_xr_tools_window_operator_call(C,
+                                   "WM_OT_save_as_mainfile",
+                                   U.filebrowser_display_type ==
+                                       USER_TEMP_SPACE_DISPLAY_FULLSCREEN);
 }
 
 static void wm_xr_tools_command_exec(bContext *C,
@@ -2306,6 +2321,12 @@ static void wm_xr_tools_command_exec(bContext *C,
         });
       }
       break;
+    case XR_UI_COMMAND_PREFERENCES:
+      wm_xr_tools_window_operator_call(C, "SCREEN_OT_userpref_show");
+      break;
+    case XR_UI_COMMAND_RENDER:
+      wm_xr_tools_window_operator_call(C, "RENDER_OT_render");
+      break;
     case XR_UI_COMMAND_TOOL_WINDOW_OPEN:
       if (wmXrSessionState *state = wm_xr_tools_state_get(C)) {
         wm_xr_tool_window_open(C, state);
@@ -2329,6 +2350,11 @@ static void wm_xr_tools_command_exec(bContext *C,
         SET_FLAG_FROM_TEST(ts->snap_flag, snap, SCE_SNAP);
         /* Also redraws the header of the 3D viewports. */
         WM_event_add_notifier(C, NC_SCENE | ND_TOOLSETTINGS, nullptr);
+      }
+      else if (command >= XR_UI_COMMAND_EDITOR_FIRST) {
+        if (wmXrSessionState *state = wm_xr_tools_state_get(C)) {
+          wm_xr_editor_toggle(C, state, command - XR_UI_COMMAND_EDITOR_FIRST);
+        }
       }
       else if (command >= XR_UI_COMMAND_BRUSH_SET_FIRST) {
         /* Same as clicking the brush in the asset shelf of the VR Tool View. */

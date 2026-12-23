@@ -41,6 +41,16 @@ void wm_xr_ui_panel_window_draw_post(bContext *C, wmWindowManager *wm, wmWindow 
  */
 void wm_xr_ui_panel_surfaces_render(wmWindowManager *wm);
 
+/* `wm_xr_editors.cc` */
+
+/** Close the editors that were opened in VR, when the session ends. */
+void wm_xr_editors_close(bContext *C, wmWindowManager *wm);
+/**
+ * Whether \a win is an editor opened in VR. Operators that reuse temporary windows (render,
+ * preferences, ...) must not replace it.
+ */
+bool wm_xr_editor_window_is_used(const wmWindowManager *wm, const wmWindow *win);
+
 /* `wm_xr_tool_window.cc` */
 
 /** Close the VR Tool View window of the session, if open. */
