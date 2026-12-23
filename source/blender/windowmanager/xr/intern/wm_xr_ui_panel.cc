@@ -77,6 +77,7 @@
 #include "RNA_define.hh"
 
 #include "UI_interface_c.hh"
+#include "UI_view2d.hh"
 #include "interface_intern.hh"
 
 #include "WM_api.hh"
@@ -1131,6 +1132,21 @@ static eXrUiSnapResult wm_xr_ui_panel_snap_to_button(wmWindow *win, int xy[2])
   }
   for (ARegion &region : screen->regionbase) {
     test_region(&region);
+  }
+  ED_screen_areas_iter (win, screen, area) {
+    if (!ELEM(area->spacetype, SPACE_ACTION, SPACE_GRAPH, SPACE_NLA, SPACE_SEQ)) {
+      continue;
+    }
+    /* The scrubbing area is a narrow strip next to the header, dragging there changes the frame.
+     * Don't move the cursor to the header buttons. */
+    for (const ARegion &region : area->regionbase) {
+      if (region.regiontype == RGN_TYPE_WINDOW && region.runtime->visible &&
+          BLI_rcti_isect_pt_v(&region.winrct, xy) &&
+          xy[1] > region.winrct.ymax - int(UI_TIME_SCRUB_MARGIN_Y))
+      {
+        return XR_UI_SNAP_NONE;
+      }
+    }
   }
   ED_screen_areas_iter (win, screen, area) {
     for (ARegion &region : area->regionbase) {

@@ -254,12 +254,13 @@ static void wm_xr_animation_window_toggle(bContext *C,
 
   const int index = wm_xr_ui_panel_window_show(state, win, animation_window_ui_scale);
   if (index != -1) {
-    /* Low in front or to the right, the scene stays in view. */
+    /* Low in front or to the right, the scene stays in view. The timeline is below and closer than
+     * a window in the default position, so its scrubbing area is not covered. */
     wmXrUiPanel &panel = state->ui_panel.panels[index];
     panel.has_placement = true;
     panel.placement_yaw = is_camera ? -35.0f : 0.0f;
-    panel.placement_height = is_camera ? -0.1f : -0.4f;
-    panel.placement_distance = 0.75f;
+    panel.placement_height = is_camera ? -0.1f : -0.52f;
+    panel.placement_distance = is_camera ? 0.75f : 0.6f;
   }
 }
 
