@@ -3946,6 +3946,19 @@ static wmWindow *wm_xr_ui_layout_window_ensure(bContext *C,
   return win;
 }
 
+/** Windows with another workspace can change the object mode, which frees the data of a stroke. */
+static bool wm_xr_ui_layout_change_poll(bContext *C)
+{
+  if (!wm_xr_ui_panel_toggle_poll(C)) {
+    return false;
+  }
+  if (wm_xr_tool_window_operator_running(CTX_wm_manager(C))) {
+    CTX_wm_operator_poll_msg_set(C, "Finish the running tool first");
+    return false;
+  }
+  return true;
+}
+
 static wmOperatorStatus wm_xr_ui_layout_load_exec(bContext *C, wmOperator *op)
 {
   Main *bmain = CTX_data_main(C);
@@ -4060,7 +4073,7 @@ static void WM_OT_xr_ui_layout_load(wmOperatorType *ot)
       "Show the windows of a saved VR layout at their saved places (windows are matched by "
       "workspace name, missing ones are opened)";
   ot->exec = wm_xr_ui_layout_load_exec;
-  ot->poll = wm_xr_ui_panel_toggle_poll;
+  ot->poll = wm_xr_ui_layout_change_poll;
   wm_xr_ui_layout_name_prop(ot);
 }
 
@@ -4205,7 +4218,7 @@ static void WM_OT_xr_ui_layout_template(wmOperatorType *ot)
       "Show a ready-made arrangement of windows in VR (missing workspaces are added to the "
       "file)";
   ot->exec = wm_xr_ui_layout_template_exec;
-  ot->poll = wm_xr_ui_panel_toggle_poll;
+  ot->poll = wm_xr_ui_layout_change_poll;
   ot->flag = OPTYPE_REGISTER;
 
   /* Same order as #ui_layout_templates. */

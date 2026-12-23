@@ -167,17 +167,13 @@ static bool wm_xr_tool_window_modal_running(const wmWindow *win)
   return false;
 }
 
-bool wm_xr_tool_window_blocks_event(const wmWindowManager *wm,
-                                    const wmWindow *win,
-                                    const wmEvent *event)
+bool wm_xr_tool_window_operator_running(const wmWindowManager *wm)
 {
-  if (!wm->xr.runtime || event->val == KM_RELEASE ||
-      !(ISKEYBOARD_OR_BUTTON(event->type) || ISMOUSE_WHEEL(event->type)))
-  {
+  if (!wm->xr.runtime) {
     return false;
   }
   const wmWindow *tool_win = wm->xr.runtime->session_state.tool_window.win;
-  if (!tool_win || tool_win == win || BLI_findindex(&wm->windows, tool_win) == -1) {
+  if (!tool_win || BLI_findindex(&wm->windows, tool_win) == -1) {
     return false;
   }
   for (const wmEventHandler &handler : tool_win->runtime->modalhandlers) {
@@ -193,6 +189,19 @@ bool wm_xr_tool_window_blocks_event(const wmWindowManager *wm,
     }
   }
   return false;
+}
+
+bool wm_xr_tool_window_blocks_event(const wmWindowManager *wm,
+                                    const wmWindow *win,
+                                    const wmEvent *event)
+{
+  if (!wm->xr.runtime || event->val == KM_RELEASE ||
+      !(ISKEYBOARD_OR_BUTTON(event->type) || ISMOUSE_WHEEL(event->type)))
+  {
+    return false;
+  }
+  return win != wm->xr.runtime->session_state.tool_window.win &&
+         wm_xr_tool_window_operator_running(wm);
 }
 
 static wmXrController *wm_xr_tool_window_controller_find(wmXrSessionState *state,

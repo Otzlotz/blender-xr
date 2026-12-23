@@ -1464,6 +1464,8 @@ float wm_xr_editor_panel_scale(int index);
 /* `wm_xr_tool_window.cc` */
 
 wmWindow *wm_xr_tool_window_get(const wmWindowManager *wm, wmXrSessionState *state);
+/** A Blender tool that changes data (transform, stroke, ...) runs in the VR Tool View. */
+bool wm_xr_tool_window_operator_running(const wmWindowManager *wm);
 /**
  * Something dragged from a window in VR (asset, material, ...) is over the scene: the view follows
  * the controller \a subaction_path like for a Blender tool. An empty path ends it.
