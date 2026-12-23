@@ -15,7 +15,8 @@
  * The snapping of the desktop transform (`ED_transform_snap_object_context.hh`) finds vertices and
  * edges by their distance in pixels to the cursor of a region. In VR there is no such region and
  * the hand moves in 3D, so the distance in space is used instead, with the same BVH-trees that
- * are cached on the evaluated meshes.
+ * are cached on the evaluated meshes. Instances are found through the lookup data of
+ * `wm_xr_ray_cast.cc`, they only exist until the scene is evaluated again.
  */
 
 #include <algorithm>
@@ -26,6 +27,7 @@
 #include "BLI_bounds.hh"
 #include "BLI_index_mask.hh"
 #include "BLI_listbase.hh"
+#include "BLI_map.hh"
 #include "BLI_math_matrix.hh"
 #include "BLI_math_matrix_c.hh"
 #include "BLI_math_vector.hh"
@@ -35,7 +37,9 @@
 
 #include "BKE_bvh.hh"
 #include "BKE_context.hh"
+#include "BKE_duplilist.hh"
 #include "BKE_editmesh.hh"
+#include "BKE_geometry_set_instances.hh"
 #include "BKE_layer.hh"
 #include "BKE_lib_id.hh"
 #include "BKE_mesh.h"
@@ -109,6 +113,13 @@ struct XrSnapObject {
 
 struct wmXrSnapTargets {
   Vector<std::unique_ptr<XrSnapObject>> objects;
+
+  /** Objects that create instances to snap to. */
+  Set<const Object *> instancers;
+  /** Moved objects, their instances move along. */
+  Set<const Object *> exclude;
+  /** Centers of edges and faces of instanced meshes. */
+  Map<const Mesh *, std::unique_ptr<XrSnapObject>> instance_centers;
 };
 
 float wm_xr_snap_radius(const wmWindowManager *wm, const wmXrSessionState *state)
@@ -207,14 +218,19 @@ wmXrSnapTargets *wm_xr_snap_targets_create(bContext *C, Span<const Object *> exc
   if (!bmain || !scene || !view_layer) {
     return nullptr;
   }
-  Object *obedit = CTX_data_edit_object(C);
+  const Vector<Object *> edit_objects = wm_xr_direct_edit_objects(C);
+  const Depsgraph *depsgraph = CTX_data_ensure_evaluated_depsgraph(C);
 
+  wmXrSnapTargets *targets = MEM_new<wmXrSnapTargets>(__func__);
   Set<const Object *> exclude_set;
   for (const Object *ob : exclude) {
     exclude_set.add(ob);
   }
+  targets->exclude = exclude_set;
+  for (const Object *ob : edit_objects) {
+    targets->exclude.add(ob);
+  }
 
-  wmXrSnapTargets *targets = MEM_new<wmXrSnapTargets>(__func__);
   BKE_view_layer_synced_ensure(*bmain, scene, view_layer);
   const Base *base_act = BKE_view_layer_active_base_get(view_layer);
   for (Base &base : *BKE_view_layer_object_bases_get(view_layer)) {
@@ -224,10 +240,16 @@ wmXrSnapTargets *wm_xr_snap_targets_create(bContext *C, Span<const Object *> exc
     {
       continue;
     }
+    const Object *ob_eval = DEG_get_evaluated(depsgraph, base.object);
+    if (ob_eval && !targets->exclude.contains(base.object) &&
+        ((ob_eval->transflag & OB_DUPLI) || bke::object_has_geometry_set_instances(*ob_eval)))
+    {
+      targets->instancers.add(base.object);
+    }
     std::unique_ptr<XrSnapObject> target = std::make_unique<XrSnapObject>();
     target->ob = base.object;
-    if (base.object == obedit && obedit->type == OB_MESH) {
-      EditMesh *em = BKE_editmesh_from_object(obedit);
+    if (base.object->type == OB_MESH && edit_objects.contains(base.object)) {
+      EditMesh *em = BKE_editmesh_from_object(base.object);
       if (!em) {
         continue;
       }
@@ -280,35 +302,64 @@ static const bke::bvh::Tree *wm_xr_snap_centers_ensure(XrSnapObject &target,
   return centers.positions.is_empty() ? nullptr : &centers.tree;
 }
 
+enum class XrSnapElem { Vert, Edge, Tri, Face };
+
+/** A tree and what its indices refer to. */
+struct XrSnapTree {
+  const bke::bvh::Tree *tree;
+  XrSnapElem elem;
+};
+
 /** The trees to search for the elements in \a mode. */
-static Vector<const bke::bvh::Tree *, 4> wm_xr_snap_trees_get(XrSnapObject &target,
-                                                              const Mesh &mesh,
-                                                              const eSnapMode mode)
+static Vector<XrSnapTree, 4> wm_xr_snap_trees_get(XrSnapObject &target,
+                                                  const Mesh &mesh,
+                                                  const eSnapMode mode)
 {
-  Vector<const bke::bvh::Tree *, 4> trees;
+  Vector<XrSnapTree, 4> trees;
   const bool is_edit = target.edit_mesh != nullptr;
-  auto add_edit = [&](const std::optional<bke::bvh::Tree> &tree) {
+  auto add_edit = [&](const std::optional<bke::bvh::Tree> &tree, const XrSnapElem elem) {
     if (tree) {
-      trees.append(&*tree);
+      trees.append({&*tree, elem});
     }
   };
   if ((mode & SCE_SNAP_TO_VERTEX) && mesh.verts_num > 0) {
-    is_edit ? add_edit(target.edit_tree_verts) : trees.append(&mesh.bvh_verts());
+    is_edit ? add_edit(target.edit_tree_verts, XrSnapElem::Vert) :
+              trees.append({&mesh.bvh_verts(), XrSnapElem::Vert});
   }
   if ((mode & snap_mode_edges) && mesh.edges_num > 0) {
-    is_edit ? add_edit(target.edit_tree_edges) : trees.append(&mesh.bvh_edges());
+    is_edit ? add_edit(target.edit_tree_edges, XrSnapElem::Edge) :
+              trees.append({&mesh.bvh_edges(), XrSnapElem::Edge});
   }
   if ((mode & snap_mode_faces) && mesh.faces_num > 0) {
-    is_edit ? add_edit(target.edit_tree_faces) : trees.append(&mesh.bvh_tris());
+    is_edit ? add_edit(target.edit_tree_faces, XrSnapElem::Tri) :
+              trees.append({&mesh.bvh_tris(), XrSnapElem::Tri});
   }
   for (const bool use_faces : {false, true}) {
     if (mode & (use_faces ? SCE_SNAP_TO_FACE_MIDPOINT : SCE_SNAP_TO_EDGE_MIDPOINT)) {
       if (const bke::bvh::Tree *tree = wm_xr_snap_centers_ensure(target, mesh, use_faces)) {
-        trees.append(tree);
+        trees.append({tree, use_faces ? XrSnapElem::Face : XrSnapElem::Edge});
       }
     }
   }
   return trees;
+}
+
+/** Normal of an element (object space, not normalized). */
+static float3 wm_xr_snap_normal_get(const Mesh &mesh, const XrSnapElem elem, const int index)
+{
+  switch (elem) {
+    case XrSnapElem::Vert:
+      return mesh.vert_normals()[index];
+    case XrSnapElem::Edge: {
+      const int2 edge = mesh.edges()[index];
+      return mesh.vert_normals()[edge[0]] + mesh.vert_normals()[edge[1]];
+    }
+    case XrSnapElem::Tri:
+      return mesh.face_normals()[mesh.corner_tri_faces()[index]];
+    case XrSnapElem::Face:
+      return mesh.face_normals()[index];
+  }
+  return float3(0.0f);
 }
 
 /** The closest pair so far. */
@@ -316,17 +367,75 @@ struct XrSnapBest {
   float dist;
   int source = -1;
   float3 target;
+  /** World space, zero if unknown. */
+  float3 normal;
 
-  void test(const int source_index, const float3 &source_co, const float3 &target_co)
+  /** \return True if this is the best one now. */
+  bool test(const int source_index, const float3 &source_co, const float3 &target_co)
   {
     const float d = math::distance(source_co, target_co);
     if (d < dist) {
       dist = d;
       source = source_index;
       target = target_co;
+      normal = float3(0.0f);
+      return true;
     }
+    return false;
   }
 };
+
+/** Search one mesh for the elements in \a mode. */
+static void wm_xr_snap_mesh_find(XrSnapObject &target,
+                                 const Mesh &mesh,
+                                 const float4x4 &obmat,
+                                 const eSnapMode mode,
+                                 const Span<float3> sources,
+                                 const Bounds<float3> &sources_bounds,
+                                 XrSnapBest &best)
+{
+  /* Skip objects that are out of reach. */
+  const std::optional<Bounds<float3>> bounds = mesh.bounds_min_max();
+  if (!bounds) {
+    return;
+  }
+  const Bounds<float3> bounds_world = bounds::transform_bounds(obmat, *bounds);
+  for (int axis = 0; axis < 3; axis++) {
+    if (bounds_world.min[axis] > sources_bounds.max[axis] + best.dist ||
+        bounds_world.max[axis] < sources_bounds.min[axis] - best.dist)
+    {
+      return;
+    }
+  }
+
+  /* The trees are in object space. Like for the nearest face snapping of the desktop, the closest
+   * element is searched there, which is only approximate for non-uniformly scaled objects. */
+  float size[3];
+  mat4_to_size(size, obmat.ptr());
+  const float scale_min = std::min({size[0], size[1], size[2]});
+  bool invertible;
+  const float4x4 imat = math::invert(obmat, invertible);
+  if (!invertible || scale_min < 1e-8f) {
+    return;
+  }
+
+  const Vector<XrSnapTree, 4> trees = wm_xr_snap_trees_get(target, mesh, mode);
+  for (const int i : sources.index_range()) {
+    const float3 co = math::transform_point(imat, sources[i]);
+    const float radius = best.dist / scale_min;
+    if (math::distance_squared(co, math::clamp(co, bounds->min, bounds->max)) >= radius * radius) {
+      continue;
+    }
+    for (const XrSnapTree &item : trees) {
+      const std::optional<bke::bvh::ClosestPointResult> result = item.tree->closest_point(co,
+                                                                                          radius);
+      if (result && best.test(i, sources[i], math::transform_point(obmat, result->position))) {
+        best.normal = math::normalize(math::transform_direction(
+            math::transpose(imat), wm_xr_snap_normal_get(mesh, item.elem, int(result->index))));
+      }
+    }
+  }
+}
 
 /** Search one object for the elements in \a mode. */
 static void wm_xr_snap_object_find(const Depsgraph *depsgraph,
@@ -362,55 +471,50 @@ static void wm_xr_snap_object_find(const Depsgraph *depsgraph,
     return;
   }
 
-  /* Skip objects that are out of reach. */
-  const std::optional<Bounds<float3>> bounds = mesh->bounds_min_max();
-  if (!bounds) {
+  wm_xr_snap_mesh_find(target, *mesh, obmat, mode, sources, sources_bounds, best);
+}
+
+/** Search the instances for the elements in \a mode. */
+static void wm_xr_snap_instances_find(bContext *C,
+                                      wmXrSessionState *state,
+                                      wmXrSnapTargets &targets,
+                                      const eSnapMode mode,
+                                      const Span<float3> sources,
+                                      const Bounds<float3> &sources_bounds,
+                                      XrSnapBest &best)
+{
+  if (targets.instancers.is_empty()) {
     return;
   }
-  const Bounds<float3> bounds_world = bounds::transform_bounds(obmat, *bounds);
-  for (int axis = 0; axis < 3; axis++) {
-    if (bounds_world.min[axis] > sources_bounds.max[axis] + best.dist ||
-        bounds_world.max[axis] < sources_bounds.min[axis] - best.dist)
-    {
-      return;
-    }
-  }
-
-  /* The trees are in object space. Like for the nearest face snapping of the desktop, the closest
-   * element is searched there, which is only approximate for non-uniformly scaled objects. */
-  float size[3];
-  mat4_to_size(size, obmat.ptr());
-  const float scale_min = std::min({size[0], size[1], size[2]});
-  bool invertible;
-  const float4x4 imat = math::invert(obmat, invertible);
-  if (!invertible || scale_min < 1e-8f) {
-    return;
-  }
-
-  const Vector<const bke::bvh::Tree *, 4> trees = wm_xr_snap_trees_get(target, *mesh, mode);
-  for (const int i : sources.index_range()) {
-    const float3 co = math::transform_point(imat, sources[i]);
-    const float radius = best.dist / scale_min;
-    if (math::distance_squared(co, math::clamp(co, bounds->min, bounds->max)) >= radius * radius) {
-      continue;
-    }
-    for (const bke::bvh::Tree *tree : trees) {
-      if (const std::optional<bke::bvh::ClosestPointResult> result = tree->closest_point(co,
-                                                                                         radius))
-      {
-        best.test(i, sources[i], math::transform_point(obmat, result->position));
-      }
-    }
-  }
+  Bounds<float3> reach = sources_bounds;
+  reach.pad(best.dist);
+  wm_xr_scene_instances_foreach(
+      C,
+      state,
+      reach,
+      [&](const Object *instancer,
+          const Object *ob,
+          const Mesh &mesh,
+          const float4x4 &object_to_world) {
+        if (!targets.instancers.contains(instancer) ||
+            wm_xr_snap_object_excluded(ob, targets.exclude)) {
+          return;
+        }
+        std::unique_ptr<XrSnapObject> &centers = targets.instance_centers.lookup_or_add_cb(
+            &mesh, []() { return std::make_unique<XrSnapObject>(); });
+        wm_xr_snap_mesh_find(*centers, mesh, object_to_world, mode, sources, sources_bounds, best);
+      });
 }
 
 eSnapMode wm_xr_snap_targets_find(bContext *C,
+                                  wmXrSessionState *state,
                                   wmXrSnapTargets *targets,
                                   const eSnapMode mode,
                                   Span<float3> sources,
                                   const float radius,
                                   int *r_source,
-                                  float r_target[3])
+                                  float r_target[3],
+                                  float r_normal[3])
 {
   if (!targets || sources.is_empty()) {
     return SCE_SNAP_TO_NONE;
@@ -427,9 +531,11 @@ eSnapMode wm_xr_snap_targets_find(bContext *C,
     for (std::unique_ptr<XrSnapObject> &target : targets->objects) {
       wm_xr_snap_object_find(depsgraph, *target, kind_mode, sources, sources_bounds, best);
     }
+    wm_xr_snap_instances_find(C, state, *targets, kind_mode, sources, sources_bounds, best);
     if (best.source != -1) {
       *r_source = best.source;
       copy_v3_v3(r_target, best.target);
+      copy_v3_v3(r_normal, best.normal);
       return (kind == snap_mode_points) ? SCE_SNAP_TO_POINT :
              (kind == snap_mode_edges)  ? SCE_SNAP_TO_EDGE :
                                           SCE_SNAP_TO_FACE;

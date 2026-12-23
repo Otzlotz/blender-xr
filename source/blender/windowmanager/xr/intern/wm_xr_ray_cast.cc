@@ -14,6 +14,7 @@
  */
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <memory>
 
@@ -32,9 +33,12 @@
 
 #include "BKE_attribute.hh"
 #include "BKE_bvhutils.hh"
+#include "BKE_camera.h"
 #include "BKE_context.hh"
+#include "BKE_curves.hh"
 #include "BKE_duplilist.hh"
 #include "BKE_editmesh.hh"
+#include "BKE_geometry_set.hh"
 #include "BKE_geometry_set_instances.hh"
 #include "BKE_layer.hh"
 #include "BKE_mesh_types.hh"
@@ -47,6 +51,9 @@
 #include "DEG_depsgraph.hh"
 #include "DEG_depsgraph_query.hh"
 
+#include "DNA_action_types.h"
+#include "DNA_camera_types.h"
+#include "DNA_curves_types.h"
 #include "DNA_layer_types.h"
 #include "DNA_mesh_types.h"
 #include "DNA_object_types.h"
@@ -73,7 +80,31 @@ struct XrRayCastItem {
   bool is_selectable;
   /** The original object if it is in sculpt mode. */
   Object *ob_sculpt;
+  /** Instances: the original object that creates them, otherwise null. */
+  Object *instancer;
+  /** World space. */
+  Bounds<float3> bounds;
 };
+
+/**
+ * An object without a surface, it is found by the lines it is drawn with: cameras, lights,
+ * empties, armatures, curves, lattices, ...
+ */
+struct XrHelperItem {
+  /** Original object. */
+  Object *ob;
+  bool is_selectable;
+  /** World space lines (range in #wmXrSceneCache.helper_lines), a point has no length. */
+  IndexRange lines;
+  /** Sphere around the lines. */
+  float3 center;
+  float radius;
+  /** Its bounding box can be pointed at too, if there is nothing else. */
+  bool use_box;
+};
+
+/** Lines for finding a curve or armature with many points, they are only roughly followed. */
+static constexpr int helper_lines_max = 512;
 
 /**
  * Elements of a mesh in edit mode, in world space. The trees only refer to elements by index and
@@ -121,15 +152,27 @@ struct wmXrSceneCache {
   Vector<Object *> edit_objects;
   Map<uint, std::unique_ptr<XrEditMeshTrees>> edit_meshes;
 
-  /** Sum of the selected vertices of #selection_object (object space). */
-  const Object *selection_object = nullptr;
-  double3 selection_sum;
-  int selection_num = 0;
-  /** Their extent (world space) along these axes. */
-  float3x3 selection_axes;
-  float3 selection_min;
-  float3 selection_max;
+  /** Objects without a surface. */
+  Vector<XrHelperItem> helpers;
+  Vector<std::array<float3, 2>> helper_lines;
+
+  /** The selected vertices of a mesh in edit mode. */
+  struct Selection {
+    /** Sum of the locations (object space). */
+    double3 sum = double3(0.0);
+    int num = 0;
+    /** Their extent (world space) along these axes. */
+    float3x3 axes;
+    float3 min;
+    float3 max;
+  };
+  /** By the session UID of the original object. */
+  Map<uint, Selection> selections;
 };
+
+/** Pointing at an object without surface: how far beside the ray it can be, relative to the
+ * distance. The desktop finds what is a few pixels away from the cursor. */
+static constexpr float helper_ray_slope = 0.02f;
 
 /** The closest hit of a ray, \a fn sets the hit if an element is hit closer than it. */
 static void wm_xr_bvhtree_ray_cast(
@@ -196,7 +239,8 @@ static void wm_xr_scene_item_add(wmXrSceneCache &cache,
                                  const ID *data,
                                  const float4x4 &object_to_world,
                                  const bool is_selectable,
-                                 Object *ob_sculpt)
+                                 Object *ob_sculpt,
+                                 Object *instancer)
 {
   if (!data || GS(data->name) != ID_ME || (ob_eval->visibility_flag & OB_HIDE_SURFACE_PICK)) {
     return;
@@ -209,8 +253,123 @@ static void wm_xr_scene_item_add(wmXrSceneCache &cache,
   if (!bounds) {
     return;
   }
-  cache.items.append({ob_eval, mesh, object_to_world, is_selectable, ob_sculpt});
-  boxes.append(bounds::transform_bounds(object_to_world, *bounds));
+  const Bounds<float3> bounds_world = bounds::transform_bounds(object_to_world, *bounds);
+  cache.items.append(
+      {ob_eval, mesh, object_to_world, is_selectable, ob_sculpt, instancer, bounds_world});
+  boxes.append(bounds_world);
+}
+
+/** Add the lines of an object that has no surface. */
+static void wm_xr_scene_helper_add(wmXrSceneCache &cache,
+                                   const Scene *scene,
+                                   Object *ob,
+                                   const Object *ob_eval,
+                                   const bool is_selectable)
+{
+  const int64_t lines_start = cache.helper_lines.size();
+  const float4x4 &obmat = ob_eval->object_to_world();
+  bool use_box = false;
+  auto add = [&](const float3 &a, const float3 &b) {
+    cache.helper_lines.append({math::transform_point(obmat, a), math::transform_point(obmat, b)});
+  };
+  auto add_curves = [&](const bke::CurvesGeometry &curves) {
+    const OffsetIndices<int> points_by_curve = curves.evaluated_points_by_curve();
+    const Span<float3> positions = curves.evaluated_positions();
+    const int64_t step = std::max<int64_t>(1, positions.size() / helper_lines_max);
+    /* With many curves (hair) only some of them. */
+    const int curve_step = std::max<int>(1, curves.curves_num() / (helper_lines_max / 4));
+    for (int curve = 0; curve < curves.curves_num(); curve += curve_step) {
+      const Span<float3> points = positions.slice(points_by_curve[curve]);
+      for (int64_t i = 0; i < points.size() - 1; i += step) {
+        add(points[i], points[std::min(i + step, points.size() - 1)]);
+      }
+    }
+  };
+
+  const Mesh *mesh = BKE_object_get_evaluated_mesh(ob_eval);
+  const bke::GeometrySet *geometry = ob_eval->runtime->geometry_set_eval;
+  switch (ob_eval->type) {
+    case OB_CAMERA: {
+      const Camera *camera = id_cast<const Camera *>(ob_eval->data);
+      const float3 scale = 1.0f / math::max(math::to_scale(obmat), float3(1e-6f));
+      float aspect[2], shift[2], drawsize, frame[4][3];
+      BKE_camera_view_frame_ex(
+          scene, camera, camera->drawsize, false, scale, aspect, shift, &drawsize, frame);
+      for (const int i : IndexRange(4)) {
+        add(float3(0.0f), float3(frame[i]));
+        add(float3(frame[i]), float3(frame[(i + 1) % 4]));
+      }
+      break;
+    }
+    case OB_EMPTY:
+      for (const int axis : IndexRange(3)) {
+        float3 end(0.0f);
+        end[axis] = ob_eval->empty_drawsize;
+        add(-end, end);
+      }
+      break;
+    case OB_ARMATURE:
+      if (ob_eval->pose) {
+        for (const bPoseChannel &pchan : ob_eval->pose->chanbase) {
+          if (!(pchan.drawflag & PCHAN_DRAW_HIDDEN)) {
+            add(float3(pchan.pose_head), float3(pchan.pose_tail));
+          }
+        }
+      }
+      break;
+    default:
+      if (geometry && geometry->has_curves()) {
+        add_curves(geometry->get_curves()->geometry.wrap());
+      }
+      else if (mesh && mesh->edges_num > 0 && mesh->runtime->wrapper_type != ME_WRAPPER_TYPE_BMESH)
+      {
+        const Span<float3> positions = mesh->vert_positions();
+        const Span<int2> edges = mesh->edges();
+        const int64_t step = std::max<int64_t>(1, edges.size() / helper_lines_max);
+        for (int64_t i = 0; i < edges.size(); i += step) {
+          add(positions[edges[i][0]], positions[edges[i][1]]);
+        }
+      }
+      else if (const std::optional<Bounds<float3>> bounds = BKE_object_boundbox_eval_cached_get(
+                   ob))
+      {
+        /* Lattices, Grease Pencil, volumes, ...: the edges of the box. */
+        use_box = true;
+        const std::array<float3, 2> corners = {bounds->min, bounds->max};
+        for (const int i : IndexRange(8)) {
+          for (const int axis : IndexRange(3)) {
+            if ((i & (1 << axis)) == 0) {
+              float3 a(corners[i & 1].x, corners[(i >> 1) & 1].y, corners[(i >> 2) & 1].z);
+              float3 b = a;
+              b[axis] = bounds->max[axis];
+              add(a, b);
+            }
+          }
+        }
+      }
+      break;
+  }
+  if (cache.helper_lines.size() == lines_start) {
+    /* Lights, speakers, ... and what is empty: the origin. */
+    add(float3(0.0f), float3(0.0f));
+  }
+
+  const IndexRange lines = IndexRange::from_begin_end(lines_start, cache.helper_lines.size());
+  float3 min(FLT_MAX), max(-FLT_MAX);
+  for (const std::array<float3, 2> &line : cache.helper_lines.as_span().slice(lines)) {
+    math::min_max(line[0], min, max);
+    math::min_max(line[1], min, max);
+  }
+  if (!std::isfinite(math::reduce_add(min)) || !std::isfinite(math::reduce_add(max))) {
+    cache.helper_lines.resize(lines_start);
+    return;
+  }
+  cache.helpers.append({ob,
+                        is_selectable,
+                        lines,
+                        math::midpoint(min, max),
+                        math::distance(min, max) * 0.5f,
+                        use_box});
 }
 
 /**
@@ -241,7 +400,7 @@ static wmXrSceneCache *wm_xr_scene_cache_ensure(bContext *C, wmXrSessionState *s
   cache.depsgraph = depsgraph;
   cache.update_count = update_count;
   cache.has_objects = false;
-  cache.selection_object = nullptr;
+  cache.selections.clear();
 
   cache.edit_objects.clear();
   BKE_view_layer_synced_ensure(*bmain, scene, view_layer);
@@ -275,6 +434,8 @@ static void wm_xr_scene_objects_ensure(bContext *C, wmXrSceneCache &cache)
   cache.has_objects = true;
   cache.items.clear();
   cache.objects.clear();
+  cache.helpers.clear();
+  cache.helper_lines.clear();
 
   Vector<Bounds<float3>> item_boxes;
   Vector<Bounds<float3>> object_boxes;
@@ -309,7 +470,7 @@ static void wm_xr_scene_objects_ensure(bContext *C, wmXrSceneCache &cache)
           data = &BKE_mesh_wrapper_ensure_subdivision(id_cast<Mesh *>(dupli.ob_data))->id;
         }
         wm_xr_scene_item_add(
-            cache, item_boxes, dupli.ob, data, float4x4(dupli.mat), is_selectable, nullptr);
+            cache, item_boxes, dupli.ob, data, float4x4(dupli.mat), is_selectable, nullptr, ob);
       }
       duplilist.clear();
     }
@@ -321,13 +482,18 @@ static void wm_xr_scene_objects_ensure(bContext *C, wmXrSceneCache &cache)
       continue;
     }
     const Mesh *mesh = BKE_object_get_evaluated_mesh(ob_eval);
+    const int64_t items_num = cache.items.size();
     wm_xr_scene_item_add(cache,
                          item_boxes,
                          ob_eval,
                          mesh ? &mesh->id : static_cast<const ID *>(ob_eval->data),
                          ob_eval->object_to_world(),
                          is_selectable,
-                         (ob->mode & OB_MODE_SCULPT) ? ob : nullptr);
+                         (ob->mode & OB_MODE_SCULPT) ? ob : nullptr,
+                         nullptr);
+    if (cache.items.size() == items_num && !BKE_object_is_in_editmode(ob_eval)) {
+      wm_xr_scene_helper_add(cache, scene, ob, ob_eval, is_selectable);
+    }
   }
 
   cache.items_tree = wm_xr_scene_tree_create(item_boxes);
@@ -633,52 +799,52 @@ int wm_xr_scene_edit_mesh_selection_center(bContext *C,
   if (!cache || bm->totvertsel == 0) {
     return 0;
   }
+  using Selection = wmXrSceneCache::Selection;
   const float3x3 axes_mat(axes);
-  if (cache->selection_object != obedit || cache->selection_axes != axes_mat) {
-    struct Sum {
-      double3 co = double3(0.0);
-      int num = 0;
-      float3 min = float3(FLT_MAX);
-      float3 max = float3(-FLT_MAX);
-    };
+  const Selection *selection = cache->selections.lookup_ptr(obedit->id.session_uid);
+  if (!selection || selection->axes != axes_mat) {
     /* From object space to distances along the axes. */
     const float4x4 to_axes = float4x4(math::transpose(axes_mat)) * obedit->object_to_world();
     BM_mesh_elem_table_ensure(bm, BM_VERT);
-    const Sum sum = threading::parallel_reduce(
+    Selection init;
+    init.axes = axes_mat;
+    init.min = float3(FLT_MAX);
+    init.max = float3(-FLT_MAX);
+    const Selection result = threading::parallel_reduce(
         IndexRange(bm->totvert),
         8192,
-        Sum(),
-        [&](const IndexRange range, Sum sum) {
+        init,
+        [&](const IndexRange range, Selection sum) {
           for (const int i : range) {
             const BMVert *v = BM_vert_at_index(bm, i);
             if (BM_elem_flag_test(v, BM_ELEM_SELECT) && !BM_elem_flag_test(v, BM_ELEM_HIDDEN)) {
               const float3 co(v->co);
-              sum.co += double3(co);
+              sum.sum += double3(co);
               sum.num++;
               math::min_max(math::transform_point(to_axes, co), sum.min, sum.max);
             }
           }
           return sum;
         },
-        [](const Sum &a, const Sum &b) {
-          return Sum{
-              a.co + b.co, a.num + b.num, math::min(a.min, b.min), math::max(a.max, b.max)};
+        [](const Selection &a, const Selection &b) {
+          Selection sum = a;
+          sum.sum += b.sum;
+          sum.num += b.num;
+          sum.min = math::min(a.min, b.min);
+          sum.max = math::max(a.max, b.max);
+          return sum;
         });
-    cache->selection_object = obedit;
-    cache->selection_sum = sum.co;
-    cache->selection_num = sum.num;
-    cache->selection_axes = axes_mat;
-    cache->selection_min = sum.min;
-    cache->selection_max = sum.max;
+    cache->selections.add_overwrite(obedit->id.session_uid, result);
+    selection = cache->selections.lookup_ptr(obedit->id.session_uid);
   }
-  if (cache->selection_num > 0) {
+  if (selection->num > 0) {
     copy_v3_v3(r_center,
                math::transform_point(obedit->object_to_world(),
-                                     float3(cache->selection_sum / double(cache->selection_num))));
-    copy_v3_v3(r_extent_min, cache->selection_min);
-    copy_v3_v3(r_extent_max, cache->selection_max);
+                                     float3(selection->sum / double(selection->num))));
+    copy_v3_v3(r_extent_min, selection->min);
+    copy_v3_v3(r_extent_max, selection->max);
   }
-  return cache->selection_num;
+  return selection->num;
 }
 
 /** \} */
@@ -854,7 +1020,7 @@ const Object *wm_xr_scene_ray_cast(bContext *C,
           if (wm_xr_ray_cast_mesh(item, origin, dir, dist, location, normal)) {
             copy_v3_v3(r_location, location);
             copy_v3_v3(r_normal, normal);
-            ob_hit = DEG_get_original(item.ob_eval);
+            ob_hit = item.instancer ? item.instancer : DEG_get_original(item.ob_eval);
             hit.index = index;
             hit.dist = dist;
           }
@@ -913,6 +1079,155 @@ void wm_xr_scene_objects_near(bContext *C,
   std::sort(indices.begin(), indices.end());
   for (const int index : indices) {
     fn(cache->objects[index]);
+  }
+}
+
+Object *wm_xr_scene_helper_ray_cast(bContext *C,
+                                    wmXrSessionState *state,
+                                    const float origin[3],
+                                    const float dir[3],
+                                    float radius,
+                                    const float dist_max,
+                                    float r_location[3])
+{
+  wmXrSceneCache *cache = wm_xr_scene_cache_ensure(C, state);
+  if (!cache) {
+    return nullptr;
+  }
+  wm_xr_scene_objects_ensure(C, *cache);
+  const float3 ray_origin(origin);
+  const float3 ray_dir(dir);
+  /* In front of a surface that is hit it has to be pointed at more precisely. */
+  const float precision = (dist_max != FLT_MAX) ? 0.5f : 1.0f;
+  const float slope = helper_ray_slope * precision;
+  radius *= precision;
+  Object *best = nullptr;
+  float best_score = FLT_MAX;
+  for (const XrHelperItem &item : cache->helpers) {
+    if (!item.is_selectable) {
+      continue;
+    }
+    const float reach_max = max_ff(
+        radius, (math::distance(ray_origin, item.center) + item.radius) * slope);
+    const float3 rel = item.center - ray_origin;
+    const float along = max_ff(math::dot(rel, ray_dir), 0.0f);
+    if (math::distance(rel, ray_dir * along) > item.radius + reach_max) {
+      continue;
+    }
+    const bool in_front = (item.ob->dtx & OB_DRAW_IN_FRONT) != 0;
+    for (const std::array<float3, 2> &line : cache->helper_lines.as_span().slice(item.lines)) {
+      float lambda;
+      const float dist = wm_xr_ray_segment_dist(origin, dir, line[0], line[1], &lambda);
+      const float reach = max_ff(radius, lambda * slope);
+      if (lambda <= 0.0f || dist > reach || (!in_front && lambda > dist_max + radius)) {
+        continue;
+      }
+      /* What is closest to the ray, of objects behind each other the first one. */
+      const float score = dist / reach + 0.1f * lambda / (lambda + radius * 10.0f);
+      if (score < best_score) {
+        best_score = score;
+        best = item.ob;
+        copy_v3_v3(r_location, ray_origin + ray_dir * lambda);
+      }
+    }
+  }
+  if (best || dist_max != FLT_MAX) {
+    return best;
+  }
+
+  /* Nothing else there: the boxes. */
+  float best_dist = FLT_MAX;
+  for (const XrHelperItem &item : cache->helpers) {
+    const std::optional<Bounds<float3>> bounds = item.use_box && item.is_selectable ?
+                                                     BKE_object_boundbox_eval_cached_get(item.ob) :
+                                                     std::nullopt;
+    if (!bounds) {
+      continue;
+    }
+    const float4x4 &imat = item.ob->world_to_object();
+    float dist;
+    /* The direction is not normalized, so the distance is the one in world space. */
+    if (isect_ray_aabb_v3_simple(math::transform_point(imat, ray_origin),
+                                 math::transform_direction(imat, ray_dir),
+                                 bounds->min,
+                                 bounds->max,
+                                 &dist,
+                                 nullptr) &&
+        dist > 0.0f && dist < best_dist)
+    {
+      best_dist = dist;
+      best = item.ob;
+      copy_v3_v3(r_location, ray_origin + ray_dir * dist);
+    }
+  }
+  return best;
+}
+
+Object *wm_xr_scene_helper_nearest(bContext *C,
+                                   wmXrSessionState *state,
+                                   const float co[3],
+                                   const float radius)
+{
+  wmXrSceneCache *cache = wm_xr_scene_cache_ensure(C, state);
+  if (!cache) {
+    return nullptr;
+  }
+  wm_xr_scene_objects_ensure(C, *cache);
+  const float3 center(co);
+  Object *best = nullptr;
+  float best_dist = radius;
+  for (const XrHelperItem &item : cache->helpers) {
+    if (!item.is_selectable || math::distance(center, item.center) > item.radius + radius) {
+      continue;
+    }
+    for (const std::array<float3, 2> &line : cache->helper_lines.as_span().slice(item.lines)) {
+      const float dist = sqrtf(dist_squared_to_line_segment_v3(co, line[0], line[1]));
+      if (dist < best_dist) {
+        best_dist = dist;
+        best = item.ob;
+      }
+    }
+  }
+  return best;
+}
+
+void wm_xr_scene_helper_lines_foreach(bContext *C,
+                                      wmXrSessionState *state,
+                                      const Object *ob,
+                                      const FunctionRef<void(const float3 &a, const float3 &b)> fn)
+{
+  wmXrSceneCache *cache = wm_xr_scene_cache_ensure(C, state);
+  if (!cache) {
+    return;
+  }
+  wm_xr_scene_objects_ensure(C, *cache);
+  for (const XrHelperItem &item : cache->helpers) {
+    if (item.ob == ob) {
+      for (const std::array<float3, 2> &line : cache->helper_lines.as_span().slice(item.lines)) {
+        fn(line[0], line[1]);
+      }
+      return;
+    }
+  }
+}
+
+void wm_xr_scene_instances_foreach(bContext *C,
+                                   wmXrSessionState *state,
+                                   const Bounds<float3> &bounds,
+                                   const FunctionRef<void(const Object *instancer,
+                                                          const Object *ob,
+                                                          const Mesh &mesh,
+                                                          const float4x4 &object_to_world)> fn)
+{
+  wmXrSceneCache *cache = wm_xr_scene_cache_ensure(C, state);
+  if (!cache) {
+    return;
+  }
+  wm_xr_scene_objects_ensure(C, *cache);
+  for (const XrRayCastItem &item : cache->items) {
+    if (item.instancer && bounds::intersect(item.bounds, bounds)) {
+      fn(item.instancer, DEG_get_original(item.ob_eval), *item.mesh, item.object_to_world);
+    }
   }
 }
 

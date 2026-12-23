@@ -180,25 +180,43 @@ bool wm_xr_model_operator_call(bContext *C,
 
 XrLiveOperator::~XrLiveOperator()
 {
-  EDBM_redo_state_free(&backup_);
+  this->clear();
 }
 
-void XrLiveOperator::init(Object *obedit)
+void XrLiveOperator::clear()
 {
-  EDBM_redo_state_free(&backup_);
-  backup_.bmcopy = nullptr;
-  obedit_ = obedit;
-  em_ = nullptr;
-  if (EditMesh *em = wm_xr_model_editmesh(obedit)) {
-    em_ = em;
-    backup_ = EDBM_redo_state_store(em->bm);
+  for (Item &item : items_) {
+    EDBM_redo_state_free(&item.backup);
+  }
+  items_.clear();
+}
+
+void XrLiveOperator::init(Object *obedit, const Span<Object *> objects)
+{
+  this->clear();
+  auto add = [&](Object *ob) {
+    if (EditMesh *em = wm_xr_model_editmesh(ob)) {
+      items_.append({ob, em, EDBM_redo_state_store(em->bm)});
+    }
+  };
+  add(obedit);
+  for (Object *ob : objects) {
+    const EditMesh *em = (ob != obedit) ? wm_xr_model_editmesh(ob) : nullptr;
+    if (em && em->bm->totvertsel > 0) {
+      add(ob);
+    }
   }
 }
 
 bool XrLiveOperator::is_valid() const
 {
-  const EditMesh *em = wm_xr_model_editmesh(obedit_);
-  return em && em == em_ && backup_.bmcopy;
+  for (const Item &item : items_) {
+    const EditMesh *em = wm_xr_model_editmesh(item.obedit);
+    if (!em || em != item.em || !item.backup.bmcopy) {
+      return false;
+    }
+  }
+  return !items_.is_empty();
 }
 
 static void wm_xr_model_editmesh_update(Object *obedit)
@@ -217,12 +235,16 @@ bool XrLiveOperator::run(bContext *C,
   if (!this->is_valid()) {
     return false;
   }
-  EditMesh *em = wm_xr_model_editmesh(obedit_);
-  EDBM_redo_state_restore(&backup_, em, em->bm, true);
+  for (Item &item : items_) {
+    EditMesh *em = wm_xr_model_editmesh(item.obedit);
+    EDBM_redo_state_restore(&item.backup, em, em->bm, true);
+  }
   const bool finished = wm_xr_model_operator_call(C, idname, set_props);
-  if (!finished) {
-    /* The operator didn't update the restored mesh. */
-    wm_xr_model_editmesh_update(obedit_);
+  for (const int i : items_.index_range()) {
+    /* The operator didn't update the restored mesh, or maybe not of all objects. */
+    if (!finished || i > 0) {
+      wm_xr_model_editmesh_update(items_[i].obedit);
+    }
   }
   return finished;
 }
@@ -232,10 +254,12 @@ void XrLiveOperator::restore(bContext *C)
   if (!this->is_valid()) {
     return;
   }
-  EditMesh *em = wm_xr_model_editmesh(obedit_);
-  EDBM_redo_state_restore(&backup_, em, em->bm, true);
-  wm_xr_model_editmesh_update(obedit_);
-  wm_xr_model_tag_geometry(C, obedit_);
+  for (Item &item : items_) {
+    EditMesh *em = wm_xr_model_editmesh(item.obedit);
+    EDBM_redo_state_restore(&item.backup, em, em->bm, true);
+    wm_xr_model_editmesh_update(item.obedit);
+    wm_xr_model_tag_geometry(C, item.obedit);
+  }
 }
 
 /** \} */

@@ -1332,6 +1332,7 @@ struct XrUiSnapItem {
 static const XrUiSnapItem radial_snap_items[] = {
     {"Off", SCE_SNAP_TO_NONE},
     {"Increment", SCE_SNAP_TO_INCREMENT},
+    {"Grid", SCE_SNAP_TO_GRID},
     {"Vertex", SCE_SNAP_TO_VERTEX},
     {"Edge", SCE_SNAP_TO_EDGE},
     {"Face", SCE_SNAP_TO_FACE},
@@ -1588,6 +1589,7 @@ static void wm_xr_ui_radial_build(wmXrSessionState *state)
             (item.mode == SCE_SNAP_TO_NONE) ? !tools.snap :
                                               tools.snap && (tools.snap_mode & item.mode));
       }
+      add(XR_UI_COMMAND_SNAP_ALIGN_ROTATION, "Align Rotation", tools.snap_align_rotation);
       add(XR_UI_MENU_ITEM_BACK, "Back");
       break;
     case XR_UI_RADIAL_MENU_KEYS: {
@@ -1758,6 +1760,11 @@ static bool wm_xr_ui_menu_item_exec(wmXrSessionState *state,
       mul_v3_m4v3(location, nav_mat, location_base);
     }
     wm_xr_tools_command_add(state, id, location_base ? location : nullptr);
+    if (id == XR_UI_COMMAND_SNAP_ALIGN_ROTATION) {
+      /* The command runs later, show the result in the menu now. */
+      tools.snap_align_rotation = !tools.snap_align_rotation;
+      return true;
+    }
     return false;
   }
   if (id >= XR_UI_MENU_ITEM_BRUSH) {
