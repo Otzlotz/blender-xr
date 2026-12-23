@@ -8,6 +8,8 @@
  * \name Window-Manager XR Direct Editing (experimental)
  *
  * Objects, and in mesh edit mode vertices, edges and faces, are edited directly in the scene.
+ * - The control points of curves, joints of armatures etc. work the same in their edit modes, see
+ *   `wm_xr_points.cc`.
  * - Each controller points at (ray) or touches (tip) something, it is highlighted (#wmXrHover).
  * - The trigger of an empty hand selects it with a tap and moves it by dragging, both hands also
  *   scale it, see #WM_OT_xr_transform_grab.
@@ -20,6 +22,8 @@
  * All other Blender tools are used through the VR Tool View (`wm_xr_tool_window.cc`), the trigger
  * is their mouse button then, see #wm_xr_tools_trigger_uses_blender().
  */
+
+#include <memory>
 
 #include "BLI_listbase.hh"
 #include "BLI_math_base.hh"
@@ -72,6 +76,7 @@
 
 #include "wm_xr_intern.hh"
 #include "wm_xr_model.hh"
+#include "wm_xr_points.hh"
 
 namespace blender {
 
@@ -83,6 +88,10 @@ static const char *ot_idname_hand_tool = "WM_OT_xr_hand_tool";
 static constexpr float direct_touch_radius = 0.035f;
 /** Ray picking of bones: distance of the ray to the bone. */
 static constexpr float direct_bone_pick = 0.03f;
+/** Ray picking of points and objects without a surface: distance of the ray to them. */
+static constexpr float direct_point_pick = 0.025f;
+/** Handles whose axis points along the ray can't be pointed at (cosine of about 10 degrees). */
+static constexpr float direct_handle_ray_parallel = 0.985f;
 /** Length of the handle arrows at small selections. */
 static constexpr float direct_handle_size = 0.15f;
 /**
@@ -153,8 +162,10 @@ static int wm_xr_direct_hand_tool_get(const wmXrSessionState *state, const char 
 bool wm_xr_direct_hand_is_empty(const wmXrSessionState *state, const char *subaction_path)
 {
   const int tool = wm_xr_direct_hand_tool_get(state, subaction_path);
+  /* The modeling tools are for meshes. */
   return tool == XR_HAND_TOOL_HAND ||
-         (state->tools.ctx_mode == CTX_MODE_POSE && tool != XR_HAND_TOOL_BRUSH);
+         (!ELEM(state->tools.ctx_mode, CTX_MODE_OBJECT, CTX_MODE_EDIT_MESH) &&
+          tool != XR_HAND_TOOL_BRUSH);
 }
 
 static wmXrController *wm_xr_direct_controller_find(wmXrSessionState *state,
@@ -193,14 +204,13 @@ static void wm_xr_direct_tip_get(const wmXrController &controller,
 }
 
 /** Pose mode of an armature: the direct tools work on its bones. */
-static bool wm_xr_direct_pose_mode(bContext *C)
+static bool wm_xr_direct_pose_mode(const bContext *C)
 {
   const Object *obact = CTX_data_active_object(C);
   return obact && (obact->mode & OB_MODE_POSE) && obact->type == OB_ARMATURE && obact->pose;
 }
 
-/** The direct tools work in object mode, mesh edit mode and pose mode. */
-static bool wm_xr_direct_mode_supported(bContext *C)
+bool wm_xr_direct_mode_supported(const bContext *C)
 {
   const Object *obact = CTX_data_active_object(C);
   if (!obact || obact->mode == OB_MODE_OBJECT) {
@@ -209,7 +219,40 @@ static bool wm_xr_direct_mode_supported(bContext *C)
   if (wm_xr_direct_pose_mode(C)) {
     return true;
   }
-  return (obact->mode == OB_MODE_EDIT) && (obact->type == OB_MESH);
+  return (obact->mode == OB_MODE_EDIT) &&
+         (obact->type == OB_MESH || wm_xr_points_supported(obact));
+}
+
+Vector<Object *> wm_xr_direct_edit_objects(const bContext *C)
+{
+  if (!CTX_data_edit_object(C)) {
+    return {};
+  }
+  return BKE_view_layer_array_from_objects_in_edit_mode_unique_data(
+      *CTX_data_main(C), CTX_data_scene(C), CTX_data_view_layer(C), CTX_wm_view3d(C));
+}
+
+/** The active object is in the edit mode of a type with points, see `wm_xr_points.hh`. */
+static bool wm_xr_direct_points_mode(const bContext *C)
+{
+  return wm_xr_points_supported(CTX_data_edit_object(C));
+}
+
+static void wm_xr_direct_points_deselect_all(bContext *C)
+{
+  for (Object *ob : wm_xr_direct_edit_objects(C)) {
+    wm_xr_points_select_by(C, *ob, false, [](const float3 & /*co*/) { return true; });
+  }
+}
+
+bool wm_xr_direct_drag_extrudes(const bContext *C,
+                                const wmXrSessionState *state,
+                                const char *subaction_path)
+{
+  const Object *obedit = CTX_data_edit_object(C);
+  return obedit && wm_xr_points_supported(obedit) &&
+         !ELEM(obedit->type, OB_LATTICE, OB_MBALL, OB_POINTCLOUD) &&
+         wm_xr_direct_hand_tool_get(state, subaction_path) == XR_HAND_TOOL_PULL;
 }
 
 /** Objects in pose mode (multi-object pose mode). */
@@ -298,6 +341,8 @@ struct XrHoverResult {
   BMElem *elem = nullptr;
   /** Pose mode: the bone (of #ob). */
   bPoseChannel *pchan = nullptr;
+  /** Edit modes with points: the point (of #ob). */
+  XrPointPick point;
 };
 
 /** Handles of the selection: touch or ray. \return True if one was found. */
@@ -338,7 +383,9 @@ static bool wm_xr_direct_hover_handle(const wmXrDirectHandles &handles,
       float rel[3];
       sub_v3_v3v3(rel, co, origin);
       const float t = dot_v3v3(rel, dir);
-      if (t > 0.0f) {
+      /* Not along the ray, that can't be moved with it and is in the way of small objects. The
+       * desktop gizmos hide in this case. */
+      if (t > 0.0f && fabsf(dot_v3v3(dir, ax)) < direct_handle_ray_parallel) {
         float closest[3];
         madd_v3_v3v3fl(closest, origin, dir, t);
         const float d_ray = len_v3v3(closest, co);
@@ -438,7 +485,6 @@ static void wm_xr_direct_hover_elem_outline(wmXrHover &hover,
 /** Edit mode: the element (of the kind \a elem_type) touched by the tip or hit by the ray. */
 static bool wm_xr_direct_hover_edit_mesh(bContext *C,
                                          wmXrSessionState *state,
-                                         Object *obedit,
                                          const char elem_type,
                                          const float tip[3],
                                          const float origin[3],
@@ -447,31 +493,50 @@ static bool wm_xr_direct_hover_edit_mesh(bContext *C,
                                          const bool allow_rebuild,
                                          XrHoverResult &r_result)
 {
-  float obmat[4][4];
-  copy_m4_m4(obmat, obedit->object_to_world().ptr());
-
+  Object *obedit = nullptr;
   BMElem *best = nullptr;
   bool by_touch = false;
   float best_loc[3];
+  const Vector<Object *> objects = wm_xr_direct_edit_objects(C);
 
   /* Touch: nearest element within reach of the tip. */
-  best = wm_xr_scene_edit_mesh_nearest(
-      C, state, obedit, elem_type, tip, direct_touch_radius * scale, allow_rebuild, best_loc);
-  by_touch = (best != nullptr);
+  float best_dist = direct_touch_radius * scale;
+  for (Object *ob : objects) {
+    float location[3];
+    if (BMElem *elem = wm_xr_scene_edit_mesh_nearest(
+            C, state, ob, elem_type, tip, best_dist, allow_rebuild, location))
+    {
+      best = elem;
+      obedit = ob;
+      by_touch = true;
+      best_dist = len_v3v3(tip, location);
+      copy_v3_v3(best_loc, location);
+    }
+  }
 
   /* Ray: the nearest hit face, then its nearest vertex or edge. */
   if (!best) {
-    float hit[3];
-    BMFace *hit_face = wm_xr_scene_edit_mesh_ray_cast(
-        C, state, obedit, origin, dir, allow_rebuild, hit);
+    BMFace *hit_face = nullptr;
+    best_dist = FLT_MAX;
+    for (Object *ob : objects) {
+      float location[3];
+      BMFace *f = wm_xr_scene_edit_mesh_ray_cast(
+          C, state, ob, origin, dir, allow_rebuild, location);
+      if (f && len_v3v3(origin, location) < best_dist) {
+        hit_face = f;
+        obedit = ob;
+        best_dist = len_v3v3(origin, location);
+        copy_v3_v3(best_loc, location);
+      }
+    }
     if (!hit_face) {
       return false;
     }
-    copy_v3_v3(best_loc, hit);
     if (elem_type == BM_FACE) {
       best = reinterpret_cast<BMElem *>(hit_face);
     }
     else {
+      const float(*obmat)[4] = obedit->object_to_world().ptr();
       float best_d = FLT_MAX;
       BMLoop *l_iter = hit_face->l_first;
       for (int i = 0; i < hit_face->len; i++, l_iter = l_iter->next) {
@@ -479,11 +544,11 @@ static bool wm_xr_direct_hover_edit_mesh(bContext *C,
         wm_xr_direct_vert_world(obmat, l_iter->v, a);
         float d;
         if (elem_type == BM_VERT) {
-          d = len_v3v3(a, hit);
+          d = len_v3v3(a, best_loc);
         }
         else {
           wm_xr_direct_vert_world(obmat, l_iter->next->v, b);
-          d = sqrtf(dist_squared_to_line_segment_v3(hit, a, b));
+          d = sqrtf(dist_squared_to_line_segment_v3(best_loc, a, b));
         }
         if (d < best_d) {
           best_d = d;
@@ -505,7 +570,52 @@ static bool wm_xr_direct_hover_edit_mesh(bContext *C,
   r_result.hover.by_touch = by_touch;
   r_result.hover.is_selected = BM_elem_flag_test(best, BM_ELEM_SELECT);
   copy_v3_v3(r_result.hover.location, best_loc);
-  wm_xr_direct_hover_elem_outline(r_result.hover, obmat, best, scale);
+  wm_xr_direct_hover_elem_outline(r_result.hover, obedit->object_to_world().ptr(), best, scale);
+  return true;
+}
+
+/** Edit modes of other types: the control point, joint or bone touched or pointed at. */
+static bool wm_xr_direct_hover_point(bContext *C,
+                                     const float tip[3],
+                                     const float origin[3],
+                                     const float dir[3],
+                                     const float scale,
+                                     XrHoverResult &r_result)
+{
+  const Scene &scene = *CTX_data_scene(C);
+  for (Object *ob : wm_xr_direct_edit_objects(C)) {
+    XrPointPick pick;
+    if (wm_xr_points_pick(scene,
+                          *ob,
+                          float3(tip),
+                          float3(origin),
+                          float3(dir),
+                          direct_touch_radius * scale,
+                          direct_point_pick * scale,
+                          pick) &&
+        (!r_result.ob || pick.score < r_result.point.score))
+    {
+      r_result.ob = ob;
+      r_result.point = pick;
+    }
+  }
+  if (!r_result.ob) {
+    return false;
+  }
+  const XrPointPick &pick = r_result.point;
+  wmXrHover &hover = r_result.hover;
+  hover.type = XR_HOVER_POINT;
+  hover.by_touch = pick.by_touch;
+  hover.is_selected = pick.is_selected;
+  copy_v3_v3(hover.location, pick.location);
+  if (pick.index_head != -1) {
+    wm_xr_direct_hover_point_add(hover, pick.co_head);
+    wm_xr_direct_hover_point_add(hover, pick.co);
+    hover.points_are_segments = true;
+  }
+  else {
+    wm_xr_direct_hover_cross_add(hover, pick.co, 0.012f * scale);
+  }
   return true;
 }
 
@@ -544,11 +654,22 @@ static bool wm_xr_direct_object_contains(const Object *ob, const float co[3], co
   return true;
 }
 
-static void wm_xr_direct_hover_object_outline(wmXrHover &hover, const Object *ob)
+static void wm_xr_direct_hover_object_outline(
+    bContext *C, wmXrSessionState *state, wmXrHover &hover, const Object *ob, const float scale)
 {
   float corners[8][3];
   if (!wm_xr_direct_object_corners(ob, corners)) {
-    wm_xr_direct_hover_cross_add(hover, ob->object_to_world().location(), 0.05f);
+    /* Cameras, empties, ...: their lines, or a cross for a single point. */
+    wm_xr_scene_helper_lines_foreach(C, state, ob, [&](const float3 &a, const float3 &b) {
+      if (a != b) {
+        wm_xr_direct_hover_point_add(hover, a);
+        wm_xr_direct_hover_point_add(hover, b);
+      }
+    });
+    hover.points_are_segments = true;
+    if (hover.points_len == 0) {
+      wm_xr_direct_hover_cross_add(hover, ob->object_to_world().location(), 0.05f * scale);
+    }
     return;
   }
   /* The 12 edges of the box: pairs of corners differing in one bit. */
@@ -602,13 +723,24 @@ static bool wm_xr_direct_hover_object(bContext *C,
       best = ob;
     }
   });
+  /* Objects without a surface. In the box of another object (an armature in a character) only the
+   * ones that are single points or drawn in front, the others would be in the way. */
+  if (Object *helper = wm_xr_scene_helper_nearest(C, state, tip, direct_touch_radius * scale)) {
+    const bool is_surface = best && best != helper && !(helper->dtx & OB_DRAW_IN_FRONT) &&
+                            helper->type != OB_EMPTY &&
+                            BKE_object_boundbox_eval_cached_get(helper);
+    if (!is_surface) {
+      best = helper;
+    }
+  }
   float location[3];
   if (best) {
     by_touch = true;
     copy_v3_v3(location, tip);
   }
   else {
-    float ray_dist, normal[3];
+    float ray_dist = FLT_MAX;
+    float normal[3];
     if (const Object *ob_hit = wm_xr_scene_ray_cast(
             C, state, origin, dir, true, &ray_dist, location, normal))
     {
@@ -617,6 +749,13 @@ static bool wm_xr_direct_hover_object(bContext *C,
       if (base && BASE_SELECTABLE(v3d, base)) {
         best = ob;
       }
+    }
+    float location_helper[3];
+    if (Object *helper = wm_xr_scene_helper_ray_cast(
+            C, state, origin, dir, direct_point_pick * scale, ray_dist, location_helper))
+    {
+      best = helper;
+      copy_v3_v3(location, location_helper);
     }
   }
   if (!best) {
@@ -628,15 +767,11 @@ static bool wm_xr_direct_hover_object(bContext *C,
   r_result.hover.by_touch = by_touch;
   r_result.hover.is_selected = base && (base->flag & BASE_SELECTED);
   copy_v3_v3(r_result.hover.location, location);
-  wm_xr_direct_hover_object_outline(r_result.hover, best);
+  wm_xr_direct_hover_object_outline(C, state, r_result.hover, best, scale);
   return true;
 }
 
-/**
- * Closest points of the ray (\a origin, normalized \a dir) and the segment \a a, \a b.
- * \return Their distance, \a r_lambda is the distance along the ray.
- */
-static float wm_xr_direct_ray_segment_dist(
+float wm_xr_ray_segment_dist(
     const float origin[3], const float dir[3], const float a[3], const float b[3], float *r_lambda)
 {
   float u[3], w0[3];
@@ -740,7 +875,7 @@ static bool wm_xr_direct_hover_bone(bContext *C,
         continue;
       }
       float lambda;
-      const float d_ray = wm_xr_direct_ray_segment_dist(origin, dir, head, tail, &lambda);
+      const float d_ray = wm_xr_ray_segment_dist(origin, dir, head, tail, &lambda);
       if (d_ray < pick + thickness && lambda < best) {
         best = lambda;
         best_ob = ob;
@@ -794,11 +929,10 @@ static void wm_xr_direct_hover_find(bContext *C,
     wm_xr_direct_hover_bone(C, tip, origin, dir, scale, r_result);
     return;
   }
-  if (Object *obedit = wm_xr_direct_edit_mesh_get(C)) {
+  if (wm_xr_direct_edit_mesh_get(C)) {
     const short selectmode = CTX_data_scene(C)->toolsettings->selectmode;
     wm_xr_direct_hover_edit_mesh(C,
                                  state,
-                                 obedit,
                                  wm_xr_direct_tool_elem_type(tool, selectmode),
                                  tip,
                                  origin,
@@ -809,7 +943,7 @@ static void wm_xr_direct_hover_find(bContext *C,
     return;
   }
   if (CTX_data_edit_object(C)) {
-    /* Other edit modes: not supported yet. */
+    wm_xr_direct_hover_point(C, tip, origin, dir, scale, r_result);
     return;
   }
   wm_xr_direct_hover_object(C, state, tip, origin, dir, scale, r_result);
@@ -886,6 +1020,19 @@ static void wm_xr_direct_object_select(bContext *C, Object *ob, const bool selec
   WM_event_add_notifier(C, NC_SCENE | ND_OB_SELECT, scene);
 }
 
+/** Clicking an element makes its object the active one, like on the desktop. */
+static void wm_xr_direct_edit_object_activate(bContext *C, Object *obedit)
+{
+  if (CTX_data_edit_object(C) == obedit) {
+    return;
+  }
+  ViewLayer *view_layer = CTX_data_view_layer(C);
+  BKE_view_layer_synced_ensure(*CTX_data_main(C), CTX_data_scene(C), view_layer);
+  if (Base *base = BKE_view_layer_base_find(view_layer, obedit)) {
+    ed::object::base_activate(C, base);
+  }
+}
+
 static void wm_xr_direct_bone_select(Object *ob, bPoseChannel *pchan, const bool select)
 {
   ED_pose_bone_select(ob, pchan, select, true);
@@ -913,6 +1060,15 @@ static void wm_xr_direct_select(bContext *C,
       EDBM_mesh_deselect_all_multi(C);
     }
     wm_xr_direct_elem_select(C, result.ob, result.elem, toggle ? !selected : true);
+    wm_xr_direct_edit_object_activate(C, result.ob);
+  }
+  else if (result.ob && result.hover.type == XR_HOVER_POINT) {
+    const bool select = toggle ? !result.hover.is_selected : true;
+    if (!toggle) {
+      wm_xr_direct_points_deselect_all(C);
+    }
+    wm_xr_points_select(C, *result.ob, result.point, select);
+    wm_xr_direct_edit_object_activate(C, result.ob);
   }
   else if (result.ob && result.hover.type == XR_HOVER_OBJECT) {
     if (!toggle) {
@@ -926,6 +1082,9 @@ static void wm_xr_direct_select(bContext *C,
     }
     else if (wm_xr_direct_edit_mesh_get(C)) {
       EDBM_mesh_deselect_all_multi(C);
+    }
+    else if (wm_xr_direct_points_mode(C)) {
+      wm_xr_direct_points_deselect_all(C);
     }
     else if (!CTX_data_edit_object(C)) {
       wm_xr_direct_objects_deselect_all(C);
@@ -970,9 +1129,21 @@ static int wm_xr_direct_selected_num(bContext *C)
     }
     return count;
   }
-  if (Object *obedit = wm_xr_direct_edit_mesh_get(C)) {
-    const BMesh *bm = BKE_editmesh_from_object(obedit)->bm;
-    return bm->totvertsel + bm->totedgesel + bm->totfacesel;
+  if (wm_xr_direct_edit_mesh_get(C)) {
+    for (Object *ob : wm_xr_direct_edit_objects(C)) {
+      const BMesh *bm = BKE_editmesh_from_object(ob)->bm;
+      count += bm->totvertsel + bm->totedgesel + bm->totfacesel;
+    }
+    return count;
+  }
+  if (wm_xr_direct_points_mode(C)) {
+    for (Object *ob : wm_xr_direct_edit_objects(C)) {
+      wm_xr_points_foreach(
+          *CTX_data_scene(C), *ob, [&](const int /*index*/, const XrEditPoint &point) {
+            count += point.select ? 1 : 0;
+          });
+    }
+    return count;
   }
   ViewLayer *view_layer = CTX_data_view_layer(C);
   BKE_view_layer_synced_ensure(*CTX_data_main(C), CTX_data_scene(C), view_layer);
@@ -1043,7 +1214,7 @@ static void wm_xr_direct_handles_update(bContext *C, wmXrSessionState *state, co
   }
 
   const bool is_pose = wm_xr_direct_pose_mode(C);
-  Object *obedit = is_pose ? nullptr : wm_xr_direct_edit_mesh_get(C);
+  Object *obedit = is_pose ? nullptr : CTX_data_edit_object(C);
 
   unit_m3(handles.axes);
   if (state->tools.constraint_local) {
@@ -1088,14 +1259,34 @@ static void wm_xr_direct_handles_update(bContext *C, wmXrSessionState *state, co
       }
     }
   }
-  else if (obedit) {
-    /* The median already. */
-    count = wm_xr_scene_edit_mesh_selection_center(
-                C, state, obedit, handles.axes, center, extent_min, extent_max) ?
-                1 :
-                0;
+  else if (obedit && obedit->type == OB_MESH) {
+    for (Object *ob : wm_xr_direct_edit_objects(C)) {
+      float median[3], ob_min[3], ob_max[3];
+      const int num = wm_xr_scene_edit_mesh_selection_center(
+          C, state, ob, handles.axes, median, ob_min, ob_max);
+      if (num > 0) {
+        madd_v3_v3fl(center, median, float(num));
+        minmax_v3v3_v3(extent_min, extent_max, ob_min);
+        minmax_v3v3_v3(extent_min, extent_max, ob_max);
+        count += num;
+      }
+    }
   }
-  else if (!CTX_data_edit_object(C)) {
+  else if (obedit) {
+    for (Object *ob : wm_xr_direct_edit_objects(C)) {
+      const float4x4 &obmat = ob->object_to_world();
+      wm_xr_points_foreach(
+          *CTX_data_scene(C), *ob, [&](const int /*index*/, const XrEditPoint &point) {
+            if (point.select && !point.is_follower) {
+              const float3 co = math::transform_point(obmat, point.co);
+              add_v3_v3(center, co);
+              extent_add(co);
+              count++;
+            }
+          });
+    }
+  }
+  else {
     Vector<PointerRNA> selected;
     CTX_data_selected_editable_objects(C, &selected);
     for (PointerRNA &ptr : selected) {
@@ -1158,6 +1349,9 @@ static void wm_xr_direct_hover_haptic(bContext *C,
       break;
     case XR_HOVER_BONE:
       target = result.pchan;
+      break;
+    case XR_HOVER_POINT:
+      target = POINTER_FROM_INT(result.point.index * 2 + (result.point.index_head != -1) + 1);
       break;
   }
   const void *target_prev = controller.hover_target;
@@ -1256,8 +1450,12 @@ struct XrHandToolData {
   float3 normal = float3(0.0f);
   /** Stamp: limit for a single face, so that it doesn't turn inside out. */
   float thickness_max = FLT_MAX;
-  /** Puller: the moved vertices, empty until the hand moved far enough. */
-  XrMeshDeform pull;
+  /** Puller: the moved vertices of each object, empty until the hand moved far enough. */
+  struct Pull {
+    Object *obedit;
+    XrMeshDeform deform;
+  };
+  Vector<std::unique_ptr<Pull>> pulls;
 };
 
 static bool wm_xr_hand_tool_test_event(const wmOperator *op, const wmEvent *event)
@@ -1449,19 +1647,30 @@ static void wm_xr_hand_tool_pull_apply(bContext *C,
                                        const float scale)
 {
   const float dist = math::dot(data->tip - data->tip_start, data->normal) * precision;
-  if (data->pull.is_empty()) {
+  if (data->pulls.is_empty()) {
     if (fabsf(dist) <= direct_pull_threshold * scale) {
       return;
     }
     if (!wm_xr_model_operator_call(C, "MESH_OT_extrude_region", nullptr)) {
       return;
     }
-    data->pull.init(data->obedit, wm_xr_hand_tool_selected_verts(data->obedit));
+    /* It extrudes the selection of all objects in edit mode. */
+    for (Object *ob : wm_xr_direct_edit_objects(C)) {
+      const Vector<BMVert *> verts = wm_xr_hand_tool_selected_verts(ob);
+      if (!verts.is_empty()) {
+        data->pulls.append(std::make_unique<XrHandToolData::Pull>());
+        data->pulls.last()->obedit = ob;
+        data->pulls.last()->deform.init(ob, verts);
+      }
+    }
     wm_xr_tools_haptic(&CTX_wm_manager(C)->xr, state, data->user_path, XR_HAPTIC_GRAB);
   }
-  const float3 offset = math::transform_direction(data->obedit->world_to_object(),
-                                                  data->normal * dist);
-  data->pull.apply(C, [&](const int i) { return data->pull.start[i] + offset; });
+  for (std::unique_ptr<XrHandToolData::Pull> &pull : data->pulls) {
+    const float3 offset = math::transform_direction(pull->obedit->world_to_object(),
+                                                    data->normal * dist);
+    XrMeshDeform &deform = pull->deform;
+    deform.apply(C, [&](const int i) { return deform.start[i] + offset; });
+  }
 }
 
 /** Show the latest input on the mesh. */
@@ -1501,7 +1710,7 @@ static void wm_xr_hand_tool_restore(bContext *C, XrHandToolData *data)
 {
   if (data->obedit) {
     data->slide.clear();
-    data->pull.clear();
+    data->pulls.clear();
     data->live.restore(C);
     data->is_cancelled = true;
   }
@@ -1548,10 +1757,14 @@ static wmOperatorStatus wm_xr_hand_tool_invoke(bContext *C, wmOperator *op, cons
   XrHoverResult result;
   wm_xr_direct_hover_find(C, state, *controller, tool, false, true, result);
   Object *obedit = wm_xr_direct_edit_mesh_get(C);
+  if (obedit && result.ob) {
+    /* Of several objects in edit mode the one that is used. */
+    obedit = result.ob;
+  }
 
-  /* Pose mode: only the hand and the selection brush work on bones, the modeling tools select
-   * like the hand. */
-  if (wm_xr_direct_pose_mode(C) && tool != XR_HAND_TOOL_BRUSH) {
+  /* Bones and points: only the hand and the selection brush work on them, the modeling tools
+   * select like the hand. */
+  if ((wm_xr_direct_pose_mode(C) || wm_xr_direct_points_mode(C)) && tool != XR_HAND_TOOL_BRUSH) {
     wm_xr_direct_select(C, result, toggle, true);
     data->tool = XR_HAND_TOOL_HAND;
     WM_event_add_modal_handler(C, op);
@@ -1601,7 +1814,7 @@ static wmOperatorStatus wm_xr_hand_tool_invoke(bContext *C, wmOperator *op, cons
                                         max_ff(math::length_squared(edge), 1e-12f),
                                     0.0f,
                                     1.0f);
-        data->live.init(obedit);
+        data->live.init(obedit, wm_xr_direct_edit_objects(C));
         wm_xr_hand_tool_apply(C, state, data);
         break;
       }
@@ -1617,7 +1830,7 @@ static wmOperatorStatus wm_xr_hand_tool_invoke(bContext *C, wmOperator *op, cons
       if (tool == XR_HAND_TOOL_STAMP) {
         data->thickness_max = wm_xr_hand_tool_stamp_limit(obedit);
       }
-      data->live.init(obedit);
+      data->live.init(obedit, wm_xr_direct_edit_objects(C));
       wm_xr_tools_haptic(&CTX_wm_manager(C)->xr, state, data->user_path, XR_HAPTIC_GRAB);
       break;
     }
@@ -1625,6 +1838,71 @@ static wmOperatorStatus wm_xr_hand_tool_invoke(bContext *C, wmOperator *op, cons
 
   WM_event_add_modal_handler(C, op);
   return OPERATOR_RUNNING_MODAL;
+}
+
+/** Select or deselect the elements of a mesh in edit mode within the brush. */
+static void wm_xr_hand_tool_brush_mesh(
+    bContext *C, Object *obedit, const float tip[3], const float radius, const bool deselect)
+{
+  BMesh *bm = BKE_editmesh_from_object(obedit)->bm;
+  float obmat[4][4];
+  copy_m4_m4(obmat, obedit->object_to_world().ptr());
+  bool changed = false;
+  const short selectmode = CTX_data_scene(C)->toolsettings->selectmode;
+  BMIter iter;
+  if (selectmode & SCE_SELECT_VERTEX) {
+    BMVert *v;
+    BM_ITER_MESH (v, &iter, bm, BM_VERTS_OF_MESH) {
+      if (BM_elem_flag_test(v, BM_ELEM_HIDDEN) ||
+          (BM_elem_flag_test(v, BM_ELEM_SELECT) != 0) == !deselect)
+      {
+        continue;
+      }
+      float co[3];
+      mul_v3_m4v3(co, obmat, v->co);
+      if (len_v3v3(co, tip) < radius) {
+        BM_vert_select_set(bm, v, !deselect);
+        changed = true;
+      }
+    }
+  }
+  else if (selectmode & SCE_SELECT_EDGE) {
+    BMEdge *e;
+    BM_ITER_MESH (e, &iter, bm, BM_EDGES_OF_MESH) {
+      if (BM_elem_flag_test(e, BM_ELEM_HIDDEN) ||
+          (BM_elem_flag_test(e, BM_ELEM_SELECT) != 0) == !deselect)
+      {
+        continue;
+      }
+      float a[3], b[3];
+      mul_v3_m4v3(a, obmat, e->v1->co);
+      mul_v3_m4v3(b, obmat, e->v2->co);
+      if (dist_squared_to_line_segment_v3(tip, a, b) < square_f(radius)) {
+        BM_edge_select_set(bm, e, !deselect);
+        changed = true;
+      }
+    }
+  }
+  else {
+    BMFace *f;
+    BM_ITER_MESH (f, &iter, bm, BM_FACES_OF_MESH) {
+      if (BM_elem_flag_test(f, BM_ELEM_HIDDEN) ||
+          (BM_elem_flag_test(f, BM_ELEM_SELECT) != 0) == !deselect)
+      {
+        continue;
+      }
+      float center[3];
+      BM_face_calc_center_median(f, center);
+      mul_m4_v3(obmat, center);
+      if (len_v3v3(center, tip) < radius) {
+        BM_face_select_set(bm, f, !deselect);
+        changed = true;
+      }
+    }
+  }
+  if (changed) {
+    wm_xr_direct_edit_select_flush(C, obedit);
+  }
 }
 
 static void wm_xr_hand_tool_brush(bContext *C,
@@ -1657,65 +1935,17 @@ static void wm_xr_hand_tool_brush(bContext *C,
     }
     return;
   }
-  if (Object *obedit = wm_xr_direct_edit_mesh_get(C)) {
-    BMesh *bm = BKE_editmesh_from_object(obedit)->bm;
-    float obmat[4][4];
-    copy_m4_m4(obmat, obedit->object_to_world().ptr());
-    bool changed = false;
-    const short selectmode = CTX_data_scene(C)->toolsettings->selectmode;
-    BMIter iter;
-    if (selectmode & SCE_SELECT_VERTEX) {
-      BMVert *v;
-      BM_ITER_MESH (v, &iter, bm, BM_VERTS_OF_MESH) {
-        if (BM_elem_flag_test(v, BM_ELEM_HIDDEN) ||
-            (BM_elem_flag_test(v, BM_ELEM_SELECT) != 0) == !deselect)
-        {
-          continue;
-        }
-        float co[3];
-        mul_v3_m4v3(co, obmat, v->co);
-        if (len_v3v3(co, tip) < radius) {
-          BM_vert_select_set(bm, v, !deselect);
-          changed = true;
-        }
-      }
+  if (wm_xr_direct_edit_mesh_get(C)) {
+    for (Object *ob : wm_xr_direct_edit_objects(C)) {
+      wm_xr_hand_tool_brush_mesh(C, ob, tip, radius, deselect);
     }
-    else if (selectmode & SCE_SELECT_EDGE) {
-      BMEdge *e;
-      BM_ITER_MESH (e, &iter, bm, BM_EDGES_OF_MESH) {
-        if (BM_elem_flag_test(e, BM_ELEM_HIDDEN) ||
-            (BM_elem_flag_test(e, BM_ELEM_SELECT) != 0) == !deselect)
-        {
-          continue;
-        }
-        float a[3], b[3];
-        mul_v3_m4v3(a, obmat, e->v1->co);
-        mul_v3_m4v3(b, obmat, e->v2->co);
-        if (dist_squared_to_line_segment_v3(tip, a, b) < square_f(radius)) {
-          BM_edge_select_set(bm, e, !deselect);
-          changed = true;
-        }
-      }
-    }
-    else {
-      BMFace *f;
-      BM_ITER_MESH (f, &iter, bm, BM_FACES_OF_MESH) {
-        if (BM_elem_flag_test(f, BM_ELEM_HIDDEN) ||
-            (BM_elem_flag_test(f, BM_ELEM_SELECT) != 0) == !deselect)
-        {
-          continue;
-        }
-        float center[3];
-        BM_face_calc_center_median(f, center);
-        mul_m4_v3(obmat, center);
-        if (len_v3v3(center, tip) < radius) {
-          BM_face_select_set(bm, f, !deselect);
-          changed = true;
-        }
-      }
-    }
-    if (changed) {
-      wm_xr_direct_edit_select_flush(C, obedit);
+    return;
+  }
+  if (wm_xr_direct_points_mode(C)) {
+    for (Object *ob : wm_xr_direct_edit_objects(C)) {
+      wm_xr_points_select_by(C, *ob, !deselect, [&](const float3 &co) {
+        return math::distance(co, float3(tip)) < radius;
+      });
     }
     return;
   }
@@ -1731,7 +1961,10 @@ static void wm_xr_hand_tool_brush(bContext *C,
     if (!BASE_SELECTABLE(v3d, &base) || ((base.flag & BASE_SELECTED) != 0) == !deselect) {
       continue;
     }
-    if (wm_xr_direct_object_contains(base.object, tip, radius)) {
+    if (wm_xr_direct_object_contains(base.object, tip, radius) ||
+        (!BKE_object_boundbox_eval_cached_get(base.object) &&
+         len_v3v3(base.object->object_to_world().location(), tip) < radius))
+    {
       ed::object::base_select(&base, deselect ? ed::object::BA_DESELECT : ed::object::BA_SELECT);
       changed = true;
     }
@@ -1758,7 +1991,7 @@ static wmOperatorStatus wm_xr_hand_tool_modal(bContext *C, wmOperator *op, const
 
   if (data->obedit && !data->is_cancelled &&
       (data->undo_step != wm_xr_tools_undo_step_get(C) ||
-       data->obedit != wm_xr_direct_edit_mesh_get(C)))
+       !wm_xr_direct_edit_objects(C).contains(data->obedit) || !data->live.is_valid()))
   {
     /* Undo or another operator (e.g. in a window) changed the mesh or left edit mode. */
     data->is_cancelled = true;
@@ -1840,8 +2073,17 @@ static wmOperatorStatus wm_xr_hand_tool_exec(bContext * /*C*/, wmOperator * /*op
   return OPERATOR_CANCELLED;
 }
 
-static void wm_xr_hand_tool_cancel(bContext * /*C*/, wmOperator *op)
+static void wm_xr_hand_tool_cancel(bContext *C, wmOperator *op)
 {
+  /* Ended from outside, e.g. a file is loaded or the session stops: don't leave a half finished
+   * change without an undo step. */
+  XrHandToolData *data = static_cast<XrHandToolData *>(op->customdata);
+  if (data && data->obedit && !data->is_cancelled &&
+      data->undo_step == wm_xr_tools_undo_step_get(C) && CTX_data_view_layer(C) &&
+      wm_xr_direct_edit_objects(C).contains(data->obedit))
+  {
+    wm_xr_hand_tool_restore(C, data);
+  }
   wm_xr_hand_tool_exit(op);
 }
 
