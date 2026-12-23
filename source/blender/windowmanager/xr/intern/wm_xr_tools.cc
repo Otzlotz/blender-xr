@@ -84,6 +84,7 @@
 
 #include "ED_mesh.hh"
 #include "ED_object.hh"
+#include "ED_screen.hh"
 #include "ED_transform.hh"
 #include "ED_undo.hh"
 
@@ -418,6 +419,8 @@ struct XrTransformData {
   bool is_cancelled = false;
   /** What the hand pointed at was selected before the press. */
   bool was_selected = false;
+  /** Frame that was keyed last while recording the movement during playback. */
+  std::optional<int> recorded_frame;
   /** Undo step at the start, to notice when something else changed the scene. */
   const void *undo_step = nullptr;
   /** Controller pose of the press. */
@@ -2224,6 +2227,14 @@ static void wm_xr_transform_grab_update(bContext *C,
     data->rate.end();
     data->is_dirty = false;
   }
+  /* Auto-keying during playback records the movement of the hand, like the desktop transform. */
+  const Scene *scene = CTX_data_scene(C);
+  if (!data->obedit && data->recorded_frame != scene->r.cfra &&
+      ED_screen_animation_no_scrub(CTX_wm_manager(C)))
+  {
+    data->recorded_frame = scene->r.cfra;
+    wm_xr_transform_autokey(C, data);
+  }
 }
 
 /** The trigger was released. \return True if something changed. */
@@ -2676,6 +2687,10 @@ static void wm_xr_tools_command_exec(bContext *C,
   const float size = 0.5f;
   Object *obedit = CTX_data_edit_object(C);
 
+  if (wm_xr_animation_command_exec(C, op, command)) {
+    return;
+  }
+
   switch (command) {
     case XR_UI_COMMAND_UNDO:
       wm_xr_tools_operator_call(C, "ED_OT_undo", nullptr);
@@ -2793,7 +2808,7 @@ static void wm_xr_tools_command_exec(bContext *C,
       break;
     case XR_UI_COMMAND_ADD_CAMERA:
       if (!obedit) {
-        wm_xr_tools_add_object(C, "OBJECT_OT_camera_add", location, nullptr);
+        wm_xr_animation_camera_add(C, op, location);
       }
       break;
     case XR_UI_COMMAND_MODE_OBJECT:

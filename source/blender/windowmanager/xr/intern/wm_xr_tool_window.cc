@@ -489,30 +489,7 @@ void wm_xr_tool_window_open(bContext *C, wmXrSessionState *state)
     return;
   }
 
-  wmWindow *win_prev = CTX_wm_window(C);
-  ScrArea *area_prev = CTX_wm_area(C);
-  ARegion *region_prev = CTX_wm_region(C);
-  if (!win_prev) {
-    return;
-  }
-
-  const rcti rect = {0, tool_window_size[0], 0, tool_window_size[1]};
-  wmWindow *win = WM_window_open(C,
-                                 "VR Tool View",
-                                 &rect,
-                                 SPACE_VIEW3D,
-                                 false,
-                                 false,
-                                 true,
-                                 WIN_ALIGN_PARENT_CENTER,
-                                 nullptr,
-                                 nullptr);
-
-  /* #WM_window_open makes the new window active in the context. */
-  CTX_wm_window_set(C, win_prev);
-  CTX_wm_area_set(C, area_prev);
-  CTX_wm_region_set(C, region_prev);
-
+  wmWindow *win = wm_xr_window_open(C, "VR Tool View", tool_window_size, SPACE_VIEW3D, 0);
   if (!win) {
     tw.pending_type = 0;
     return;
