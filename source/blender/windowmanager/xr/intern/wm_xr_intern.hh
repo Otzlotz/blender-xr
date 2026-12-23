@@ -1524,6 +1524,15 @@ void wm_xr_animation_camera_add(bContext *C, wmOperator *op, const float locatio
  */
 wmWindow *wm_xr_window_open(
     bContext *C, const char *title, const int size[2], int space_type, int space_subtype);
+/**
+ * Name of the timeline or camera window \a win (may be null) in saved VR window layouts, null if
+ * it is another window.
+ */
+const char *wm_xr_animation_window_identifier(const wmXrSessionState *state, const wmWindow *win);
+/** Open the window with this name (without showing it in VR). \return Null if there is none. */
+wmWindow *wm_xr_animation_window_from_identifier(bContext *C,
+                                                 wmXrSessionState *state,
+                                                 const char *identifier);
 
 /* `wm_xr_brush.cc` */
 

@@ -152,8 +152,12 @@ void wm_xr_editors_validate(const wmWindowManager *wm, wmXrUiPanelState &ui)
 
 bool wm_xr_editor_window_is_used(const wmWindowManager *wm, const wmWindow *win)
 {
-  return wm->xr.runtime &&
-         wm_xr_editor_from_window(wm->xr.runtime->session_state.ui_panel, win) != -1;
+  if (!wm->xr.runtime) {
+    return false;
+  }
+  const wmXrSessionState &state = wm->xr.runtime->session_state;
+  return wm_xr_editor_from_window(state.ui_panel, win) != -1 ||
+         wm_xr_animation_window_identifier(&state, win) != nullptr;
 }
 
 wmWindow *wm_xr_editor_window_ensure(bContext *C, wmXrSessionState *state, const int index)
@@ -171,21 +175,8 @@ wmWindow *wm_xr_editor_window_ensure(bContext *C, wmXrSessionState *state, const
   wmWindow *win_prev = CTX_wm_window(C);
   ScrArea *area_prev = CTX_wm_area(C);
   ARegion *region_prev = CTX_wm_region(C);
-  if (!win_prev) {
-    return nullptr;
-  }
 
-  const rcti rect = {0, editor.size[0], 0, editor.size[1]};
-  wmWindow *win = WM_window_open(C,
-                                 editor.label,
-                                 &rect,
-                                 editor.space_type,
-                                 false,
-                                 false,
-                                 true,
-                                 WIN_ALIGN_PARENT_CENTER,
-                                 nullptr,
-                                 nullptr);
+  wmWindow *win = wm_xr_window_open(C, editor.label, editor.size, editor.space_type, 0);
   if (win) {
     bScreen *screen = WM_window_get_active_screen(win);
     if (ScrArea *area = screen ? screen->areabase.first() : nullptr) {
@@ -200,7 +191,6 @@ wmWindow *wm_xr_editor_window_ensure(bContext *C, wmXrSessionState *state, const
     ui.editors[index] = win;
   }
 
-  /* #WM_window_open makes the new window active in the context. */
   CTX_wm_window_set(C, win_prev);
   CTX_wm_area_set(C, area_prev);
   CTX_wm_region_set(C, region_prev);

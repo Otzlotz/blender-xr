@@ -11,6 +11,7 @@
 namespace blender {
 
 struct bContext;
+struct wmEvent;
 struct wmWindow;
 struct wmWindowManager;
 struct wmXrData;
@@ -41,12 +42,15 @@ void wm_xr_ui_panel_window_draw_post(bContext *C, wmWindowManager *wm, wmWindow 
  */
 void wm_xr_ui_panel_surfaces_render(wmWindowManager *wm);
 
+/** Close all windows that were opened for the session (tool view, editors, ...) when it ends. */
+void wm_xr_session_windows_close(bContext *C, wmWindowManager *wm);
+
 /* `wm_xr_editors.cc` */
 
 /** Close the editors that were opened in VR, when the session ends. */
 void wm_xr_editors_close(bContext *C, wmWindowManager *wm);
 /**
- * Whether \a win is an editor opened in VR. Operators that reuse temporary windows (render,
+ * Whether \a win is an editor, timeline or camera view opened in VR. Operators that reuse temporary windows (render,
  * preferences, ...) must not replace it.
  */
 bool wm_xr_editor_window_is_used(const wmWindowManager *wm, const wmWindow *win);
@@ -55,6 +59,13 @@ bool wm_xr_editor_window_is_used(const wmWindowManager *wm, const wmWindow *win)
 
 /** Close the VR Tool View window of the session, if open. */
 void wm_xr_tool_window_close(bContext *C, wmWindowManager *wm);
+/**
+ * A Blender tool (transform, stroke, ...) runs in the VR Tool View and \a event is a click or key
+ * for another window: undo, deleting or a mode change there would free the data the tool uses.
+ */
+bool wm_xr_tool_window_blocks_event(const wmWindowManager *wm,
+                                    const wmWindow *win,
+                                    const wmEvent *event);
 
 /* `wm_xr_animation.cc` */
 

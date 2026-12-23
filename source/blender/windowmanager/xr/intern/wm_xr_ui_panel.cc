@@ -298,7 +298,14 @@ static void wm_xr_ui_panel_remove(const wmWindowManager *wm, wmXrSessionState *s
   wmXrUiPanelState &ui = state->ui_panel;
   wmXrUiPanel &panel = ui.panels[index];
   if (wm_xr_ui_panel_window_is_valid(wm, panel.win)) {
-    if (panel.press_path[0] != '\0') {
+    if (ui.drag_path[0] && ui.drag_panel == index) {
+      /* Cancel it, the release of the button would drop it here. */
+      wm_event_add_xr_ui(
+          panel.win, EVT_ESCKEY, KM_PRESS, panel.cursor_xy, wmEventModifierFlag(0), nullptr);
+      wm_event_add_xr_ui(
+          panel.win, EVT_ESCKEY, KM_RELEASE, panel.cursor_xy, wmEventModifierFlag(0), nullptr);
+    }
+    if (panel.press_path[0] != '\0' && !panel.press_is_pending) {
       /* Don't leave the window with a mouse button that is held down forever. */
       wm_event_add_xr_ui(panel.win,
                          wmEventType(panel.press_type),
@@ -332,7 +339,6 @@ static void wm_xr_ui_panel_remove(const wmWindowManager *wm, wmXrSessionState *s
     ui.info_panel = -1;
   }
   if (ui.drag_panel == index) {
-    /* The drag itself ends with the next event. */
     ui.drag_path[0] = '\0';
   }
 
@@ -3547,6 +3553,20 @@ bool wm_xr_ui_panel_window_is_shown(const wmXrSessionState *state, const wmWindo
   return win && wm_xr_ui_panel_index_of_window(state->ui_panel, win) != -1;
 }
 
+void wm_xr_session_windows_close(bContext *C, wmWindowManager *wm)
+{
+  if (!wm->xr.runtime) {
+    return;
+  }
+  if (wm->xr.runtime->session_state.ui_panel.drag_path[0]) {
+    /* No controller can drop it anymore. */
+    WM_drag_free_list(&wm->runtime->drags);
+  }
+  wm_xr_tool_window_close(C, wm);
+  wm_xr_animation_windows_close(C, wm);
+  wm_xr_editors_close(C, wm);
+}
+
 void wm_xr_ui_panel_window_hide(const wmWindowManager *wm, wmXrSessionState *state, wmWindow *win)
 {
   const int index = win ? wm_xr_ui_panel_index_of_window(state->ui_panel, win) : -1;
@@ -3724,8 +3744,8 @@ static void WM_OT_xr_ui_scroll(wmOperatorType *ot)
  *
  * Save and load which windows are shown in VR and where (a "VR workspace"). A layout is a text
  * file in the user configuration (`vr_layouts/<name>.txt`), one line per window:
- * workspace name (or editor type, see `wm_xr_editors.cc`), size, UI scale, pin mode and transforms. Windows are matched by the name of
- * their workspace; missing windows are opened.
+ * workspace name (or editor type, see `wm_xr_editors.cc`), size, UI scale, pin mode and
+ * transforms. Windows are matched by the name of their workspace; missing windows are opened.
  * \{ */
 
 static constexpr const char *ui_layout_header = "# Blender VR window layout 1";
@@ -3802,8 +3822,11 @@ static wmOperatorStatus wm_xr_ui_layout_save_exec(bContext *C, wmOperator *op)
   int count = 0;
   for (wmXrUiPanel &panel : ui.panels) {
     const int editor = wm_xr_editor_from_window(ui, panel.win);
+    const char *editor_identifier = (editor != -1) ?
+                                        wm_xr_editor_identifier(editor) :
+                                        wm_xr_animation_window_identifier(state, panel.win);
     if (!panel.win || !panel.is_placed ||
-        (editor == -1 && WM_window_is_temp_screen(panel.win)))
+        (!editor_identifier && WM_window_is_temp_screen(panel.win)))
     {
       /* Temporary windows (VR Tool View, file browser) would come back as a whole workspace. */
       continue;
@@ -3816,8 +3839,8 @@ static wmOperatorStatus wm_xr_ui_layout_save_exec(bContext *C, wmOperator *op)
     /* Tab separated: the workspace name may contain spaces. */
     fprintf(fp,
             "%s\t%s\t%.4f\t%.4f\t%d\t%s\t",
-            (editor != -1) ? "editor" : "panel",
-            (editor != -1) ? wm_xr_editor_identifier(editor) : workspace->id.name + 2,
+            editor_identifier ? "editor" : "panel",
+            editor_identifier ? editor_identifier : workspace->id.name + 2,
             panel.scale,
             panel.win->runtime->xr_ui_scale,
             panel.anchor,
@@ -3849,7 +3872,8 @@ struct XrUiLayoutEntry {
 
 static bool wm_xr_ui_layout_parse_line(const char *line, XrUiLayoutEntry &r_entry)
 {
-  /* panel (or editor) \t workspace (or editor type) \t scale \t ui_scale \t anchor \t anchor_path \t matrices. */
+  /* panel (or editor) \t workspace (or editor type) \t scale \t ui_scale \t anchor \t
+   * anchor_path \t matrices. */
   r_entry.is_editor = STRPREFIX(line, "editor\t");
   if (!r_entry.is_editor && !STRPREFIX(line, "panel\t")) {
     return false;
@@ -3958,7 +3982,9 @@ static wmOperatorStatus wm_xr_ui_layout_load_exec(bContext *C, wmOperator *op)
   for (const XrUiLayoutEntry &entry : entries) {
     wmWindow *win = nullptr;
     if (entry.is_editor) {
-      win = wm_xr_editor_window_ensure(C, state, wm_xr_editor_from_identifier(entry.workspace));
+      const int editor = wm_xr_editor_from_identifier(entry.workspace);
+      win = (editor != -1) ? wm_xr_editor_window_ensure(C, state, editor) :
+                             wm_xr_animation_window_from_identifier(C, state, entry.workspace);
     }
     else if (WorkSpace *workspace = static_cast<WorkSpace *>(
                  BLI_findstring(&bmain->workspaces, entry.workspace, offsetof(ID, name) + 2)))

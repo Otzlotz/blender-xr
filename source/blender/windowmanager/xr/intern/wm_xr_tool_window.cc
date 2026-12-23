@@ -76,7 +76,9 @@
 #include "WM_types.hh"
 
 #include "wm_event_system.hh"
+#include "wm_event_types.hh"
 #include "wm_window.hh"
+#include "wm_xr.hh"
 #include "wm_xr_intern.hh"
 
 namespace blender {
@@ -151,14 +153,43 @@ static bool wm_xr_tool_window_has_popup(wmWindow *win)
 }
 
 /** A modal operator (transform, stroke, box select, knife, gizmo tweak, ...) runs in the window. */
-static bool wm_xr_tool_window_modal_running(wmWindow *win)
+static bool wm_xr_tool_window_modal_running(const wmWindow *win)
 {
-  for (wmEventHandler &handler : win->runtime->modalhandlers) {
+  for (const wmEventHandler &handler : win->runtime->modalhandlers) {
     if (handler.type == WM_HANDLER_TYPE_OP) {
       const wmEventHandler_Op *op_handler = reinterpret_cast<const wmEventHandler_Op *>(&handler);
-      if (op_handler->op) {
+      /* Not a file browser opened from here, it waits in its own window. */
+      if (op_handler->op && !op_handler->is_fileselect) {
         return true;
       }
+    }
+  }
+  return false;
+}
+
+bool wm_xr_tool_window_blocks_event(const wmWindowManager *wm,
+                                    const wmWindow *win,
+                                    const wmEvent *event)
+{
+  if (!wm->xr.runtime || event->val == KM_RELEASE ||
+      !(ISKEYBOARD_OR_BUTTON(event->type) || ISMOUSE_WHEEL(event->type)))
+  {
+    return false;
+  }
+  const wmWindow *tool_win = wm->xr.runtime->session_state.tool_window.win;
+  if (!tool_win || tool_win == win || BLI_findindex(&wm->windows, tool_win) == -1) {
+    return false;
+  }
+  for (const wmEventHandler &handler : tool_win->runtime->modalhandlers) {
+    if (handler.type != WM_HANDLER_TYPE_OP) {
+      continue;
+    }
+    const wmEventHandler_Op &op_handler = reinterpret_cast<const wmEventHandler_Op &>(handler);
+    /* Others only wait (e.g. rendering), the user interface stays usable. */
+    if (op_handler.op && !op_handler.is_fileselect &&
+        (op_handler.op->type->flag & (OPTYPE_BLOCKING | OPTYPE_UNDO)))
+    {
+      return true;
     }
   }
   return false;

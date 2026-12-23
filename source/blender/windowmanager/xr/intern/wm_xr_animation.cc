@@ -208,21 +208,30 @@ static void wm_xr_animation_camera_view_set(bContext *C, wmWindow *win, ScrArea 
   ED_area_tag_redraw(area);
 }
 
-/** Show or hide the panel of a window, open the window if needed. */
-static void wm_xr_animation_window_toggle(bContext *C,
-                                          wmXrSessionState *state,
-                                          const bool is_camera)
+/** Identifiers in VR window layouts, by the type of the window. */
+static constexpr const char *animation_timeline_identifier = "VR_TIMELINE";
+static constexpr const char *animation_camera_identifier = "VR_CAMERA";
+
+const char *wm_xr_animation_window_identifier(const wmXrSessionState *state, const wmWindow *win)
+{
+  if (!win) {
+    return nullptr;
+  }
+  return (win == state->animation.timeline_win) ? animation_timeline_identifier :
+         (win == state->animation.camera_win)   ? animation_camera_identifier :
+                                                  nullptr;
+}
+
+/** Open the window if needed (without showing it in VR). \return Null if it failed. */
+static wmWindow *wm_xr_animation_window_ensure(bContext *C,
+                                               wmXrSessionState *state,
+                                               const bool is_camera)
 {
   wmWindowManager *wm = CTX_wm_manager(C);
   wmWindow *&win = is_camera ? state->animation.camera_win : state->animation.timeline_win;
   const int space_type = is_camera ? SPACE_VIEW3D : SPACE_ACTION;
 
   ScrArea *area = wm_xr_animation_window_area_get(wm, win, space_type);
-  if (area && wm_xr_ui_panel_window_is_shown(state, win)) {
-    wm_xr_ui_panel_window_hide(wm, state, win);
-    return;
-  }
-
   if (!area) {
     if (is_camera) {
       /* The window has the shape of the rendered image. */
@@ -239,7 +248,7 @@ static void wm_xr_animation_window_toggle(bContext *C,
     }
     area = wm_xr_animation_window_area_get(wm, win, space_type);
     if (!area) {
-      return;
+      return nullptr;
     }
     if (is_camera) {
       /* Only what is rendered. */
@@ -250,6 +259,40 @@ static void wm_xr_animation_window_toggle(bContext *C,
   }
   if (is_camera) {
     wm_xr_animation_camera_view_set(C, win, area);
+  }
+  return win;
+}
+
+wmWindow *wm_xr_animation_window_from_identifier(bContext *C,
+                                                 wmXrSessionState *state,
+                                                 const char *identifier)
+{
+  const bool is_camera = STREQ(identifier, animation_camera_identifier);
+  if (!is_camera && !STREQ(identifier, animation_timeline_identifier)) {
+    return nullptr;
+  }
+  if (is_camera && !CTX_data_scene(C)->camera) {
+    return nullptr;
+  }
+  return wm_xr_animation_window_ensure(C, state, is_camera);
+}
+
+/** Show or hide the panel of a window, open the window if needed. */
+static void wm_xr_animation_window_toggle(bContext *C,
+                                          wmXrSessionState *state,
+                                          const bool is_camera)
+{
+  wmWindowManager *wm = CTX_wm_manager(C);
+  wmWindow *win = is_camera ? state->animation.camera_win : state->animation.timeline_win;
+  if (wm_xr_ui_panel_window_is_shown(state, win) &&
+      wm_xr_animation_window_area_get(wm, win, is_camera ? SPACE_VIEW3D : SPACE_ACTION))
+  {
+    wm_xr_ui_panel_window_hide(wm, state, win);
+    return;
+  }
+  win = wm_xr_animation_window_ensure(C, state, is_camera);
+  if (!win) {
+    return;
   }
 
   const int index = wm_xr_ui_panel_window_show(state, win, animation_window_ui_scale);

@@ -127,7 +127,7 @@ void wm_xr_session_data_free(wmXrSessionState *state)
   wm_xr_session_controller_data_free(state);
   wm_xr_session_viewfinder_data_free(state);
   wm_xr_ui_panel_free(state);
-  /* The window itself is closed by #wm_xr_tool_window_close. */
+  /* The window itself is closed by #wm_xr_session_windows_close. */
   state->tool_window = wmXrToolWindowState{};
   state->gestures = wmXrGesturesState{};
   wm_xr_direct_free(state);
@@ -147,11 +147,11 @@ static void wm_xr_session_exit_cb(void *customdata)
     xr_data->runtime->exit_fn(xr_data);
   }
 
-  /* The headset ended the session (otherwise the VR Tool View is closed already). The GHOST
+  /* The headset ended the session (otherwise the VR windows are closed already). The GHOST
    * context is null when Blender exits or loads a file, the windows are freed anyway then. */
   wmWindowManager *wm = G_MAIN->wm.first();
   if (xr_data->runtime->ghost_context && wm && &wm->xr == xr_data) {
-    wm_xr_tool_window_close(WM_xr_session_context_ensure(xr_data, wm), wm);
+    wm_xr_session_windows_close(WM_xr_session_context_ensure(xr_data, wm), wm);
   }
 
   /* Free the entire runtime data (including session state and context), to play safe. */

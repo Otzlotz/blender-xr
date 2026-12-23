@@ -4361,6 +4361,11 @@ void wm_event_do_handlers(bContext *C)
         /* Skip mouse event handling below, which is unnecessary for XR events. */
         continue;
       }
+      if (wm_xr_tool_window_blocks_event(wm, &win, event)) {
+        BLI_remlink(&win.runtime->event_queue, event);
+        wm_event_free_last_handled(&win, event);
+        continue;
+      }
 #endif
 
       /* Clear tool-tip on mouse move. */

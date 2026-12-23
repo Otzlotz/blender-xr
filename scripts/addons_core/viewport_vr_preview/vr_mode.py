@@ -153,11 +153,14 @@ def load_pre_handler(*_args):
 
 def restart_session_deferred():
     context = bpy.context
-    # Still running when the file was loaded without its interface ("Load UI" off).
-    if bpy.types.XrSessionState.is_running(context):
+    # The session still exists when the file was loaded without its interface ("Load UI" off).
+    if context.window_manager.xr_session_state is not None:
         return None
     if session_toggle(context):
-        bpy.app.timers.register(StartLayoutTimer(None, 'LAST_ONLY'), first_interval=START_POLL_INTERVAL)
+        bpy.app.timers.register(
+            StartLayoutTimer(None, 'LAST_ONLY'),
+            first_interval=START_POLL_INTERVAL,
+        )
     return None
 
 
