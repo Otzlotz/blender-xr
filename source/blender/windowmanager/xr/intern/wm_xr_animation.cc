@@ -25,11 +25,14 @@
 #include "ANIM_rna.hh"
 
 #include "BKE_context.hh"
+#include "BKE_idprop.hh"
 #include "BKE_lib_id.hh"
+#include "BKE_main.hh"
 #include "BKE_object.hh"
 #include "BKE_object_types.hh"
 #include "BKE_report.hh"
 #include "BKE_screen.hh"
+#include "BKE_workspace.hh"
 
 #include "DEG_depsgraph.hh"
 
@@ -50,6 +53,7 @@
 #include "WM_types.hh"
 
 #include "wm_window.hh"
+#include "wm_xr.hh"
 #include "wm_xr_intern.hh"
 
 namespace blender {
@@ -61,6 +65,8 @@ static constexpr int animation_camera_width = 800;
 static constexpr int animation_camera_header = 40;
 /** UI scale of the windows while shown in VR. */
 static constexpr float animation_window_ui_scale = 1.5f;
+/** Custom property of the screens of all windows opened by #wm_xr_window_open. */
+static constexpr const char *window_screen_property = "xr_session_window";
 
 /* -------------------------------------------------------------------- */
 /** \name Utilities
@@ -164,11 +170,46 @@ wmWindow *wm_xr_window_open(bContext *C,
                                  wm_xr_window_area_setup,
                                  &setup);
 
+  bScreen *screen = win ? WM_window_get_active_screen(win) : nullptr;
+  if (screen) {
+    /* Recognize the window if it is saved in a file, see #wm_xr_saved_windows_remove. */
+    IDP_ReplaceInGroup(IDP_EnsureProperties(&screen->id), IDP_NewInt(1, window_screen_property));
+  }
+
   /* #WM_window_open makes the new window active in the context. */
   CTX_wm_window_set(C, win_prev);
   CTX_wm_area_set(C, area_prev);
   CTX_wm_region_set(C, region_prev);
   return win;
+}
+
+void wm_xr_saved_windows_remove(bContext *C)
+{
+  Main *bmain = CTX_data_main(C);
+  wmWindowManager *wm = bmain->wm.first();
+  /* The windows of a session that goes on (file loaded without its user interface) are in use. */
+  if (!wm || wm->xr.runtime) {
+    return;
+  }
+  for (wmWindow &win : wm->windows.items_mutable()) {
+    bScreen *screen = WM_window_get_active_screen(&win);
+    if (!screen || !screen->temp || !screen->id.properties ||
+        !IDP_GetPropertyFromGroup(screen->id.properties, window_screen_property))
+    {
+      continue;
+    }
+    for (wmWindow &child : wm->windows) {
+      if (child.parent == &win) {
+        child.parent = win.parent;
+      }
+    }
+    /* Not #wm_window_close, the areas are not initialized yet. */
+    WorkSpace *workspace = WM_window_get_active_workspace(&win);
+    WorkSpaceLayout *layout = BKE_workspace_active_layout_get(win.workspace_hook);
+    BLI_remlink(&wm->windows, &win);
+    wm_window_free(C, wm, &win);
+    BKE_workspace_layout_remove(bmain, workspace, layout);
+  }
 }
 
 /** The area of a window opened from the menu, null if the window or its editor was closed. */

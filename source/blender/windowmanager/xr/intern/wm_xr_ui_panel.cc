@@ -299,11 +299,10 @@ static void wm_xr_ui_panel_remove(const wmWindowManager *wm, wmXrSessionState *s
   wmXrUiPanel &panel = ui.panels[index];
   if (wm_xr_ui_panel_window_is_valid(wm, panel.win)) {
     if (ui.drag_path[0] && ui.drag_panel == index) {
-      /* Cancel it, the release of the button would drop it here. */
-      wm_event_add_xr_ui(
-          panel.win, EVT_ESCKEY, KM_PRESS, panel.cursor_xy, wmEventModifierFlag(0), nullptr);
-      wm_event_add_xr_ui(
-          panel.win, EVT_ESCKEY, KM_RELEASE, panel.cursor_xy, wmEventModifierFlag(0), nullptr);
+      /* The release of the button below must not drop it here. Not with an event, the window may
+       * be closed before it is handled. */
+      wm_drags_exit(const_cast<wmWindowManager *>(wm), panel.win);
+      WM_drag_free_list(&wm->runtime->drags);
     }
     if (panel.press_path[0] != '\0' && !panel.press_is_pending) {
       /* Don't leave the window with a mouse button that is held down forever. */
@@ -3560,6 +3559,9 @@ void wm_xr_session_windows_close(bContext *C, wmWindowManager *wm)
   }
   if (wm->xr.runtime->session_state.ui_panel.drag_path[0]) {
     /* No controller can drop it anymore. */
+    if (wmWindow *win = wm->windows.first()) {
+      wm_drags_exit(wm, win);
+    }
     WM_drag_free_list(&wm->runtime->drags);
   }
   wm_xr_tool_window_close(C, wm);

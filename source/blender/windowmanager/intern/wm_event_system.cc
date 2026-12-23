@@ -86,6 +86,7 @@
 #include "wm_event_types.hh"
 #include "wm_surface.hh"
 #include "wm_window.hh"
+#include "wm_xr.hh"
 #include "wm_window_private.hh"
 
 #include "DEG_depsgraph.hh"

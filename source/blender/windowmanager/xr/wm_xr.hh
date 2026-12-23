@@ -45,6 +45,12 @@ void wm_xr_ui_panel_surfaces_render(wmWindowManager *wm);
 /** Close all windows that were opened for the session (tool view, editors, ...) when it ends. */
 void wm_xr_session_windows_close(bContext *C, wmWindowManager *wm);
 
+/**
+ * After a file was read: remove the windows that were opened for a VR session and saved with it.
+ * They are of no use on the desktop, and a new session opens its own.
+ */
+void wm_xr_saved_windows_remove(bContext *C);
+
 /* `wm_xr_editors.cc` */
 
 /** Close the editors that were opened in VR, when the session ends. */
