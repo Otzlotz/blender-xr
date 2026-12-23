@@ -271,6 +271,15 @@ static void wm_xr_session_draw_data_populate(wmXrData *xr_data, wmXrDrawData *r_
 
   Scene *scene = CTX_data_scene(WM_xr_session_context_get(xr_data));
   wm_xr_session_base_pose_calc(scene, settings, &r_draw_data->base_pose, &r_draw_data->base_scale);
+
+  /* The scene camera is only where the session starts. Moving it, animating it or choosing another
+   * one must not move the viewer (who would drag the camera along while holding it). */
+  const wmXrSessionState *state = &xr_data->runtime->session_state;
+  if (settings->base_pose_type == XR_BASE_POSE_SCENE_CAMERA && state->is_view_data_set &&
+      state->prev_base_pose_type == settings->base_pose_type && !state->force_reset_to_base_pose)
+  {
+    r_draw_data->base_pose = state->prev_base_pose;
+  }
 }
 
 wmWindow *wm_xr_session_root_window_or_fallback_get(const wmWindowManager *wm,
@@ -1785,6 +1794,7 @@ void wm_xr_session_actions_update(wmWindowManager *wm)
     wm_xr_ui_panel_actions_update(wm, state);
     /* VR tools: mode and active tool, they decide what the buttons do. */
     wm_xr_tools_update(xr_context, state);
+    wm_xr_animation_update(xr_context, state);
     /* Direct editing: what each controller points at or touches, handles at the selection. */
     wm_xr_direct_update(xr_context, state);
     /* Gestures: undo/redo, axis switching, wrist rotation, two-handed scaling. */

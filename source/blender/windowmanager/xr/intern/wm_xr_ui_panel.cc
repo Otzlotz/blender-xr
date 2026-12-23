@@ -1274,6 +1274,8 @@ enum eXrUiRadialMenu {
   XR_UI_RADIAL_MENU_CONSTRAINT,
   XR_UI_RADIAL_MENU_SNAP,
   XR_UI_RADIAL_MENU_KEYS,
+  XR_UI_RADIAL_MENU_ANIMATION,
+  XR_UI_RADIAL_MENU_CAMERA,
   /** Tools of the toolbar for the current mode (opened with the left hand). */
   XR_UI_RADIAL_MENU_TOOLS,
   XR_UI_RADIAL_MENU_MODES,
@@ -1310,6 +1312,8 @@ enum eXrUiMenuItem {
   /** Virtual modifier keys on the wrist menu: off, once, locked. */
   XR_UI_MENU_ITEM_MODIFIER_SHIFT,
   XR_UI_MENU_ITEM_MODIFIER_CTRL,
+  XR_UI_MENU_ITEM_SUBMENU_ANIMATION,
+  XR_UI_MENU_ITEM_SUBMENU_CAMERA,
   /** Hand tool (#eXrHandTool) for the other hand: the tool is added to this. */
   XR_UI_MENU_ITEM_HAND_TOOL = 180,
   /** Constraint axes: the bit mask is added to this. */
@@ -1535,6 +1539,7 @@ static void wm_xr_ui_radial_build(wmXrSessionState *state)
       }
       add(XR_UI_MENU_ITEM_TELEPORT, wm_xr_ui_teleport_label(tools), tools.teleport_next);
       add(XR_UI_MENU_ITEM_SUBMENU_KEYS, "Keys...");
+      add(XR_UI_MENU_ITEM_SUBMENU_ANIMATION, "Animation...", state->animation.is_playing);
       add(XR_UI_MENU_ITEM_TOOL_WINDOW,
           "Tool Window",
           state->tool_window.win &&
@@ -1565,6 +1570,40 @@ static void wm_xr_ui_radial_build(wmXrSessionState *state)
       add(XR_UI_MENU_ITEM_MORE, "More...");
       add(XR_UI_MENU_ITEM_BACK, "Back");
       break;
+    case XR_UI_RADIAL_MENU_ANIMATION: {
+      const wmXrAnimationState &animation = state->animation;
+      SNPRINTF(radial.title, "Frame %d", animation.frame);
+      add(XR_UI_COMMAND_ANIM_PLAY, animation.is_playing ? "Pause" : "Play", animation.is_playing);
+      add(XR_UI_COMMAND_ANIM_KEY_NEXT, "Next Key");
+      add(XR_UI_COMMAND_ANIM_KEY_INSERT, "Insert Key");
+      add(XR_UI_COMMAND_ANIM_KEY_DELETE, "Delete Key");
+      add(XR_UI_COMMAND_ANIM_AUTOKEY, "Auto Key", animation.use_autokey);
+      add(XR_UI_COMMAND_ANIM_TIMELINE,
+          "Timeline",
+          wm_xr_ui_panel_window_is_shown(state, animation.timeline_win));
+      add(XR_UI_MENU_ITEM_SUBMENU_CAMERA, "Camera...");
+      add(XR_UI_MENU_ITEM_BACK, "Back");
+      add(XR_UI_COMMAND_ANIM_START, "To Start");
+      add(XR_UI_COMMAND_ANIM_KEY_PREV, "Prev Key");
+      break;
+    }
+    case XR_UI_RADIAL_MENU_CAMERA: {
+      const wmXrAnimationState &animation = state->animation;
+      STRNCPY(radial.title, "Camera");
+      if (animation.has_camera) {
+        add(XR_UI_COMMAND_CAMERA_VIEW,
+            "Preview",
+            wm_xr_ui_panel_window_is_shown(state, animation.camera_win));
+        add(XR_UI_COMMAND_CAMERA_TO_VIEW, "Move to Me");
+        add(XR_UI_COMMAND_CAMERA_GO_TO, "Go to Camera");
+      }
+      if (animation.can_set_camera) {
+        add(XR_UI_COMMAND_CAMERA_SET_ACTIVE, "Use Selected");
+      }
+      add(XR_UI_COMMAND_CAMERA_ADD_AT_VIEW, "New Camera");
+      add(XR_UI_MENU_ITEM_BACK, "Back");
+      break;
+    }
     case XR_UI_RADIAL_MENU_CONSTRAINT: {
       STRNCPY(radial.title, tools.constraint_local ? "Axes (Local)" : "Axes (Global)");
       struct {
@@ -1758,7 +1797,7 @@ static bool wm_xr_ui_menu_item_exec(wmXrSessionState *state,
       mul_v3_m4v3(location, nav_mat, location_base);
     }
     wm_xr_tools_command_add(state, id, location_base ? location : nullptr);
-    return false;
+    return wm_xr_animation_command_keeps_menu(id);
   }
   if (id >= XR_UI_MENU_ITEM_BRUSH) {
     const char *name;
@@ -1821,9 +1860,11 @@ static bool wm_xr_ui_menu_item_exec(wmXrSessionState *state,
       ui.radial_menu = XR_UI_RADIAL_MENU_CONSTRAINT;
       return true;
     case XR_UI_MENU_ITEM_BACK:
-      ui.radial_menu = (ui.radial_menu != XR_UI_RADIAL_MENU_MODES) ?
-                           XR_UI_RADIAL_MENU_ROOT :
-                           wm_xr_ui_radial_menu_tools_get(state);
+      ui.radial_menu = (ui.radial_menu == XR_UI_RADIAL_MENU_MODES) ?
+                           wm_xr_ui_radial_menu_tools_get(state) :
+                       (ui.radial_menu == XR_UI_RADIAL_MENU_CAMERA) ?
+                           XR_UI_RADIAL_MENU_ANIMATION :
+                           XR_UI_RADIAL_MENU_ROOT;
       ui.radial_page = 0;
       return true;
     case XR_UI_MENU_ITEM_MORE:
@@ -1873,6 +1914,12 @@ static bool wm_xr_ui_menu_item_exec(wmXrSessionState *state,
       ui.radial_menu = XR_UI_RADIAL_MENU_KEYS;
       ui.radial_page = 0;
       return true;
+    case XR_UI_MENU_ITEM_SUBMENU_ANIMATION:
+      ui.radial_menu = XR_UI_RADIAL_MENU_ANIMATION;
+      return true;
+    case XR_UI_MENU_ITEM_SUBMENU_CAMERA:
+      ui.radial_menu = XR_UI_RADIAL_MENU_CAMERA;
+      return true;
     case XR_UI_MENU_ITEM_TELEPORT:
       /* Only for the next trigger press. */
       tools.teleport_next = !tools.teleport_next;
@@ -1917,6 +1964,39 @@ static bool wm_xr_ui_menu_item_exec(wmXrSessionState *state,
       break;
   }
   return false;
+}
+
+/**
+ * The commands of the animation menu run later and the frame changes during playback: update the
+ * labels of the open menu.
+ */
+static void wm_xr_ui_radial_animation_update(wmXrSessionState *state)
+{
+  wmXrUiSurface &radial = state->ui_panel.radial;
+  if (!radial.is_visible || state->ui_panel.radial_menu != XR_UI_RADIAL_MENU_ANIMATION ||
+      radial.buttons_len == 0)
+  {
+    return;
+  }
+  const wmXrAnimationState &animation = state->animation;
+  char title[sizeof(radial.title)];
+  SNPRINTF(title, "Frame %d", animation.frame);
+  bool changed = !STREQ(title, radial.title);
+  for (int i = 0; i < radial.buttons_len; i++) {
+    const wmXrUiButton &button = radial.buttons[i];
+    const bool is_on = (button.flag & XR_UI_BUTTON_ACTIVE) != 0;
+    changed |= (button.id == XR_UI_COMMAND_ANIM_PLAY && is_on != animation.is_playing) ||
+               (button.id == XR_UI_COMMAND_ANIM_AUTOKEY && is_on != animation.use_autokey);
+  }
+  if (!changed) {
+    return;
+  }
+  /* The items stay the same, so does what is pointed at. */
+  const int hover = radial.hover_button;
+  const int press = radial.press_button;
+  wm_xr_ui_radial_build(state);
+  radial.hover_button = hover;
+  radial.press_button = press;
 }
 
 static void wm_xr_ui_radial_activate(wmXrSessionState *state, const int button_index)
@@ -2480,6 +2560,7 @@ void wm_xr_ui_panel_actions_update(const wmWindowManager *wm, wmXrSessionState *
   if (ui.radial.is_visible && !wm_xr_ui_panel_controller_find(state, ui.radial_path)) {
     wm_xr_ui_radial_close(state);
   }
+  wm_xr_ui_radial_animation_update(state);
 
   for (wmXrController &controller : state->controllers) {
     wm_xr_ui_panel_controller_hit_test(state, controller, nav_mat);
@@ -3050,7 +3131,14 @@ int wm_xr_ui_panel_window_show(wmXrSessionState *state, wmWindow *win, const flo
   if (index != -1) {
     return index;
   }
+  /* When its panel is closed, the window must not come back as child of another one. */
+  wm_xr_ui_panel_auto_seen_add(state->ui_panel, win);
   return wm_xr_ui_panel_add(state, win, ui_scale);
+}
+
+bool wm_xr_ui_panel_window_is_shown(const wmXrSessionState *state, const wmWindow *win)
+{
+  return win && wm_xr_ui_panel_index_of_window(state->ui_panel, win) != -1;
 }
 
 void wm_xr_ui_panel_window_hide(const wmWindowManager *wm, wmXrSessionState *state, wmWindow *win)

@@ -339,6 +339,22 @@ enum eXrUiCommand {
   /** Leave VR: save the window layout and stop the session (`wm.xr_mode_switch`). */
   XR_UI_COMMAND_DESKTOP,
   XR_UI_COMMAND_MODE_POSE,
+  /* Animation and camera, see `wm_xr_animation.cc`. */
+  XR_UI_COMMAND_ANIM_PLAY,
+  XR_UI_COMMAND_ANIM_START,
+  XR_UI_COMMAND_ANIM_KEY_PREV,
+  XR_UI_COMMAND_ANIM_KEY_NEXT,
+  XR_UI_COMMAND_ANIM_KEY_INSERT,
+  XR_UI_COMMAND_ANIM_KEY_DELETE,
+  XR_UI_COMMAND_ANIM_AUTOKEY,
+  /** Show or hide the timeline. */
+  XR_UI_COMMAND_ANIM_TIMELINE,
+  /** Show or hide the view through the scene camera. */
+  XR_UI_COMMAND_CAMERA_VIEW,
+  XR_UI_COMMAND_CAMERA_ADD_AT_VIEW,
+  XR_UI_COMMAND_CAMERA_TO_VIEW,
+  XR_UI_COMMAND_CAMERA_GO_TO,
+  XR_UI_COMMAND_CAMERA_SET_ACTIVE,
   /** Activate a tool of the toolbar: the index into the VR tool list is added to this. */
   XR_UI_COMMAND_TOOL_SET_FIRST = 1000,
   /** Activate a brush: the index into the VR brush list is added to this. */
@@ -438,6 +454,21 @@ enum eXrHaptic {
   XR_HAPTIC_GRAB,
   /** The grabbed geometry snapped. */
   XR_HAPTIC_SNAP,
+};
+
+/** State of the animation and camera menus, see `wm_xr_animation.cc`. */
+struct wmXrAnimationState {
+  /** Copies for the menus, updated by #wm_xr_animation_update(). */
+  int frame;
+  bool is_playing;
+  bool use_autokey;
+  /** The scene has a camera. */
+  bool has_camera;
+  /** The active object is a camera, but not the one of the scene. */
+  bool can_set_camera;
+  /** Windows opened from the menus, null if not open. May be closed at any time. */
+  wmWindow *timeline_win;
+  wmWindow *camera_win;
 };
 
 /** Settings of the VR tools (selection, transform), changed with the radial menu. */
@@ -750,6 +781,7 @@ struct wmXrSessionState {
 
   wmXrViewfinderState viewfinder;
   wmXrUiPanelState ui_panel;
+  wmXrAnimationState animation;
 
   /**
    * Copy of XrSessionSettings.base_pose_ data to detect changes that need
@@ -1292,6 +1324,8 @@ void wm_xr_ui_panel_window_hide(const wmWindowManager *wm, wmXrSessionState *sta
 void wm_xr_ui_panel_next_window_show(const wmWindowManager *wm, wmXrSessionState *state);
 /** Show a window as VR panel if not shown already. \return The panel index, -1 if all are used. */
 int wm_xr_ui_panel_window_show(wmXrSessionState *state, wmWindow *win, float ui_scale);
+/** Whether \a win (may be null) is shown as a panel. */
+bool wm_xr_ui_panel_window_is_shown(const wmXrSessionState *state, const wmWindow *win);
 
 /**
  * Tools of the toolbar offered in the VR "Tools" radial menu for an object mode
@@ -1340,6 +1374,26 @@ bool wm_xr_tool_window_cursor_get(const wmXrSessionState *state,
                                   int r_xy[2]);
 /** Draw 3D overlays (gizmos, operator drawing) of the tool window in VR. */
 void wm_xr_tool_window_draw(const bContext *C, const wmXrSessionState *state);
+
+/* `wm_xr_animation.cc` */
+
+/** Update the state shown in the animation and camera menus. */
+void wm_xr_animation_update(const bContext *C, wmXrSessionState *state);
+/** Run a command of the animation and camera menus. \return False if it is another command. */
+bool wm_xr_animation_command_exec(bContext *C, wmOperator *op, int command);
+/** Commands that are often repeated leave the radial menu open. */
+bool wm_xr_animation_command_keeps_menu(int command);
+/**
+ * Add a camera that looks in the direction of the viewer and make it the scene camera.
+ * \param location: World space, null for the head of the viewer.
+ */
+void wm_xr_animation_camera_add(bContext *C, wmOperator *op, const float location[3]);
+/**
+ * Open a new temporary window with a single editor. The context is not changed.
+ * \param space_subtype: Mode of the editor if it has several (e.g. #SACTCONT_TIMELINE), or 0.
+ */
+wmWindow *wm_xr_window_open(
+    bContext *C, const char *title, const int size[2], int space_type, int space_subtype);
 
 /* `wm_xr_brush.cc` */
 
