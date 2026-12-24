@@ -1607,16 +1607,11 @@ void wm_xr_ui_panel_modifier_once_clear(wmXrUiPanelState &ui);
  * while B/Y is held.
  */
 int wm_xr_ui_panel_modifier_for_hands(const wmXrUiPanelState &ui);
-/** Stop showing a window as VR panel. */
 /** A modal operator (moving nodes, box select, ...) runs in the window. */
 bool wm_xr_ui_panel_window_modal_running(const wmWindow *win);
 /** Size of a pixel of the VR-only widgets of a panel, in base space units. */
 float wm_xr_ui_panel_px_size_get(const wmXrUiPanel &panel);
-/** Orientation that faces \a target from \a location (Z towards the target, Y up). */
-void wm_xr_ui_mat_facing(const float location[3],
-                         const float target[3],
-                         const float fallback_z[3],
-                         float r_mat[4][4]);
+/** Stop showing a window as VR panel. */
 void wm_xr_ui_panel_window_hide(const wmWindowManager *wm, wmXrSessionState *state, wmWindow *win);
 /** Show the temporary window that opens next, e.g. the file browser of an operator. */
 void wm_xr_ui_panel_next_window_show(const wmWindowManager *wm, wmXrSessionState *state);

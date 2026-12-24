@@ -7,8 +7,9 @@ with the option `WITH_XR_TEST_INPUT` (see `wm_xr_test_input.hh`). Never enable i
 ## Setup (Linux)
 
     apt install monado-service libopenxr1-monado xvfb libgl1-mesa-dri mesa-vulkan-drivers
-    cmake -DWITH_XR_TEST_INPUT=ON ../build && ninja -C ../build install
+    cmake -DWITH_XR_TEST_INPUT=ON -DWITH_IK_SOLVER=ON ../build && ninja -C ../build install
 
+`n_ik` needs `WITH_IK_SOLVER`, which is off in the lite configuration.
 The brush tests need the bundled assets (Git LFS, `assets/`).
 
 ## Running

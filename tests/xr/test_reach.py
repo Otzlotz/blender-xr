@@ -1031,6 +1031,159 @@ if "cmd" in PART:
     expect_fn("cmd_align", lambda st: (ts().use_snap_align_rotation, ""))
 
 
+# --- X-axis mirror of bones, circles of metaball elements ----------------------------------------
+
+if "mirror" in PART:
+    def mirrored_bones():
+        bpy.ops.object.armature_add(enter_editmode=True, location=(0, 0, 0))
+        ob = bpy.context.active_object
+        ob.name = "Armature"
+        for eb in list(ob.data.edit_bones):
+            ob.data.edit_bones.remove(eb)
+        for name, x in (("Arm.L", 0.4), ("Arm.R", -0.4)):
+            eb = ob.data.edit_bones.new(name)
+            eb.head = (x, 0, 0)
+            eb.tail = (x, 0, 0.2)
+        bpy.ops.object.mode_set(mode='OBJECT')
+        ob.location = target() - Vector((0.4, 0, 0))
+        ob.data.use_mirror_x = True
+        return ob
+    setup(mirrored_bones, edit=True)
+    drag()
+    expect_fn("bones_mirror", lambda st: ((lambda m: set(m) == {0, 2} and near(m[0], D) and near(m[2], (-0.1, 0, 0)))(moved_points()), moved_points()))
+    cancel()
+    expect_fn("bones_mirror_cancel", lambda st: (moved_points(eps=1e-6) == {}, moved_points()))
+    release()
+    for relative in (False, True):
+        def posed(relative=relative):
+            ob = mirrored_bones()
+            bpy.ops.object.mode_set(mode='POSE')
+            ob.pose.use_mirror_x = True
+            ob.pose.use_mirror_relative = relative
+            for pb in ob.pose.bones:
+                pb.rotation_mode = 'XYZ'
+            if relative:
+                ob.pose.bones["Arm.R"].location = (0, 0.05, 0)
+            bpy.ops.pose.select_all(action='DESELECT')
+        def heads():
+            bpy.context.view_layer.update()
+            ob = bpy.context.object
+            return [ob.pose.bones[n].head.copy() for n in ("Arm.L", "Arm.R")]
+        n = "pose_mirror%s" % ("_relative" if relative else "")
+        setup(posed)
+        step(lambda: CTX.__setitem__("heads", heads()))
+        drag()
+        def moves(st):
+            l, r = [a - b for a, b in zip(heads(), CTX["heads"])]
+            return near(l, D, 5e-3) and near(r, (-l.x, l.y, l.z)), (l[:], r[:])
+        expect_fn(n, moves)
+        cancel()
+        expect_fn(n + "_cancel", lambda st: (all(near(a, b, 1e-6) for a, b in zip(heads(), CTX["heads"])), heads()))
+        release()
+
+if "circle" in PART:
+    for name, dist, attr in (("radius", 0.15, 0), ("stiffness", 0.15 * math.atan(2.0) * 2 / math.pi, 1)):
+        def ball(dist=dist):
+            make_mball()
+            e = bpy.data.objects["Meta"].data.elements[0]
+            e.stiffness = 2.0
+            bpy.data.objects["Meta"].location = target() + side() * dist
+        setup(ball, edit=True)
+        expect(name + "_hover", hover=HOVER_POINT)
+        # Pull with both hands to twice the distance.
+        press()
+        do(offset=O)
+        do(left_trigger=True)
+
+        def hands():
+            xr = bpy.context.window_manager.xr_session_state
+            a, b = [Vector(xr.controller_aim_location_get(bpy.context, i)) for i in range(2)]
+            inp(offset=tuple(b - a))
+        step(hands, 1.0)
+
+        def scaled(st, attr=attr):
+            e = bpy.data.objects["Meta"].data.elements[0]
+            got = (e.radius / 0.15, e.stiffness / 2.0)
+            return near((*got, 0), (2.0, 1.0, 0) if attr == 0 else (1.0, 2.0, 0), 0.06), got
+        expect_fn(name + "_circle_chosen", scaled)
+        cancel()
+
+        def restored(st):
+            e = bpy.data.objects["Meta"].data.elements[0]
+            return near((e.radius, e.stiffness, 0), (0.15, 2.0, 0), 1e-5), (e.radius, e.stiffness)
+        expect_fn(name + "_circle_cancel", restored)
+        do(trigger=False, left_trigger=False)
+        do(offset=O)
+
+
+if "merge" in PART:
+    for split in (False, True):
+        def verts(split=split):
+            # A vertex in the middle of four triangles, and a loose one where it goes.
+            mesh_ob("Mesh", [(0, 0, 0), D, (-0.06, 0, -0.06), (0.06, 0, -0.06), (0.06, 0, 0.06), (-0.06, 0, 0.06)], [],
+                    [(0, 2, 3), (0, 3, 4), (0, 4, 5), (0, 5, 2)])
+            ts().use_mesh_automerge = True
+            ts().use_mesh_automerge_and_split = split
+        setup(verts, edit=True)
+        drag()
+        release()
+        def merged(st):
+            bm = bmesh.from_edit_mesh(bpy.context.object.data)
+            ts().use_mesh_automerge = False
+            return sum(near(v.co, D) for v in bm.verts) == 1 and len(bm.faces) >= 4, (len(bm.verts), len(bm.faces), [v.co[:] for v in bm.verts], ts().double_threshold)
+        expect_fn("auto_merge%s" % ("_split" if split else ""), merged)
+        step(undo, 1.0)
+        expect_fn("auto_merge_undo", lambda st: (moved_points() == {}, moved_points()))
+
+if "autoik" in PART:
+    PULL = (0.05, 0.0, -0.1)
+
+    def chain():
+        bpy.ops.object.armature_add(enter_editmode=True, location=(0, 0, 0))
+        ob = bpy.context.active_object
+        ob.name = "Armature"
+        eds = ob.data.edit_bones
+        for eb in list(eds):
+            eds.remove(eb)
+        pts = [Vector(p) for p in ((0, 0, -0.65), (0.05, 0, -0.4), (0, 0, -0.15), (0, 0, 0.15))]
+        for n, a, b in zip("ABC", pts, pts[1:]):
+            eb = eds.new(n)
+            eb.head, eb.tail = a, b
+            if n != "A":
+                eb.parent = eds[chr(ord(n) - 1)]
+                eb.use_connect = True
+        bpy.ops.object.mode_set(mode='POSE')
+        ob.location = target()
+        ob.pose.use_auto_ik = True
+        bpy.ops.pose.select_all(action='DESELECT')
+
+    def joints():
+        bpy.context.view_layer.update()
+        ob = bpy.context.object
+        return [ob.pose.bones[n].tail.copy() for n in "ABC"]
+
+    def pulled(st):
+        now = [a - b for a, b in zip(joints(), CTX["joints"])]
+        ob = bpy.context.object
+        cons = sum(len(pb.constraints) for pb in ob.pose.bones)
+        ok = near(now[2], PULL, 0.01) and now[0].length > 0.005 and cons == (0 if CTX["released"] else 1)
+        return ok, ([v[:] for v in now], cons)
+    setup(chain)
+    step(lambda: CTX.update(joints=joints(), released=False))
+    drag(PULL)
+    expect_fn("auto_ik_pulls_the_chain", pulled)
+    release()
+    step(lambda: CTX.update(released=True))
+    expect_fn("auto_ik_keeps_the_pose", pulled)
+    expect_fn("auto_ik_turned_all_bones", lambda st: (all(not pb.matrix_basis.is_identity for pb in bpy.context.object.pose.bones), None))
+    step(undo, 1.0)
+    unmoved = lambda st: (all(near(a, b, 1e-5) for a, b in zip(joints(), CTX["joints"])) and not any(pb.constraints for pb in bpy.context.object.pose.bones), joints())
+    expect_fn("auto_ik_undo", unmoved)
+    drag(PULL)
+    cancel()
+    expect_fn("auto_ik_cancel", unmoved)
+    release()
+
 def done():
     failed = [k for k, v in RES.items() if not v]
     log("SUMMARY", len(RES) - len(failed), "passed,", len(failed), "failed:", failed)

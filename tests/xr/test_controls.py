@@ -210,7 +210,11 @@ step(scene(selected=True), 1.0)
 # B opens the context menu with the hand, clicking next to it closes it without deselecting.
 expect("no_panel_before_menu", panel=0)
 do(context=True)
+for _ in range(4):  # The driver shortens waits, a hold takes more than 0.5 s.
+    do(wait=1.0)
 do(context=False, wait=1.5)
+expect("b_hold_no_menu", popup=0, panel=0)
+step(lambda: (bpy.ops.wm.xr_debug_brush(button=2), bpy.ops.wm.xr_debug_brush(button=-2)), 1.5)
 expect("b_context_menu", popup=1, panel=1, blender=0)
 do(offset=(5.0, 0.0, 0.0))  # Next to the panel.
 do(trigger=True)

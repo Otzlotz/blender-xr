@@ -250,6 +250,82 @@ elif PART == "sculpt_restart":
         step(toggle, 4.0)
         step(toggle, 6.0)
         do(trigger=False, wait=2.0)
+elif PART == "stroke_race":
+    # The mode changes between the press and the start of the stroke.
+    def sculpt4():
+        bpy.ops.object.mode_set(mode='OBJECT')
+        scene()
+        bpy.ops.object.mode_set(mode='SCULPT')
+        bpy.ops.ed.undo_push(message="Sculpt")
+    def arm():
+        s = inp()
+        log("race busy", s["busy"], "pending", s["pending"])
+        if s["busy"]:
+            return
+        with main_view():
+            bpy.ops.object.mode_set(mode='OBJECT')
+            bpy.ops.object.armature_add(radius=0.3)
+            bpy.ops.object.mode_set(mode='POSE')
+    for i in range(10):
+        step(sculpt4, 1.5)
+        do(trigger=True, wait=0.02 + 0.04 * i)
+        step(arm, 1.0)
+        do(offset=(0.03, 0.02, 0.0), wait=0.3)
+        do(trigger=False, offset=(0.0, 0.0, 0.0), wait=0.7)
+    step(lambda: check("stroke_race_alive", True), 0.1)
+elif PART == "stroke_mode":
+    # The mode or the object changes in the middle of a stroke.
+    def paint_scene(mode):
+        scene()
+        ob = cube()
+        bpy.context.view_layer.objects.active = ob
+        ob.vertex_groups.new(name="Group")
+        bpy.ops.object.mode_set(mode='EDIT')
+        bpy.ops.mesh.subdivide(number_cuts=30)
+        bpy.ops.object.mode_set(mode=mode)
+        bpy.ops.ed.undo_push(message="Paint")
+
+    def change(what):
+        CTX["n_strokes"] = CTX.get("n_strokes", 0) + any("stroke" in m or "paint" in m for m in modal())
+        log("change", what, modal())
+        ob = cube()
+        with main_view():
+            if what == "remove":
+                bpy.data.objects.remove(ob)
+            elif what == "active":
+                other = bpy.data.objects.new("Other", bpy.data.meshes.new("Other"))
+                bpy.context.collection.objects.link(other)
+                bpy.context.view_layer.objects.active = other
+            else:
+                mode = ob.mode
+                bpy.ops.object.mode_set(mode='OBJECT')
+                if what == "again":
+                    bpy.ops.object.mode_set(mode=mode)
+                elif what == "other":
+                    bpy.ops.object.mode_set(mode='VERTEX_PAINT' if mode == 'SCULPT' else 'SCULPT')
+
+    def reset():
+        # The object that is still in a paint mode is only reachable as the active one.
+        if cube():
+            bpy.context.view_layer.objects.active = cube()
+            bpy.ops.object.mode_set(mode='OBJECT')
+    WHAT = os.environ.get("WHAT", "object again other remove active").split()
+    for what in WHAT:
+        step(lambda: paint_scene(os.environ.get("MODE", "SCULPT")), 3.0)
+        do(trigger=True, wait=1.0)
+        do(offset=(0.02, 0.0, 0.0), wait=1.0)
+        step(lambda w=what: change(w), 0.5)
+        do(offset=(0.04, 0.02, 0.0), wait=0.7)
+        do(trigger=False, offset=(0.0, 0.0, 0.0), wait=1.0)
+        step(lambda w=what: check("stroke_ended_" + w, not modal(), modal()), 0.1)
+        step(reset, 0.5)
+    step(lambda: check("strokes_ran", CTX["n_strokes"] == len(WHAT), CTX["n_strokes"]), 0.1)
+    # Undo still works.
+    step(lambda: scene(), 1.0)
+    grab()
+    do(trigger=False)
+    step(lambda: bpy.ops.wm.xr_debug_gesture(command=1), 1.5)
+    step(lambda: check("undo_works", moved() < 1e-5, moved()), 0.1)
 elif PART == "layout_stroke":
     # A script loads a layout while a stroke runs, and right when it ends (seen in random tests).
     def sculpt3():

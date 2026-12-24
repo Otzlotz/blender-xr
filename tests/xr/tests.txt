@@ -76,6 +76,23 @@ r_pointcloud|200|test_reach.py|PART=points,pointcloud KIND=pointcloud|
 i_save_image|110|test_interplay.py|PART=save_image|
 i_save_new|110|test_interplay.py|PART=save_image_new|
 i_autosave|130|test_interplay.py|PART=autosave|
+w_model|290|test_workflow.py|PART=model|
+w_mods|250|test_workflow.py|PART=modifiers|
+w_view|250|test_workflow.py|PART=view,hints|
+w_together|290|test_workflow.py|PART=together|
+n_popup|110|test_editors.py|PART=popup|
+n_report|110|test_editors.py|PART=report|
+n_text|110|test_editors.py|PART=textedit|
+n_eye|150|test_editors.py|PART=eyedrop|
+n_mirror|170|test_reach.py|PART=mirror|
+n_circle|120|test_reach.py|PART=circle|
+n_merge|120|test_reach.py|PART=merge|
+n_ik|120|test_reach.py|PART=autoik|
+s_stroke_race|200|test_robust.py|PART=stroke_race|
+s_mode_sculpt|200|test_robust.py|PART=stroke_mode MODE=SCULPT|
+s_mode_vertex|200|test_robust.py|PART=stroke_mode MODE=VERTEX_PAINT|
+s_mode_weight|200|test_robust.py|PART=stroke_mode MODE=WEIGHT_PAINT|
+s_mode_texture|200|test_robust.py|PART=stroke_mode MODE=TEXTURE_PAINT|
 c_gest|250|test_gestures.py|alone|
 v_open|170|test_editors.py|PART=open GPU=vulkan|
 v_drag|170|test_editors.py|PART=drag GPU=vulkan|

@@ -12,6 +12,7 @@
  */
 
 #include <cstdio>
+#include <string>
 
 #include "GHOST_Xr-api.hh"
 
@@ -52,6 +53,7 @@ static FILE *debug_open(const char *name)
 /* Brush tests: aim pose and trigger value of each hand. */
 static bool debug_pose_on[2] = {false, false};
 static float debug_pose[2][4][4];
+static bool debug_pose_grip = false;
 static float debug_trigger[2] = {0.0f, 0.0f};
 
 static float debug_roll = 0.0f;
@@ -68,6 +70,11 @@ static void debug_controller_apply(wmXrController &controller)
     copy_m4_m4(controller.aim_mat_base, debug_pose[hand]);
     controller.aim_active = true;
     controller.trigger_value = debug_trigger[hand];
+    if (debug_pose_grip) {
+      copy_m4_m4(controller.grip_mat, debug_pose[hand]);
+      copy_m4_m4(controller.grip_mat_base, debug_pose[hand]);
+      controller.grip_active = true;
+    }
   }
   if (STREQ(controller.subaction_path, "/user/hand/right") && debug_roll != 0.0f) {
     /* Twist by debug_roll around the forward axis (-Z) = local rotation around Z by -roll. */
@@ -501,7 +508,9 @@ static wmOperatorStatus debug_input_exec(bContext *C, wmOperator *op)
               ui.radial.buttons[i].label);
     }
     fprintf(f,
-            "],\"viewer\":[%f,%f,%f],\"viewer_quat\":[%f,%f,%f,%f],\"panels\":{",
+            "],\"hints\":[%d,%d],\"viewer\":[%f,%f,%f],\"viewer_quat\":[%f,%f,%f,%f],\"panels\":{",
+            ui.hints[0].is_visible,
+            ui.hints[1].is_visible,
             UNPACK3(state->viewer_pose.position),
             UNPACK4(state->viewer_pose.orientation_quat));
     bool first = true;
@@ -581,6 +590,7 @@ static wmOperatorStatus debug_brush_exec(bContext *C, wmOperator *op)
     debug_pose_on[hand] = true;
   }
   debug_trigger[hand] = RNA_float_get(op->ptr, "trigger");
+  debug_pose_grip = RNA_boolean_get(op->ptr, "grip");
   const int button = RNA_int_get(op->ptr, "button");
   if (button != 0) {
     wmXrAction action{};
@@ -616,6 +626,7 @@ static void WM_OT_xr_debug_brush(wmOperatorType *ot)
   ot->idname = "WM_OT_xr_debug_brush";
   ot->exec = debug_brush_exec;
   rna::StructBuilder srna = ot->srna;
+  srna.add_bool("grip").default_value(false);
   srna.add_int("hand").default_value(1).range(0, 1);
   srna.add_float_array("loc", 3).range(-1e6f, 1e6f);
   srna.add_float_array("dir", 3).range(-1e6f, 1e6f);
@@ -671,7 +682,8 @@ static wmOperatorStatus debug_panels_exec(bContext *C, wmOperator * /*op*/)
         f,
         "%s{\"index\":%d,\"winid\":%d,\"editor\":%d,\"tool\":%d,\"popup\":%d,\"size\":[%f,%f],"
         "\"win_size\":[%d,%d],\"cursor\":[%d,%d],\"press\":\"%s\",\"press_type\":%d,\"scale\":%f,"
-        "\"ui_scale\":%f,\"tb_px\":%f,\"tb_size\":[%d,%d],\"mat\":",
+        "\"ui_scale\":%f,\"tb_px\":%f,\"tb_size\":[%d,%d],\"popup_rect\":[%d,%d,%d,%d],"
+        "\"margin\":%d,\"mat\":",
         first ? "" : ",",
         i,
         p.win->winid,
@@ -686,7 +698,12 @@ static wmOperatorStatus debug_panels_exec(bContext *C, wmOperator * /*op*/)
         p.scale,
         p.win->runtime->xr_ui_scale,
         p.toolbar.px_size,
-        UNPACK2(p.toolbar.size_px));
+        UNPACK2(p.toolbar.size_px),
+        p.popup_rect.xmin,
+        p.popup_rect.xmax,
+        p.popup_rect.ymin,
+        p.popup_rect.ymax,
+        p.win->runtime->xr_popup_margin);
     first = false;
     mat(p.mat_base);
     fprintf(f, ",\"tb_mat\":");
@@ -703,7 +720,50 @@ static wmOperatorStatus debug_panels_exec(bContext *C, wmOperator * /*op*/)
     }
     fprintf(f, "}}");
   }
-  fprintf(f, "]}");
+  auto surface = [&](const char *name, const wmXrUiSurface &surf) {
+    fprintf(f,
+            "\"%s\":{\"visible\":%d,\"px\":%f,\"size\":[%d,%d],\"mat\":",
+            name,
+            surf.is_visible,
+            surf.px_size,
+            UNPACK2(surf.size_px));
+    mat(surf.mat_base);
+    fprintf(f, ",\"buttons\":[");
+    for (int b = 0; b < surf.buttons_len; b++) {
+      const wmXrUiButton &button = surf.buttons[b];
+      std::string label;
+      for (const char *c = button.label; *c; c++) {
+        if (ELEM(*c, '"', '\\')) {
+          label += '\\';
+        }
+        label += *c;
+      }
+      fprintf(f,
+              "%s[\"%s\",%d,%d,%d]",
+              b ? "," : "",
+              label.c_str(),
+              int(button.flag),
+              (button.rect.xmin + button.rect.xmax) / 2,
+              (button.rect.ymin + button.rect.ymax) / 2);
+    }
+    fprintf(f, "]}");
+  };
+  fprintf(f, "],");
+  surface("message", ui.message);
+  fprintf(f, ",");
+  surface("keys", ui.keyboard);
+  fprintf(f, ",");
+  surface("hints_right", ui.hints[1]);
+  const wmXrToolWindowState &tw = state.tool_window;
+  fprintf(f,
+          ",\"box\":%d,\"box_dim\":[%f,%f,%f],\"box_loc\":[%f,%f,%f],\"eyedropper\":%d,"
+          "\"eyedropper_target\":%d,\"text_edit\":%d}",
+          tw.drag_has_box,
+          UNPACK3(tw.drag_box_dimensions),
+          UNPACK3(tw.drag_box_mat[3]),
+          ui.eyedropper_win != nullptr,
+          ui.eyedropper_target ? ui.eyedropper_target->winid : -1,
+          tw.is_text_edit);
   fclose(f);
   return OPERATOR_FINISHED;
 }

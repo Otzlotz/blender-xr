@@ -196,7 +196,7 @@ void ImagePaintStroke::done(const bool is_cancel, const bool /*stroke_started*/)
 
   toolsettings->imapaint.flag &= ~IMAGEPAINT_DRAWING;
 
-  if (brush->image_brush_type == IMAGE_PAINT_BRUSH_TYPE_FILL) {
+  if (brush->image_brush_type == IMAGE_PAINT_BRUSH_TYPE_FILL && this->is_context_unchanged()) {
     if (brush->flag & BRUSH_USE_GRADIENT) {
       paint_2d_gradient_fill(evil_C,
                              brush,
@@ -376,7 +376,8 @@ void TexturePaintStroke::done(const bool is_cancel, const bool /*stroke_started*
 
   toolsettings->imapaint.flag &= ~IMAGEPAINT_DRAWING;
 
-  if (brush->image_brush_type == IMAGE_PAINT_BRUSH_TYPE_FILL) {
+  /* The object may be gone when the context changed. */
+  if (brush->image_brush_type == IMAGE_PAINT_BRUSH_TYPE_FILL && this->is_context_unchanged()) {
     paint_proj_stroke(evil_C,
                       stroke_handle_,
                       gradient_data.start_mouse,
@@ -792,14 +793,17 @@ bool ExperimentalTexturePaintStroke::test_cancel()
 }
 void ExperimentalTexturePaintStroke::done(bool is_cancel, bool stroke_started)
 {
-  Object &ob = *this->object;
-  SculptSession &ss = *ob.runtime->sculpt_session;
+  if (this->brush) {
+    paint_brush_exit_tex(this->brush);
+  }
 
-  paint_brush_exit_tex(this->brush);
-
-  if (!ss.cache) {
+  /* Null when the mode was left during the stroke. */
+  SculptSession *session = this->sculpt_session_get();
+  if (!session || !session->cache) {
     return;
   }
+  Object &ob = *this->object;
+  SculptSession &ss = *session;
 
   if (this->vc.rv3d) {
     this->vc.rv3d->runtime->tags &= ~bke::RV3D_TAG_PAINTING;
@@ -840,23 +844,6 @@ static PaintStroke *create_paint_stroke(bContext *C, wmOperator *op, const wmEve
     return MEM_new<TexturePaintStroke>(__func__, C, op, event);
   }
   return MEM_new<ImagePaintStroke>(__func__, C, op, event);
-}
-
-static PaintStroke *get_paint_stroke(bContext *C, wmOperator *op)
-{
-  if (CTX_wm_region_view3d(C)) {
-    auto switch_mode = RNA_enum_get<BrushSwitchMode>(op->ptr, "brush_toggle");
-
-    const Paint &paint = *BKE_paint_get_active_from_context(C);
-    const Brush &brush = *BKE_paint_brush_for_read(&paint);
-    if (USER_EXPERIMENTAL_TEST(&U, use_3d_texture_paint) &&
-        bke::brush::implements_3d_texture_paint(brush) && switch_mode == BrushSwitchMode::None)
-    {
-      return static_cast<ExperimentalTexturePaintStroke *>(op->customdata);
-    }
-    return static_cast<TexturePaintStroke *>(op->customdata);
-  }
-  return static_cast<ImagePaintStroke *>(op->customdata);
 }
 
 static bool should_check_before_stroke_creation(bContext *C, wmOperator *op)
@@ -907,12 +894,15 @@ static wmOperatorStatus paint_invoke(bContext *C, wmOperator *op, const wmEvent 
   OPERATOR_RETVAL_CHECK(retval);
 
   if (retval == OPERATOR_FINISHED) {
-    stroke = get_paint_stroke(C, op);
+    stroke = static_cast<PaintStroke *>(op->customdata);
     if (stroke) {
       stroke->finish(C);
       MEM_delete(stroke);
     }
     return OPERATOR_FINISHED;
+  }
+  if (retval == OPERATOR_CANCELLED) {
+    return OPERATOR_CANCELLED;
   }
   /* add modal handler */
   WM_event_add_modal_handler(C, op);
@@ -942,10 +932,11 @@ static wmOperatorStatus paint_exec(bContext *C, wmOperator *op)
 
 static wmOperatorStatus paint_modal(bContext *C, wmOperator *op, const wmEvent *event)
 {
-  PaintStroke *stroke = get_paint_stroke(C, op);
+  PaintStroke *stroke = static_cast<PaintStroke *>(op->customdata);
   const wmOperatorStatus retval = stroke->modal(C, op, event);
 
-  if (ELEM(retval, OPERATOR_FINISHED, OPERATOR_CANCELLED)) {
+  /* #paint_cancel already freed the stroke. */
+  if (ELEM(retval, OPERATOR_FINISHED, OPERATOR_CANCELLED) && op->customdata) {
     MEM_delete(stroke);
     op->customdata = nullptr;
   }
@@ -955,7 +946,7 @@ static wmOperatorStatus paint_modal(bContext *C, wmOperator *op, const wmEvent *
 
 static void paint_cancel(bContext *C, wmOperator *op)
 {
-  PaintStroke *stroke = get_paint_stroke(C, op);
+  PaintStroke *stroke = static_cast<PaintStroke *>(op->customdata);
   UndoStack *ustack = CTX_wm_manager(C)->runtime->undo_stack;
   if (ustack->step_init) {
     /* If the user cancels a stroke when none actually started, there is nothing to undo from. */
@@ -963,6 +954,8 @@ static void paint_cancel(bContext *C, wmOperator *op)
   }
 
   stroke->cancel(C);
+  MEM_delete(stroke);
+  op->customdata = nullptr;
 }
 }  // namespace ed::sculpt_paint::image::ops::paint
 

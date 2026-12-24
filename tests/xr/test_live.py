@@ -147,16 +147,18 @@ def t_plane():
     cube(mode='EDGE')
     hand(tool=PLANE)
     expect_counts("plane_live_nothing_yet", (8, 12, 6))
-    hand((0, 0, 0.03))
+    hand((0, 0, 0.008))
+    expect_counts("plane_threshold", (8, 12, 6))
+    hand((0, 0, 0.04))
     expect_counts("plane_live_bevel", (10, 15, 7))
-    stick_tap(0, 1, (0, 0, 0.03))
+    stick_tap(0, 1, (0, 0, 0.04))
     expect_counts("plane_live_segments", (12, 18, 8))
     hand((0, 0, 0))
     expect_counts("plane_live_back", (8, 12, 6))
     hand((0, 0, 5.0))
     step(lambda: check("plane_clamped", max(abs(c) for v in coords() for c in v) < 0.1001))
-    hand((0, 0, 0.03))
-    hand((0, 0, 0.03), release=True)
+    hand((0, 0, 0.04))
+    hand((0, 0, 0.04), release=True)
     expect_counts("plane_result", (12, 18, 8))
     step(undo, 0.6)
     expect_counts("plane_undo", (8, 12, 6))
@@ -166,7 +168,7 @@ def t_plane():
 def t_stamp():
     cube()
     hand(tool=STAMP)
-    hand((0, 0, 0.03))
+    hand((0, 0, 0.04))
 
     def flat():
         inner = selected()
@@ -176,7 +178,7 @@ def t_stamp():
     step(flat)
     hand((0, 0, 1.0))
     step(lambda: check("stamp_limited", all(abs(v.z) < 0.01 for v in selected())))
-    hand((0, 0, 0.03), release=True)
+    hand((0, 0, 0.04), release=True)
     expect_counts("stamp_result", (12, 20, 10))
 
 

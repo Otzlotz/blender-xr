@@ -5,14 +5,14 @@
 """Runtime test of the editors in VR: windows menu, panning, scrolling, drag and drop between
 windows and into the scene, double clicks, toolbar, file menu, layouts, loading files.
 
-PART=open|pan|drag|cross|text|menu|layout|load|end (several with comma), see README.md.
+PART=open|pan|drag|cross|text|popup|report|textedit|eyedrop|menu|layout|load|end (several with comma), see README.md.
 """
 import json
 import os
 import re
 import time
 import bpy
-from mathutils import Matrix, Vector
+from mathutils import Matrix, Quaternion, Vector
 
 STATE = os.environ["XR_STATE_DIR"]
 PARTS = os.environ.get("PART", "open").split(",")
@@ -99,6 +99,23 @@ def aim_button(p, label, button=0):
 
 def button(b):
     bpy.ops.wm.xr_debug_brush(hand=1, trigger=1.0 if b == 1 else 0.0, button=b)
+
+
+def shot(name):
+    """The mirrored view of the headset, to look at."""
+    if os.environ.get("SHOT"):
+        # In the background: the compositor needs new frames.
+        os.system("(w=$(xdotool search --name Monado | head -1); xdotool windowsize $w 1280 720; xdotool windowraise $w; sleep 1.5; "
+                  "import -window root %s/%s.png; xdotool windowlower $w) &" % (STATE, name))
+
+
+def aim_view():
+    """Hand in front of the eyes, pointing forward."""
+    xr = bpy.context.window_manager.xr_session_state
+    rot = Quaternion(xr.viewer_pose_rotation)
+    fwd = rot @ Vector((0, 0, -1))
+    loc = Vector(xr.viewer_pose_location) + fwd * 0.5
+    bpy.ops.wm.xr_debug_brush(hand=1, loc=loc, dir=fwd)
 
 
 def step(fn, wait=0.6):
@@ -324,6 +341,16 @@ if "drag" in PARTS:
     step(lambda: button(1), 0.8)
     step(lambda: aim(panel(A), tile()[0] + 90, tile()[1] - 70), 1.2)
     step(lambda: aim_at(Vector((0.1, 0.05, 0.2)), Vector((0, 0, 1)), dist=1.0), 3.0)
+    if os.environ.get("SHOT"):
+        step(lambda: shot("drag"), 3.0)
+
+    def f():
+        st = state()
+        lines = [b[0] for b in st["message"]["buttons"]]
+        check("bounding box while dragging", st["box"] == 1 and
+              (Vector(st["box_loc"]) - Vector((0.1, 0.05, 0.2))).length < 0.03, (st["box_dim"], st["box_loc"]))
+        check("message names the dragged object", st["message"]["visible"] and "VRObj" in lines, lines)
+    step(f)
     step(lambda: button(-1), 2.0)
 
     def f():
@@ -349,6 +376,203 @@ if "cross" in PARTS:
         check("node group dropped into the node editor", 'GROUP' in types and not st["drag"], types)
         check("no button is stuck", all(not p["press"] for p in st["panels"]))
     step(f)
+
+if "popup" in PARTS:
+    menu(MENU_EDITOR + S, 2.5)
+    # Context menu near the bottom left corner: it extends below the window.
+    step(lambda: aim(panel(S), 330, 60), 1.0)
+    step(lambda: button(2))
+    step(lambda: button(-2), 1.5)
+
+    def f():
+        p = panel(S)
+        x0, x1, y0, y1 = p["popup_rect"]
+        check("menu extends past the border", p["popup"] and y0 < -20, (p["popup_rect"], p["win_size"], p["margin"]))
+        CTX["popup"] = p["popup_rect"]
+        aim(p, x0 + 120, y0 + 45 * p["ui_scale"])
+        log("aim", x0 + 120, y0 + 45 * p["ui_scale"])
+        shot("popup")
+    step(f, 1.5)
+
+
+    def f():
+        p = panel(S)
+        check("ray hits the menu below the window", p["cursor"][1] < 0 and p["popup"], p["cursor"])
+        shot("popup")
+    step(f, 0.5)
+    step(lambda: aim(panel(S), panel(S)["win_size"][0] * 0.6, panel(S)["win_size"][1] * 0.8), 1.5)
+    step(lambda: button(1))
+    step(lambda: button(-1), 1.5)
+    step(lambda: check("click beside closes the menu", not panel(S)["popup"], panel(S)["popup_rect"]))
+
+if "report" in PARTS:
+    class VR_OT_report(bpy.types.Operator):
+        bl_idname = "wm.vr_test_report"
+        bl_label = "Report"
+
+        def execute(self, context):
+            self.report({'ERROR_INVALID_INPUT' if CTX.get("err") else 'WARNING'}, "Something went wrong with the \"Cube\"")
+            return {'CANCELLED'}
+
+    def f():
+        bpy.utils.register_class(VR_OT_report)
+        km = bpy.context.window_manager.keyconfigs.addon.keymaps.new(name="3D View", space_type='VIEW_3D')
+        km.keymap_items.new("wm.vr_test_report", 'F18', 'PRESS')
+        aim_view()
+    step(f, 1.0)
+    step(lambda: bpy.ops.wm.xr_debug_gesture(key=317), 2.0)
+
+    def f():
+        m = state()["message"]
+        check("report is shown in VR", m["visible"] and m["buttons"] and "went wrong" in m["buttons"][0][0], m["buttons"])
+        shot("report")
+    step(f, 8.0)
+    step(lambda: check("report disappears", not state()["message"]["visible"], state()["message"]["buttons"]))
+    # Values of a running tool: G.
+    step(lambda: bpy.ops.wm.xr_debug_gesture(key=ord("g")), 2.0)
+
+    def f():
+        m = state()["message"]
+        check("values and keys of a running tool", m["visible"] and any("D" in b[0] for b in m["buttons"]), m["buttons"])
+        shot("transform")
+        bpy.ops.wm.xr_debug_gesture(key=218)
+    step(f, 1.5)
+    step(lambda: check("message ends with the tool", not state()["message"]["visible"] and not state()["tw_busy"]))
+
+if "textedit" in PARTS:
+    def f():
+        bpy.data.objects["Cube"].hide_set(True)
+        cu = bpy.data.curves.new("Text", 'FONT')
+        cu.body = ""
+        ob = bpy.data.objects.new("Text", cu)
+        bpy.context.scene.collection.objects.link(ob)
+        bpy.context.view_layer.objects.active = ob
+        ob.select_set(True)
+        in_window(lambda: bpy.ops.object.mode_set(mode='EDIT'))()
+        aim_at(Vector((0, 0, 0)), Vector((0, 0, 1)), dist=1.0)
+    step(f, 5.0)
+
+    def f():
+        st = state()
+        tool = [p for p in st["panels"] if p["tool"]]
+        check("keyboard for the text object", st["text_edit"] and st["keyboard"] and bool(tool), (st["text_edit"], st["keyboard"], len(tool)))
+        shot("text")
+    step(f)
+
+    def key(label):
+        def f():
+            k = state()["keys"]
+            m = mat(k["mat"])
+            b = next(b for b in k["buttons"] if b[0] == label)
+            co = Vector(((b[2] - k["size"][0] / 2) * k["px"], (b[3] - k["size"][1] / 2) * k["px"], 0))
+            aim_at(m @ co, m.to_3x3().col[2].normalized())
+        step(f, 0.8)
+        step(lambda: button(1))
+        step(lambda: button(-1), 0.6)
+    for k in ("h", "i", "Space", "v", "r"):
+        key(k)
+
+    def f():
+        in_window(lambda: bpy.ops.object.mode_set(mode='OBJECT'))()
+        body = bpy.data.objects["Text"].data.body
+        check("typed into the text object", body == "hi vr", repr(body))
+        shot("text2")
+    step(f, 4.0)
+
+    def f():
+        st = state()
+        check("keyboard and window leave with the edit mode", not st["keyboard"] and not [p for p in st["panels"] if p["tool"]],
+              (st["keyboard"], len(st["panels"])))
+    step(f)
+
+if "eyedrop" in PARTS:
+    class VR_PT_target(bpy.types.Panel):
+        bl_space_type = 'PROPERTIES'
+        bl_region_type = 'WINDOW'
+        bl_context = "scene"
+        bl_label = "Target"
+        bl_options = {'HIDE_HEADER'}
+
+        def draw(self, context):
+            col = self.layout.column()
+            col.scale_y = 6
+            col.prop(context.scene, "vr_target", text="")
+            col.prop(context.scene, "vr_color", text="")
+
+    def f():
+        for c in list(bpy.types.Panel.__subclasses__()):
+            if getattr(c, "bl_space_type", "") == 'PROPERTIES' and getattr(c, "bl_context", "") == "scene":
+                try:
+                    bpy.utils.unregister_class(c)
+                except RuntimeError:
+                    pass
+        bpy.types.Scene.vr_target = bpy.props.PointerProperty(type=bpy.types.Object)
+        bpy.types.Scene.vr_color = bpy.props.FloatVectorProperty(subtype='COLOR', size=3)
+        bpy.utils.register_class(VR_PT_target)
+        ob = bpy.data.objects.new("Other", bpy.data.meshes["Cube"])
+        bpy.context.scene.collection.objects.link(ob)
+        ob.dimensions = (0.3, 0.3, 0.3)
+        ob.location = (0.8, 0, 0)
+    step(f)
+    menu(MENU_EDITOR + P, 2.0)
+
+    def f():
+        area_of(P)[1].spaces.active.context = 'SCENE'
+        area_of(P)[1].tag_redraw()
+    step(f, 2.0)
+
+    def icon():
+        r = region_of(area_of(P)[1])
+        u = 20 * panel(P)["ui_scale"]
+        return r.x + r.width - u * float(os.environ.get("EYE_X", 1.6)), r.y + r.height - u * 3.5
+
+    def start():
+        step(lambda: aim(panel(P), *icon()), 1.5)
+        step(lambda: (shot("eye"), button(1)))
+        step(lambda: button(-1), 1.0)
+        step(lambda: check("eyedropper runs", state()["eyedropper"] == 1, icon()))
+    start()
+    step(lambda: aim_at(Vector((0.8, 0, 0.15)), Vector((0, 0, 1)), dist=1.0), 4.0)
+
+    def f():
+        st = state()
+        lines = [b[0] for b in st["message"]["buttons"]]
+        check("eyedropper points into the scene", st["eyedropper_target"] != -1 and st["tw_ready"], (st["eyedropper_target"], st["tw_drag"]))
+        check("eyedropper says what it would pick", st["message"]["visible"] and any("Other" in l for l in lines), lines)
+        shot("eye_scene")
+    step(f)
+    step(lambda: button(1))
+    step(lambda: button(-1), 1.5)
+
+    def f():
+        st = state()
+        check("eyedropper picks the object", bpy.context.scene.vr_target == bpy.data.objects["Other"], bpy.context.scene.vr_target)
+        check("idle after the eyedropper", not st["eyedropper"] and not st["tw_drag"] and not st["tw_busy"] and not st["message"]["visible"],
+              (st["eyedropper"], st["tw_drag"], st["tw_busy"]))
+        bpy.context.scene.vr_target = None
+    step(f, 1.0)
+    start()
+    step(lambda: aim_at(Vector((0.8, 0, 0.15)), Vector((0, 0, 1)), dist=1.0), 3.0)
+    step(lambda: button(2))
+    step(lambda: button(-2), 1.5)
+
+    def f():
+        st = state()
+        check("B/Y cancels the eyedropper", bpy.context.scene.vr_target is None and not st["eyedropper"] and not st["tw_busy"],
+              (bpy.context.scene.vr_target, st["eyedropper"]))
+    step(f)
+    # From the outliner.
+    menu(MENU_EDITOR + O, 2.0)
+    start()
+
+    def f():
+        r = region_of(area_of(O)[1])
+        unit = 20 * panel(O)["ui_scale"]
+        aim(panel(O), r.x + unit * 4.5, r.y + r.height - unit * 2.5)
+    step(f, 2.0)
+    step(lambda: button(1))
+    step(lambda: button(-1), 1.5)
+    step(lambda: check("eyedropper picks in another window", bpy.context.scene.vr_target == bpy.data.objects["Cube"], bpy.context.scene.vr_target))
 
 if "menu" in PARTS:
     menu(ID["XR_UI_MENU_ITEM_FILE_MENU"], 4.0)

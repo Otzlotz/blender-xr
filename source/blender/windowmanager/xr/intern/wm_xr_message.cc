@@ -329,6 +329,14 @@ void wm_xr_message_update(const wmWindowManager *wm, wmXrSessionState *state)
                  float(ui.radial.size_px[1]) * ui.radial.px_size * 0.5f + message_gap +
                      half_height);
   }
+  else if (const wmXrUiSurface &hints = ui.hints[wm_xr_direct_hand_index(hand->subaction_path)];
+           hints.is_visible)
+  {
+    copy_m4_m4(surface.mat_base, hints.mat_base);
+    madd_v3_v3fl(surface.mat_base[3],
+                 surface.mat_base[1],
+                 float(hints.size_px[1]) * hints.px_size * 0.5f + message_gap + half_height);
+  }
   else {
     float location[3];
     copy_v3_v3(location, hand->aim_mat_base[3]);

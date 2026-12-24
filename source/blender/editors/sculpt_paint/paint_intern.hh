@@ -223,6 +223,12 @@ struct PaintStroke : NonCopyable, NonMovable {
    */
   void finish(bContext *C);
 
+  /**
+   * False when the active object or the mode was changed during the stroke, for example by a
+   * script. The object of the stroke may be deleted then.
+   */
+  bool is_context_unchanged() const;
+
   /* TODO: The following accessors should all be parameters passed into various callbacks */
   bool stroke_flipped() const
   {
@@ -241,6 +247,12 @@ struct PaintStroke : NonCopyable, NonMovable {
 
  protected:
   PaintStroke(bContext *C, wmOperator *op, const wmEvent *event, PaintMode mode);
+
+  /**
+   * The session of the object, null when the object was deleted or left the paint mode during the
+   * stroke.
+   */
+  SculptSession *sculpt_session_get() const;
 
   /**
    * Callback function to retrieve the object space coordinates based on screen space coordinates.

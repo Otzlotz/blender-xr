@@ -3360,7 +3360,6 @@ void wm_xr_ui_panel_actions_update(const wmWindowManager *wm, wmXrSessionState *
   }
   wm_xr_ui_panel_drag_update(wm, state);
   wm_xr_ui_panel_eyedropper_update(wm, state);
-  wm_xr_message_update(wm, state);
   if (ui.context_hold_path[0]) {
     /* Without its controller there is no release, Shift would stay on. */
     const wmXrController *controller = wm_xr_ui_panel_controller_find(state, ui.context_hold_path);
@@ -3369,6 +3368,8 @@ void wm_xr_ui_panel_actions_update(const wmWindowManager *wm, wmXrSessionState *
     }
   }
   wm_xr_hints_update(wm, state);
+  /* After the hints, the message is shown above them. */
+  wm_xr_message_update(wm, state);
 
   /* Hover highlight of VR-only buttons (only changes tag the surface for redraw). */
   auto surface_hover_update = [&](wmXrUiSurface &surface) {

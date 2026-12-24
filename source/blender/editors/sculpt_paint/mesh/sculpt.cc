@@ -5616,15 +5616,20 @@ static void brush_exit_tex(Sculpt &sd)
 
 void SculptPaintStroke::done(bool is_cancel, bool stroke_started)
 {
-  Object &ob = *this->object;
-  SculptSession &ss = *ob.runtime->sculpt_session;
   Sculpt &sd = *this->sculpt_;
 
-  /* Finished. */
-  if (!ss.cache) {
+  if (is_cancel && stroke_started) {
+    undo::push_cancel();
+  }
+
+  /* Finished, or the mode was left during the stroke. */
+  SculptSession *session = this->sculpt_session_get();
+  if (!session || !session->cache) {
     brush_exit_tex(sd);
     return;
   }
+  Object &ob = *this->object;
+  SculptSession &ss = *session;
   Brush *brush = BKE_paint_brush(&sd.paint);
 
   stroke_modifiers_check(*this->depsgraph, ob, brush);
@@ -5787,18 +5792,26 @@ static wmOperatorStatus sculpt_brush_stroke_exec(bContext *C, wmOperator *op)
 
 static void sculpt_brush_stroke_cancel(bContext *C, wmOperator *op)
 {
-  const Depsgraph &depsgraph = *CTX_data_depsgraph_pointer(C);
-  Object &ob = *CTX_data_active_object(C);
-  Sculpt &sd = *CTX_data_tool_settings(C)->sculpt;
-  const Brush &brush = *BKE_paint_brush_for_read(&sd.paint);
-
   SculptPaintStroke *stroke = static_cast<SculptPaintStroke *>(op->customdata);
+  if (!stroke) {
+    return;
+  }
 
-  BLI_assert(!dyntopo::stroke_is_dyntopo(ob, brush));
-  UNUSED_VARS_NDEBUG(brush);
+  /* There is nothing to restore when the mode was left during the stroke. */
+  if (stroke->is_context_unchanged()) {
+    const Depsgraph &depsgraph = *CTX_data_depsgraph_pointer(C);
+    Object &ob = *CTX_data_active_object(C);
+    Sculpt &sd = *CTX_data_tool_settings(C)->sculpt;
+    const Brush &brush = *BKE_paint_brush_for_read(&sd.paint);
 
-  undo::restore_from_undo_step(depsgraph, sd, ob);
+    BLI_assert(!dyntopo::stroke_is_dyntopo(ob, brush));
+    UNUSED_VARS_NDEBUG(brush);
+
+    undo::restore_from_undo_step(depsgraph, sd, ob);
+  }
   stroke->cancel(C);
+  MEM_delete(stroke);
+  op->customdata = nullptr;
 }
 
 static wmOperatorStatus brush_stroke_modal(bContext *C, wmOperator *op, const wmEvent *event)
@@ -5806,7 +5819,8 @@ static wmOperatorStatus brush_stroke_modal(bContext *C, wmOperator *op, const wm
   SculptPaintStroke *stroke = static_cast<SculptPaintStroke *>(op->customdata);
   const wmOperatorStatus retval = stroke->modal(C, op, event);
 
-  if (ELEM(retval, OPERATOR_FINISHED, OPERATOR_CANCELLED)) {
+  /* #sculpt_brush_stroke_cancel already freed the stroke. */
+  if (ELEM(retval, OPERATOR_FINISHED, OPERATOR_CANCELLED) && op->customdata) {
     MEM_delete(stroke);
     op->customdata = nullptr;
   }
