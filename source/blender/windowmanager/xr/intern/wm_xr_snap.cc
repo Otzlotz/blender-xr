@@ -20,11 +20,13 @@
  */
 
 #include <algorithm>
+#include <array>
 #include <memory>
 #include <optional>
 
 #include "BLI_array.hh"
 #include "BLI_bounds.hh"
+#include "BLI_implicit_sharing_ptr.hh"
 #include "BLI_index_mask.hh"
 #include "BLI_listbase.hh"
 #include "BLI_map.hh"
@@ -35,6 +37,7 @@
 #include "BLI_set.hh"
 #include "BLI_vector.hh"
 
+#include "BKE_attribute.hh"
 #include "BKE_bvh.hh"
 #include "BKE_context.hh"
 #include "BKE_duplilist.hh"
@@ -80,8 +83,13 @@ static constexpr eSnapMode snap_mode_faces = SCE_SNAP_TO_FACE | SCE_SNAP_INDIVID
 
 /** Centers of edges or faces: they are not cached on the mesh. */
 struct XrSnapCenters {
-  /** The mesh the centers were computed for (it changes when the object is evaluated again). */
-  const Mesh *mesh = nullptr;
+  /**
+   * The mesh data the centers were computed for, it changes when the object is evaluated again.
+   * Not the address of the mesh, another one can get the same after this one was freed. Being a
+   * user of the data makes sure that this doesn't happen here.
+   */
+  std::array<ImplicitSharingPtr<>, 3> mesh_data;
+  bool is_valid = false;
   Array<float3> positions;
   bke::bvh::Tree tree;
 };
@@ -265,14 +273,34 @@ void wm_xr_snap_targets_free(wmXrSnapTargets *targets)
   MEM_delete(targets);
 }
 
+/** The data the edge or face centers depend on. */
+static std::array<ImplicitSharingPtr<>, 3> wm_xr_snap_mesh_data_get(const Mesh &mesh,
+                                                                    const bool use_faces)
+{
+  auto user_add = [](const ImplicitSharingInfo *sharing_info) {
+    if (sharing_info) {
+      sharing_info->add_user();
+    }
+    return ImplicitSharingPtr<>(sharing_info);
+  };
+  const bke::AttributeAccessor attributes = mesh.attributes();
+  return {user_add(attributes.lookup("position").sharing_info),
+          user_add(attributes.lookup(use_faces ? ".corner_vert" : ".edge_verts").sharing_info),
+          user_add(use_faces ? mesh.runtime->face_offsets_sharing_info : nullptr)};
+}
+
 /** Tree of the edge or face centers of \a mesh, null if there are none. */
 static const bke::bvh::Tree *wm_xr_snap_centers_ensure(XrSnapObject &target,
                                                        const Mesh &mesh,
                                                        const bool use_faces)
 {
   XrSnapCenters &centers = use_faces ? target.face_centers : target.edge_centers;
-  if (centers.mesh != &mesh) {
-    centers.mesh = &mesh;
+  std::array<ImplicitSharingPtr<>, 3> mesh_data = wm_xr_snap_mesh_data_get(mesh, use_faces);
+  /* Without sharing info it is not known if the data is the same. */
+  const bool is_known = mesh_data[0] && mesh_data[1] && (mesh_data[2] || !use_faces);
+  if (!centers.is_valid || !is_known || centers.mesh_data != mesh_data) {
+    centers.mesh_data = std::move(mesh_data);
+    centers.is_valid = true;
     const Span<float3> positions = mesh.vert_positions();
     if (use_faces) {
       const OffsetIndices<int> faces = mesh.faces();

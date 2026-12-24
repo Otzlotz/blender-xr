@@ -18,9 +18,12 @@
 #include "BLI_span.hh"
 #include "BLI_vector.hh"
 
+#include "BKE_curves.hh"
+
 namespace blender {
 
 struct bContext;
+struct CurveEditBackup;
 struct Object;
 struct Scene;
 struct XrPointsBackup;
@@ -125,9 +128,31 @@ class XrPointsDeform {
 enum class XrPointsOperator { Extrude, Duplicate, Delete };
 /** Runs it with its own undo step. \return True if the operator ran. */
 bool wm_xr_points_operator_call(bContext *C, const Object &obedit, XrPointsOperator type);
-/** Extrude the selection without an undo step, the caller adds it when the points are moved. */
-bool wm_xr_points_extrude(bContext *C);
-/** Remove what #wm_xr_points_extrude added, while it is still selected and not moved. */
-void wm_xr_points_extrude_cancel(bContext *C);
+
+/** Extrudes the selection of all objects in edit mode, and can take it back. */
+class XrPointsExtrude {
+ private:
+  /** An object before it was extruded. */
+  struct Item {
+    Object *obedit;
+    /** Hair curves and Grease Pencil drawings, shares the data. */
+    Vector<bke::CurvesGeometry> curves;
+    /** Legacy curves and surfaces. */
+    CurveEditBackup *curve_backup = nullptr;
+  };
+  Vector<Item> items_;
+
+ public:
+  XrPointsExtrude() = default;
+  XrPointsExtrude(const XrPointsExtrude &) = delete;
+  XrPointsExtrude &operator=(const XrPointsExtrude &) = delete;
+  ~XrPointsExtrude();
+
+  void clear();
+  /** Extrude without an undo step, the caller adds it when the points are moved. */
+  bool run(bContext *C);
+  /** Go back to the state before #run. Armatures: the new bones must not be moved anymore. */
+  void cancel(bContext *C);
+};
 
 }  // namespace blender

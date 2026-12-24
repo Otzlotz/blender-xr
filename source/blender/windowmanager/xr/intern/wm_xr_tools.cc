@@ -30,8 +30,10 @@
  * - Thumbstick: fly and turn, a click opens the menus.
  */
 
+#include <algorithm>
 #include <memory>
 #include <optional>
+#include <string>
 
 #include "BLI_array.hh"
 #include "BLI_bounds.hh"
@@ -51,13 +53,17 @@
 #include "BLI_task.hh"
 #include "BLI_vector.hh"
 
+#include "ANIM_action.hh"
+#include "ANIM_animdata.hh"
 #include "ANIM_armature.hh"
 #include "ANIM_keyframing.hh"
 #include "ANIM_rna.hh"
 
+#include "BKE_anim_data.hh"
 #include "BKE_armature.hh"
 #include "BKE_context.hh"
 #include "BKE_editmesh.hh"
+#include "BKE_fcurve.hh"
 #include "BKE_global.hh"
 #include "BKE_layer.hh"
 #include "BKE_lib_id.hh"
@@ -69,9 +75,11 @@
 #include "BKE_wm_runtime.hh"
 
 #include "DEG_depsgraph.hh"
+#include "DEG_depsgraph_build.hh"
 #include "DEG_depsgraph_query.hh"
 
 #include "DNA_action_types.h"
+#include "DNA_anim_types.h"
 #include "DNA_armature_types.h"
 #include "DNA_mesh_types.h"
 #include "DNA_object_types.h"
@@ -411,6 +419,19 @@ struct XrTransformNeighbor {
   float factor = 0.0f;
 };
 
+/** The keyframes of an object before the movement was recorded. */
+struct XrRecordBackup {
+  Object *ob;
+  /** It had an action. */
+  bool has_action;
+  struct Curve {
+    std::string rna_path;
+    int array_index;
+    Vector<BezTriple> keys;
+  };
+  Vector<Curve> curves;
+};
+
 struct XrTransformData {
   char user_path[64];
   /** Moving, false as long as it can still be a tap. */
@@ -421,6 +442,8 @@ struct XrTransformData {
   bool was_selected = false;
   /** Frame that was keyed last while recording the movement during playback. */
   std::optional<int> recorded_frame;
+  /** To take the recorded keyframes back, empty if nothing was recorded. */
+  Vector<XrRecordBackup> record_backup;
   /** Undo step at the start, to notice when something else changed the scene. */
   const void *undo_step = nullptr;
   /** Controller pose of the press. */
@@ -457,6 +480,7 @@ struct XrTransformData {
   float3 selected_normal;
   /** The puller extruded the selection for this grab. */
   bool is_extruded = false;
+  XrPointsExtrude extrude;
 
   /** Proportional editing (edit and object mode). */
   bool use_proportional = false;
@@ -1360,13 +1384,91 @@ static void wm_xr_transform_restore_object_neighbors(bContext *C, const XrTransf
   }
 }
 
+/** Remember the keyframes of everything that moves, before they are changed by recording. */
+static void wm_xr_transform_record_backup_create(XrTransformData *data)
+{
+  auto add = [&](Object *ob) {
+    for (const XrRecordBackup &backup : data->record_backup) {
+      if (backup.ob == ob) {
+        return;
+      }
+    }
+    const AnimData *adt = BKE_animdata_from_id(&ob->id);
+    XrRecordBackup backup{ob, adt && adt->action};
+    for (const FCurve *fcu : animrig::fcurves_for_assigned_action(adt)) {
+      if (fcu->fpt) {
+        /* Baked samples, they can't be keyed. */
+        continue;
+      }
+      backup.curves.append({fcu->rna_path(),
+                            fcu->array_index,
+                            Vector<BezTriple>(Span<BezTriple>(fcu->bezt, fcu->totvert))});
+    }
+    data->record_backup.append(std::move(backup));
+  };
+  for (Object *ob : data->objects) {
+    add(ob);
+  }
+  for (Object *ob : data->pchan_objects) {
+    add(ob);
+  }
+  for (const XrTransformNeighbor &neighbor : data->object_neighbors) {
+    add(neighbor.ob);
+  }
+}
+
+/** Take the keyframes back that were recorded during the grab. */
+static void wm_xr_transform_record_restore(bContext *C, XrTransformData *data)
+{
+  if (data->record_backup.is_empty()) {
+    return;
+  }
+  for (const XrRecordBackup &backup : data->record_backup) {
+    AnimData *adt = BKE_animdata_from_id(&backup.ob->id);
+    if (!adt || !adt->action) {
+      continue;
+    }
+    animrig::Action &action = adt->action->wrap();
+    /* A copy, removing changes the original. */
+    const Vector<FCurve *> fcurves(animrig::fcurves_for_assigned_action(adt));
+    for (FCurve *fcu : fcurves) {
+      if (fcu->fpt) {
+        continue;
+      }
+      const XrRecordBackup::Curve *curve = nullptr;
+      for (const XrRecordBackup::Curve &iter : backup.curves) {
+        if (iter.array_index == fcu->array_index && fcu->rna_path() == iter.rna_path) {
+          curve = &iter;
+          break;
+        }
+      }
+      if (!curve) {
+        animrig::action_fcurve_remove(action, *fcu);
+        continue;
+      }
+      BKE_fcurve_bezt_resize(*fcu, curve->keys.size());
+      std::copy(curve->keys.begin(), curve->keys.end(), fcu->bezt);
+      fcu->active_keyframe_index = FCURVE_ACTIVE_KEYFRAME_NONE;
+    }
+    DEG_id_tag_update(&action.id, ID_RECALC_ANIMATION_NO_FLUSH);
+    if (!backup.has_action && !animrig::unassign_action(backup.ob->id)) {
+      BKE_report(CTX_wm_reports(C), RPT_WARNING, "Could not remove the recorded action");
+    }
+    DEG_id_tag_update(&backup.ob->id, ID_RECALC_ANIMATION);
+  }
+  data->record_backup.clear();
+  DEG_relations_tag_update(CTX_data_main(C));
+  WM_event_add_notifier(C, NC_ANIMATION | ND_KEYFRAME | NA_EDITED, nullptr);
+}
+
 /** Go back to the state before the grab. */
 static void wm_xr_transform_restore(bContext *C, XrTransformData *data)
 {
+  wm_xr_transform_record_restore(C, data);
   if (data->is_edit) {
     wm_xr_transform_restore_edit(C, data);
     if (data->is_extruded) {
-      wm_xr_points_extrude_cancel(C);
+      data->extrude.cancel(C);
     }
     return;
   }
@@ -2208,11 +2310,11 @@ static void wm_xr_transform_grab_update(bContext *C,
     }
     /* The puller extrudes curves and bones, then the new points follow the hand. */
     data->is_extruded = wm_xr_direct_drag_extrudes(C, state, data->user_path) &&
-                        wm_xr_points_extrude(C);
+                        data->extrude.run(C);
     /* From here, so that nothing jumps. */
     if (!wm_xr_transform_start(C, state, data, actiondata, -1)) {
       if (data->is_extruded) {
-        wm_xr_points_extrude_cancel(C);
+        data->extrude.cancel(C);
       }
       data->is_cancelled = true;
       return;
@@ -2232,6 +2334,9 @@ static void wm_xr_transform_grab_update(bContext *C,
   if (!data->is_edit && data->recorded_frame != scene->r.cfra &&
       ED_screen_animation_no_scrub(CTX_wm_manager(C)))
   {
+    if (data->record_backup.is_empty() && animrig::is_autokey_on(scene)) {
+      wm_xr_transform_record_backup_create(data);
+    }
     data->recorded_frame = scene->r.cfra;
     wm_xr_transform_autokey(C, data);
   }

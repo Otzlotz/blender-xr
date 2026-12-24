@@ -163,6 +163,30 @@ static void undocurve_free_data(UndoCurve *uc)
   BKE_fcurves_free(&uc->drivers);
 }
 
+struct CurveEditBackup {
+  UndoCurve data;
+};
+
+CurveEditBackup *ED_curve_edit_backup_create(Object *obedit)
+{
+  CurveEditBackup *backup = MEM_new<CurveEditBackup>(__func__);
+  undocurve_from_editcurve(&backup->data, id_cast<Curve *>(obedit->data), obedit->shapenr);
+  return backup;
+}
+
+void ED_curve_edit_backup_restore(Main *bmain, Object *obedit, CurveEditBackup *backup)
+{
+  Curve *cu = id_cast<Curve *>(obedit->data);
+  undocurve_to_editcurve(bmain, &backup->data, cu, &obedit->shapenr);
+  DEG_id_tag_update(&cu->id, ID_RECALC_GEOMETRY);
+}
+
+void ED_curve_edit_backup_free(CurveEditBackup *backup)
+{
+  undocurve_free_data(&backup->data);
+  MEM_delete(backup);
+}
+
 static Object *editcurve_object_from_context(bContext *C)
 {
   const Main *bmain = CTX_data_main(C);

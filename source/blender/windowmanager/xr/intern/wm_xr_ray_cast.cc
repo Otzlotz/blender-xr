@@ -1225,7 +1225,16 @@ void wm_xr_scene_instances_foreach(bContext *C,
   }
   wm_xr_scene_objects_ensure(C, *cache);
   for (const XrRayCastItem &item : cache->items) {
-    if (item.instancer && bounds::intersect(item.bounds, bounds)) {
+    if (!item.instancer) {
+      continue;
+    }
+    /* Not #bounds::intersect, that is never true for flat meshes. */
+    bool is_overlapping = true;
+    for (const int axis : IndexRange(3)) {
+      is_overlapping &= item.bounds.min[axis] <= bounds.max[axis] &&
+                        item.bounds.max[axis] >= bounds.min[axis];
+    }
+    if (is_overlapping) {
       fn(item.instancer, DEG_get_original(item.ob_eval), *item.mesh, item.object_to_world);
     }
   }

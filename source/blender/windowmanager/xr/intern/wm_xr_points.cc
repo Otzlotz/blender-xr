@@ -51,6 +51,7 @@
 #include "DNA_scene_types.h"
 
 #include "ED_armature.hh"
+#include "ED_curve.hh"
 #include "ED_curves.hh"
 #include "ED_grease_pencil.hh"
 #include "ED_pointcloud.hh"
@@ -1029,31 +1030,101 @@ static bool wm_xr_points_operator_call_nested(bContext *C,
   return finished;
 }
 
-bool wm_xr_points_extrude(bContext *C)
+XrPointsExtrude::~XrPointsExtrude()
 {
-  const Object *obedit = CTX_data_edit_object(C);
-  return obedit && wm_xr_points_operator_call_nested(C, *obedit, XrPointsOperator::Extrude);
+  this->clear();
 }
 
-void wm_xr_points_extrude_cancel(bContext *C)
+void XrPointsExtrude::clear()
+{
+  for (Item &item : items_) {
+    if (item.curve_backup) {
+      ED_curve_edit_backup_free(item.curve_backup);
+    }
+  }
+  items_.clear();
+}
+
+bool XrPointsExtrude::run(bContext *C)
+{
+  this->clear();
+  const Object *obact = CTX_data_edit_object(C);
+  if (!obact) {
+    return false;
+  }
+  const Scene &scene = *CTX_data_scene(C);
+  for (Object *ob : wm_xr_direct_edit_objects(C)) {
+    Item item{ob};
+    if (ELEM(ob->type, OB_CURVES_LEGACY, OB_SURF)) {
+      item.curve_backup = ED_curve_edit_backup_create(ob);
+    }
+    else if (ob->type == OB_CURVES) {
+      item.curves.append(id_cast<Curves *>(ob->data)->geometry.wrap());
+    }
+    else if (ob->type == OB_GREASE_PENCIL) {
+      wm_xr_points_foreach_drawing(
+          scene,
+          *ob,
+          [&](ed::greasepencil::MutableDrawingInfo &info, const float4x4 & /*to_object*/) {
+            item.curves.append(info.drawing.strokes());
+          });
+    }
+    items_.append(std::move(item));
+  }
+  if (!wm_xr_points_operator_call_nested(C, *obact, XrPointsOperator::Extrude)) {
+    this->clear();
+    return false;
+  }
+  return true;
+}
+
+void XrPointsExtrude::cancel(bContext *C)
 {
   const Object *obact = CTX_data_edit_object(C);
   if (!obact) {
     return;
   }
-  if (obact->type == OB_ARMATURE) {
-    /* Only the tips of the new bones are selected. */
-    for (Object *ob : wm_xr_direct_edit_objects(C)) {
-      for (EditBone &ebone : *id_cast<bArmature *>(ob->data)->edbo) {
-        if ((ebone.flag & BONE_TIPSEL) &&
-            math::distance_squared(float3(ebone.head), float3(ebone.tail)) < 1e-10f)
-        {
-          ED_armature_ebone_select_set(&ebone, true);
-        }
+  if (obact->type != OB_ARMATURE) {
+    /* Not by deleting the selection: when neighboring points are extruded together, the selected
+     * ones are the original points and the new ones stay in their place. */
+    const Scene &scene = *CTX_data_scene(C);
+    const Vector<Object *> objects = wm_xr_direct_edit_objects(C);
+    for (Item &item : items_) {
+      Object *ob = item.obedit;
+      if (!objects.contains(ob)) {
+        continue;
+      }
+      if (item.curve_backup) {
+        ED_curve_edit_backup_restore(CTX_data_main(C), ob, item.curve_backup);
+      }
+      else {
+        int i = 0;
+        wm_xr_points_foreach_curves(scene, *ob, [&](bke::CurvesGeometry &curves) {
+          if (i < item.curves.size()) {
+            curves = item.curves[i++];
+            curves.tag_topology_changed();
+          }
+        });
+        DEG_id_tag_update(static_cast<ID *>(ob->data), ID_RECALC_GEOMETRY);
+      }
+      WM_event_add_notifier(C, NC_GEOM | ND_DATA, ob->data);
+    }
+    this->clear();
+    return;
+  }
+
+  /* Only the tips of the new bones are selected. */
+  for (Object *ob : wm_xr_direct_edit_objects(C)) {
+    for (EditBone &ebone : *id_cast<bArmature *>(ob->data)->edbo) {
+      if ((ebone.flag & BONE_TIPSEL) &&
+          math::distance_squared(float3(ebone.head), float3(ebone.tail)) < 1e-10f)
+      {
+        ED_armature_ebone_select_set(&ebone, true);
       }
     }
   }
   wm_xr_points_operator_call_nested(C, *obact, XrPointsOperator::Delete);
+  this->clear();
 }
 
 /** \} */
