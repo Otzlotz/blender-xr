@@ -4023,16 +4023,23 @@ void wm_xr_ui_panel_draw(const wmXrSessionState *state)
   wm_xr_pose_scale_to_mat(
       &state->nav_pose_last_actions_sync, state->viewer_scale_last_actions_sync, nav_mat);
 
+  /* A window can be closed after the last update of the panels, which removes its panel. */
+  const wmWindowManager *wm = G_MAIN->wm.first();
+  auto panel_is_visible = [&](const wmXrUiPanel &panel) {
+    return wm_xr_ui_panel_window_is_valid(wm, panel.win) && panel.is_placed &&
+           panel.win_size[0] > 0 && !ui.panels_hidden;
+  };
+
   for (int i = 0; i < XR_UI_PANELS_MAX; i++) {
     const wmXrUiPanel &panel = ui.panels[i];
-    if (panel.win && panel.is_placed && panel.win_size[0] > 0 && !ui.panels_hidden) {
+    if (panel_is_visible(panel)) {
       wm_xr_ui_panel_draw_one(state, i, nav_mat);
     }
   }
   wm_xr_ui_surface_draw(ui.keyboard, nav_mat);
   wm_xr_ui_surface_draw(ui.info, nav_mat);
   for (const wmXrUiPanel &panel : ui.panels) {
-    if (panel.win && panel.is_placed && panel.win_size[0] > 0 && !ui.panels_hidden) {
+    if (panel_is_visible(panel)) {
       wm_xr_ui_panel_draw_popups(panel, nav_mat);
     }
   }
