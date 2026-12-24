@@ -1,0 +1,51 @@
+# Temporary: start the Windows build of run 51314840356. Removed again before merging.
+name: XR Windows smoke (temporary)
+on:
+  push:
+    branches: ["claude/project-thread-u52hc7"]
+    paths: [".github/workflows/xr-smoke-tmp.yml", "tests/xr/smoke_test.*"]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  smoke:
+    runs-on: windows-2022
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: tests/xr
+          lfs: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: blender-xr-windows-x64
+          run-id: 51314840356
+          github-token: ${{ github.token }}
+          path: artifact
+      - name: Unpack
+        shell: pwsh
+        run: |
+          & "$env:ProgramFiles\7-Zip\7z.exe" x (Get-ChildItem artifact\*.zip).FullName -obuild -y | Out-Null
+          Move-Item build\* blender
+      # This build misses them, see the change in xr-builds.yml.
+      - name: Fetch missing LFS files
+        shell: pwsh
+        run: |
+          git config lfs.url https://projects.blender.org/blender/blender.git/info/lfs
+          Get-ChildItem blender -Recurse -File | Where-Object { $_.Length -lt 200 } | ForEach-Object {
+            if ((Get-Content $_.FullName -TotalCount 1) -like "version https://git-lfs*") {
+              $new = "$($_.FullName).new"
+              cmd /c "git lfs smudge < `"$($_.FullName)`" > `"$new`""
+              Move-Item -Force $new $_.FullName
+              Write-Host $_.Name (Get-Item $_.FullName).Length
+            }
+          }
+      - name: Smoke test
+        shell: pwsh
+        run: tests\xr\smoke_test.ps1 -Blender blender\blender.exe -Output smoke
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: smoke
+          path: smoke
+          retention-days: 3
