@@ -133,6 +133,7 @@ void wm_xr_session_data_free(wmXrSessionState *state)
   state->gestures = wmXrGesturesState{};
   wm_xr_direct_free(state);
   wm_xr_scene_cache_free(state);
+  wm_xr_window_redraws_free(state);
 }
 
 static void wm_xr_session_exit_cb(void *customdata)

@@ -97,8 +97,6 @@ static constexpr float tool_window_brush_distance = 0.3f;
 static constexpr int tool_window_hold_updates = 4;
 /** Updates the panel stays after the menu it was shown for closed. */
 static constexpr int tool_window_popup_hide_updates = 20;
-/** Redraws per second of the tool view while it moves with the hand (image of its VR panel). */
-static constexpr double tool_window_redraw_rate = 30.0;
 /** Trigger value at which the press starts (action threshold), mapped to the lowest pressure. */
 static constexpr float tool_window_trigger_threshold = 0.3f;
 /** B/Y held longer than this doesn't open the context menu any more. */
@@ -299,19 +297,28 @@ static bool wm_xr_tool_window_ray_cast(bContext *C,
                                        wmXrSessionState *state,
                                        const float origin[3],
                                        const float direction[3],
+                                       const eXrLookup lookup_type,
                                        float *r_depth,
                                        float r_location[3],
                                        float r_normal[3])
 {
-  *r_depth = tool_window_default_depth * max_ff(state->viewer_scale, 1e-4f);
+  const float default_depth = tool_window_default_depth * max_ff(state->viewer_scale, 1e-4f);
   float dir[3];
   copy_v3_v3(dir, direction);
   if (normalize_v3(dir) < 1e-6f) {
+    *r_depth = default_depth;
     return false;
   }
 
   float dist;
-  if (!wm_xr_scene_ray_cast(C, state, origin, dir, false, &dist, r_location, r_normal)) {
+  bool is_pending;
+  if (!wm_xr_scene_ray_cast(
+          C, state, origin, dir, false, lookup_type, &is_pending, &dist, r_location, r_normal))
+  {
+    /* Most likely the surface is still where it was, until that is known again. */
+    if (!is_pending || *r_depth <= 0.0f) {
+      *r_depth = default_depth;
+    }
     return false;
   }
   *r_depth = dist;
@@ -660,26 +667,16 @@ static bool wm_xr_tool_window_panel_shown(const wmXrSessionState *state)
 }
 
 /**
- * Redraw the view of the tool window after it moved, so its image in VR follows the hand. Limited
- * to #tool_window_redraw_rate times a second, drawing the view costs as much as a viewport.
+ * Redraw the view of the tool window after it moved, so its image in VR follows the hand. How
+ * often it is drawn is limited, see #wm_xr_view3d_redraw_test.
  */
 static void wm_xr_tool_window_redraw_update(wmXrSessionState *state, ARegion *region)
 {
   wmXrToolWindowState &tw = state->tool_window;
-  if (!tw.redraw_pending) {
-    return;
-  }
-  if (!wm_xr_tool_window_panel_shown(state)) {
-    tw.redraw_pending = false;
-    return;
-  }
-  const double now = BLI_time_now_seconds();
-  if (now - tw.redraw_time < 1.0 / tool_window_redraw_rate) {
-    return;
+  if (tw.redraw_pending && wm_xr_tool_window_panel_shown(state)) {
+    ED_region_tag_redraw_no_rebuild(region);
   }
   tw.redraw_pending = false;
-  tw.redraw_time = now;
-  ED_region_tag_redraw_no_rebuild(region);
 }
 
 /** Show and hide the VR panel of the window. */
@@ -1048,8 +1045,16 @@ void wm_xr_tool_window_update(bContext *C, wmXrSessionState *state)
       }
     }
     else {
+      /* A click has to be at the right depth. */
       tw.overlay_hit = wm_xr_tool_window_ray_cast(
-          C, state, aim_mat[3], dir, &tw.depth, tw.overlay_location, tw.overlay_normal);
+          C,
+          state,
+          aim_mat[3],
+          dir,
+          (is_pending || tw.brush.press_path[0] != '\0') ? XR_LOOKUP_EXACT : XR_LOOKUP_HOVER,
+          &tw.depth,
+          tw.overlay_location,
+          tw.overlay_normal);
     }
     if (!tw.overlay_hit) {
       wm_xr_tool_window_ray_point(aim_mat, tw.depth, tw.overlay_location);

@@ -1061,6 +1061,11 @@ static void wm_draw_area_offscreen(bContext *C, wmWindow *win, ScrArea *area, bo
     if (!region.runtime->visible || !region.runtime->do_draw) {
       continue;
     }
+#ifdef WITH_XR_OPENXR
+    if (wm_xr_view3d_redraw_waits(wm, &region)) {
+      continue;
+    }
+#endif
 
     /* Call space-level pre-draw callback if it wasn't called yet, which can happen when none of
      * the regions had a layout callback. */
@@ -1730,7 +1735,7 @@ bool WM_desktop_cursor_sample_read(float r_col[3])
 /* Quick test to prevent changing window drawable. */
 static bool wm_draw_update_test_window(Main *bmain, bContext *C, wmWindow *win)
 {
-  const wmWindowManager *wm = CTX_wm_manager(C);
+  wmWindowManager *wm = CTX_wm_manager(C);
   Scene *scene = WM_window_get_active_scene(win);
   ViewLayer *view_layer = WM_window_get_active_view_layer(win);
   Depsgraph *depsgraph = BKE_scene_ensure_depsgraph(bmain, scene, view_layer);
@@ -1753,6 +1758,11 @@ static bool wm_draw_update_test_window(Main *bmain, bContext *C, wmWindow *win)
       wm_region_test_render_do_draw(scene, depsgraph, area, &region);
 #ifdef WITH_XR_OPENXR
       wm_region_test_xr_do_draw(wm, area, &region);
+      if (region.runtime->visible && region.runtime->do_draw &&
+          !wm_xr_view3d_redraw_test(wm, win, area, &region))
+      {
+        continue;
+      }
 #endif
 
       if (region.runtime->visible && region.runtime->do_draw) {
@@ -1861,6 +1871,10 @@ void wm_draw_update(bContext *C)
   wm_window_clear_drawable(wm);
 #endif
 
+#ifdef WITH_XR_OPENXR
+  wm_xr_window_redraws_begin(wm);
+#endif
+
   for (wmWindow &win : wm->windows) {
 #ifdef WIN32
     const GHOST_IWindow *ghost_window = static_cast<GHOST_IWindow *>(win.runtime->ghostwin);
@@ -1869,6 +1883,12 @@ void wm_draw_update(bContext *C)
     if (state == GHOST_kWindowStateMinimized) {
       /* Do not update minimized windows, gives issues on Intel (see #33223)
        * and AMD (see #50856). it seems logical to skip update for invisible window anyway. */
+      continue;
+    }
+#endif
+
+#ifdef WITH_XR_OPENXR
+    if (!wm_xr_window_redraw_test(wm, &win)) {
       continue;
     }
 #endif
@@ -1884,6 +1904,9 @@ void wm_draw_update(bContext *C)
       PRF_frame_mark_start("Window Drawing"_ustr);
       /* Sets context window+screen. */
       wm_window_make_drawable(wm, &win);
+#ifdef WITH_XR_OPENXR
+      wm_xr_window_draw_begin(wm, &win);
+#endif
       wm_window_swap_buffer_acquire(&win);
 
       /* Notifiers for screen redraw. */

@@ -252,6 +252,8 @@ struct WindowRuntime {
    * (see #WM_window_dpi_set_userdef). Used for windows shown inside VR.
    */
   float xr_ui_scale = 1.0f;
+  /** Swap interval to restore after the VR session (see `wm_xr_draw.cc`). */
+  std::optional<int> xr_swap_interval_prev;
 
   /**
    * How far (pixels) menus and other pop-ups can extend past the borders of the window, see

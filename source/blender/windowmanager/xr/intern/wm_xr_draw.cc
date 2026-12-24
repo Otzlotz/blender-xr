@@ -12,31 +12,43 @@
 
 #include <cstring>
 
+#include "DNA_screen_types.h"
 #include "DNA_userdef_types.h"
+#include "DNA_view3d_types.h"
 
 #include "BLI_listbase.hh"
+#include "BLI_map.hh"
 #include "BLI_math_geom_c.hh"
 #include "BLI_math_matrix_c.hh"
 #include "BLI_math_rotation_c.hh"
 #include "BLI_math_vector_c.hh"
+#include "BLI_time.hh"
 
 #include "BKE_context.hh"
 #include "BKE_scene.hh"
+#include "BKE_wm_runtime.hh"
 
+#include "ED_view3d.hh"
 #include "ED_view3d_offscreen.hh"
 
 #include "GHOST_Xr-api.hh"
 
 #include "GPU_batch_presets.hh"
+#include "GPU_context.hh"
 #include "GPU_immediate.hh"
 #include "GPU_matrix.hh"
 #include "GPU_state.hh"
+#include "GPU_texture.hh"
 #include "GPU_viewport.hh"
+
+#include "MEM_guardedalloc.h"
 
 #include "UI_resources.hh"
 
 #include "WM_api.hh"
 
+#include "wm_window.hh"
+#include "wm_xr.hh"
 #include "wm_xr_intern.hh"
 
 namespace blender {
@@ -475,5 +487,178 @@ void wm_xr_draw_controllers(const bContext *C, ARegion * /*region*/, void *custo
   wm_xr_direct_draw(C, state);
   wm_xr_viewfinder_draw(C, settings, state);
 }
+
+/* -------------------------------------------------------------------- */
+/** \name Redraw of the Windows
+ * \{ */
+
+/** Redraws per second of windows that are not shown in VR. */
+static constexpr double window_redraw_rate = 30.0;
+/** Redraws per second of 3D views that are shown in VR or mirror it. */
+static constexpr double view3d_redraw_rate_shown = 30.0;
+/** Redraws per second of all other 3D views. */
+static constexpr double view3d_redraw_rate_hidden = 15.0;
+
+struct wmXrWindowRedraws {
+  struct View {
+    double draw_time = 0.0;
+    /** The update it was last tested in. */
+    uint64_t test_update = 0;
+    /** It was due but had to wait. */
+    bool is_waiting = false;
+    bool is_allowed = true;
+  };
+  /** The pointers are only compared, windows and regions may be freed at any time. */
+  Map<const wmWindow *, double> window_draw_times;
+  Map<const ARegion *, View> views;
+  uint64_t update = 0;
+  bool is_any_drawn = false;
+};
+
+void wm_xr_window_redraws_free(wmXrSessionState *state)
+{
+  MEM_SAFE_DELETE(state->window_redraws);
+}
+
+void wm_xr_window_redraws_begin(wmWindowManager *wm)
+{
+  if (!WM_xr_session_is_ready(&wm->xr)) {
+    return;
+  }
+  wmXrSessionState &state = wm->xr.runtime->session_state;
+  if (!state.window_redraws) {
+    state.window_redraws = MEM_new<wmXrWindowRedraws>(__func__);
+  }
+  wmXrWindowRedraws &redraws = *state.window_redraws;
+  redraws.update++;
+  redraws.is_any_drawn = false;
+  /* Windows and regions that were freed or didn't need a redraw for some time. */
+  const double now = BLI_time_now_seconds();
+  redraws.views.remove_if([&](const auto item) {
+    return item.value.test_update + 1 < redraws.update && now - item.value.draw_time > 10.0;
+  });
+  redraws.window_draw_times.remove_if([&](const auto item) { return now - item.value > 10.0; });
+}
+
+/** Whether \a win can be seen in VR now. */
+static bool wm_xr_window_is_visible(const wmXrSessionState &state, const wmWindow *win)
+{
+  return wm_xr_ui_panel_window_is_shown(&state, win) && !state.ui_panel.panels_hidden;
+}
+
+bool wm_xr_window_redraw_test(const wmWindowManager *wm, const wmWindow *win)
+{
+  if (!WM_xr_session_is_ready(&wm->xr) || !wm->xr.runtime->session_state.window_redraws) {
+    return true;
+  }
+  const wmXrSessionState &state = wm->xr.runtime->session_state;
+  const double *draw_time = state.window_redraws->window_draw_times.lookup_ptr(win);
+  return !draw_time || BLI_time_now_seconds() - *draw_time >= 1.0 / window_redraw_rate ||
+         wm_xr_window_is_visible(state, win);
+}
+
+/**
+ * Swapping the buffers of a window waits for the monitor by default (OpenGL). While a session runs
+ * that would hold up the headset, for every window that is redrawn.
+ */
+static void wm_xr_window_swap_interval_update(const wmWindowManager *wm, wmWindow *win)
+{
+  std::optional<int> &interval_prev = win->runtime->xr_swap_interval_prev;
+  const bool is_running = WM_xr_session_is_ready(&wm->xr);
+  if (is_running == interval_prev.has_value() || GPU_backend_vsync_is_overridden()) {
+    return;
+  }
+  if (is_running) {
+    int interval;
+    /* Not supported with Vulkan, there the buffers are swapped without waiting if possible. */
+    if (wm_window_get_swap_interval(win, &interval)) {
+      interval_prev = interval;
+      wm_window_set_swap_interval(win, 0);
+    }
+  }
+  else {
+    wm_window_set_swap_interval(win, *interval_prev);
+    interval_prev.reset();
+  }
+}
+
+void wm_xr_window_draw_begin(wmWindowManager *wm, wmWindow *win)
+{
+  wm_xr_window_swap_interval_update(wm, win);
+  if (WM_xr_session_is_ready(&wm->xr) && wm->xr.runtime->session_state.window_redraws) {
+    wm->xr.runtime->session_state.window_redraws->window_draw_times.add_overwrite(
+        win, BLI_time_now_seconds());
+  }
+}
+
+/** A new or resized view has no matching image yet and is always drawn. */
+static bool wm_xr_view3d_has_image(const ARegion *region)
+{
+  GPUViewport *viewport = WM_draw_region_get_viewport(const_cast<ARegion *>(region));
+  const gpu::Texture *image = viewport ? GPU_viewport_color_texture(viewport, 0) : nullptr;
+  return image && GPU_texture_width(image) == region->winx &&
+         GPU_texture_height(image) == region->winy;
+}
+
+bool wm_xr_view3d_redraw_test(wmWindowManager *wm,
+                              const wmWindow *win,
+                              const ScrArea *area,
+                              const ARegion *region)
+{
+  if (area->spacetype != SPACE_VIEW3D || region->regiontype != RGN_TYPE_WINDOW ||
+      !WM_xr_session_is_ready(&wm->xr) || !wm->xr.runtime->session_state.window_redraws)
+  {
+    return true;
+  }
+  const wmXrSessionState &state = wm->xr.runtime->session_state;
+  wmXrWindowRedraws &redraws = *state.window_redraws;
+  const double now = BLI_time_now_seconds();
+  wmXrWindowRedraws::View &view = redraws.views.lookup_or_add_default(region);
+  view.test_update = redraws.update;
+
+  if (wm_xr_view3d_has_image(region)) {
+    const bool is_shown = wm_xr_window_is_visible(state, win) ||
+                          ED_view3d_is_region_xr_mirror_active(
+                              wm, area->spacedata.first_as<const View3D>(), region);
+    const double rate = is_shown ? view3d_redraw_rate_shown : view3d_redraw_rate_hidden;
+    const bool is_due = now - view.draw_time >= 1.0 / rate;
+    bool is_first = !redraws.is_any_drawn;
+    if (is_due && is_first) {
+      /* The one that waits the longest goes first, so all get their turn. */
+      for (const auto item : redraws.views.items()) {
+        if (item.value.is_waiting && item.value.test_update + 1 >= redraws.update &&
+            item.value.draw_time < view.draw_time)
+        {
+          is_first = false;
+          break;
+        }
+      }
+    }
+    if (!is_due || !is_first) {
+      view.is_waiting = is_due;
+      view.is_allowed = false;
+      return false;
+    }
+  }
+  view.draw_time = now;
+  view.is_waiting = false;
+  view.is_allowed = true;
+  redraws.is_any_drawn = true;
+  return true;
+}
+
+bool wm_xr_view3d_redraw_waits(const wmWindowManager *wm, const ARegion *region)
+{
+  if (!WM_xr_session_is_ready(&wm->xr) || !wm->xr.runtime->session_state.window_redraws) {
+    return false;
+  }
+  const wmXrWindowRedraws &redraws = *wm->xr.runtime->session_state.window_redraws;
+  const wmXrWindowRedraws::View *view = redraws.views.lookup_ptr(region);
+  /* The window may have been refreshed since the test, with another size of the region. */
+  return view && view->test_update == redraws.update && !view->is_allowed &&
+         wm_xr_view3d_has_image(region);
+}
+
+/** \} */
 
 }  // namespace blender

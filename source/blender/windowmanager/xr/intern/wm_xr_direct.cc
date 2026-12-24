@@ -59,6 +59,7 @@
 #include "ED_armature.hh"
 #include "ED_mesh.hh"
 #include "ED_object.hh"
+#include "ED_screen.hh"
 #include "ED_select_utils.hh"
 
 #include "GPU_immediate.hh"
@@ -493,7 +494,7 @@ static bool wm_xr_direct_hover_edit_mesh(bContext *C,
                                          const float origin[3],
                                          const float dir[3],
                                          const float scale,
-                                         const bool allow_rebuild,
+                                         const eXrLookup lookup_type,
                                          XrHoverResult &r_result)
 {
   Object *obedit = nullptr;
@@ -507,7 +508,7 @@ static bool wm_xr_direct_hover_edit_mesh(bContext *C,
   for (Object *ob : objects) {
     float location[3];
     if (BMElem *elem = wm_xr_scene_edit_mesh_nearest(
-            C, state, ob, elem_type, tip, best_dist, allow_rebuild, location))
+            C, state, ob, elem_type, tip, best_dist, lookup_type, location))
     {
       best = elem;
       obedit = ob;
@@ -523,8 +524,7 @@ static bool wm_xr_direct_hover_edit_mesh(bContext *C,
     best_dist = FLT_MAX;
     for (Object *ob : objects) {
       float location[3];
-      BMFace *f = wm_xr_scene_edit_mesh_ray_cast(
-          C, state, ob, origin, dir, allow_rebuild, location);
+      BMFace *f = wm_xr_scene_edit_mesh_ray_cast(C, state, ob, origin, dir, lookup_type, location);
       if (f && len_v3v3(origin, location) < best_dist) {
         hit_face = f;
         obedit = ob;
@@ -694,8 +694,12 @@ static bool wm_xr_direct_hover_object(bContext *C,
                                       const float origin[3],
                                       const float dir[3],
                                       const float scale,
+                                      const eXrLookup lookup_type,
                                       XrHoverResult &r_result)
 {
+  if (lookup_type == XR_LOOKUP_LIVE && !wm_xr_scene_objects_ready(C, state)) {
+    return false;
+  }
   Main *bmain = CTX_data_main(C);
   Scene *scene = CTX_data_scene(C);
   ViewLayer *view_layer = CTX_data_view_layer(C);
@@ -744,8 +748,9 @@ static bool wm_xr_direct_hover_object(bContext *C,
   else {
     float ray_dist = FLT_MAX;
     float normal[3];
+    bool is_pending;
     if (const Object *ob_hit = wm_xr_scene_ray_cast(
-            C, state, origin, dir, true, &ray_dist, location, normal))
+            C, state, origin, dir, true, lookup_type, &is_pending, &ray_dist, location, normal))
     {
       Object *ob = const_cast<Object *>(ob_hit);
       Base *base = BKE_view_layer_base_find(view_layer, ob);
@@ -902,14 +907,14 @@ static bool wm_xr_direct_hover_bone(bContext *C,
 
 /**
  * What \a controller points at or touches, for the tool \a tool. Handles are only found for
- * grabbing (\a with_handles). For \a allow_rebuild see #wm_xr_scene_edit_mesh_nearest.
+ * grabbing (\a with_handles).
  */
 static void wm_xr_direct_hover_find(bContext *C,
                                     wmXrSessionState *state,
                                     const wmXrController &controller,
                                     const int tool,
                                     const bool with_handles,
-                                    const bool allow_rebuild,
+                                    const eXrLookup lookup_type,
                                     XrHoverResult &r_result)
 {
   r_result = XrHoverResult();
@@ -941,7 +946,7 @@ static void wm_xr_direct_hover_find(bContext *C,
                                  origin,
                                  dir,
                                  scale,
-                                 allow_rebuild,
+                                 lookup_type,
                                  r_result);
     return;
   }
@@ -949,7 +954,7 @@ static void wm_xr_direct_hover_find(bContext *C,
     wm_xr_direct_hover_point(C, tip, origin, dir, scale, r_result);
     return;
   }
-  wm_xr_direct_hover_object(C, state, tip, origin, dir, scale, r_result);
+  wm_xr_direct_hover_object(C, state, tip, origin, dir, scale, lookup_type, r_result);
 }
 
 /** \} */
@@ -1107,7 +1112,7 @@ int wm_xr_direct_grab_select(bContext *C,
     return XR_HOVER_NONE;
   }
   XrHoverResult result;
-  wm_xr_direct_hover_find(C, state, *controller, XR_HAND_TOOL_HAND, true, true, result);
+  wm_xr_direct_hover_find(C, state, *controller, XR_HAND_TOOL_HAND, true, XR_LOOKUP_EXACT, result);
   controller->hover = result.hover;
   if (result.hover.type == XR_HOVER_NONE || result.hover.type == XR_HOVER_HANDLE) {
     return result.hover.type;
@@ -1170,7 +1175,8 @@ bool wm_xr_direct_tap_select(bContext *C,
     return false;
   }
   XrHoverResult result;
-  wm_xr_direct_hover_find(C, state, *controller, XR_HAND_TOOL_HAND, false, true, result);
+  wm_xr_direct_hover_find(
+      C, state, *controller, XR_HAND_TOOL_HAND, false, XR_LOOKUP_EXACT, result);
   if (result.hover.type == XR_HOVER_NONE) {
     return false;
   }
@@ -1400,9 +1406,10 @@ void wm_xr_direct_update(bContext *C, wmXrSessionState *state)
     /* The trigger teleports or uses the active Blender tool, which highlights things itself. */
     return;
   }
-  bool is_gesture = false;
+  /* The scene changes on every update. */
+  bool is_live = ED_screen_animation_playing(CTX_wm_manager(C)) != nullptr;
   for (const wmXrController &controller : state->controllers) {
-    is_gesture |= controller.gesture_action != nullptr;
+    is_live |= controller.gesture_action != nullptr;
   }
   for (wmXrController &controller : state->controllers) {
     /* Not while pointing at the VR UI or while a gesture (grab, hand tool) runs. */
@@ -1413,7 +1420,13 @@ void wm_xr_direct_update(bContext *C, wmXrSessionState *state)
     XrHoverResult result;
     /* The handles would be in the way of the other tools, e.g. when extruding a face again. */
     const bool with_handles = wm_xr_direct_hand_is_empty(state, controller.subaction_path);
-    wm_xr_direct_hover_find(C, state, controller, tool, with_handles, !is_gesture, result);
+    wm_xr_direct_hover_find(C,
+                            state,
+                            controller,
+                            tool,
+                            with_handles,
+                            is_live ? XR_LOOKUP_LIVE : XR_LOOKUP_HOVER,
+                            result);
     controller.hover = result.hover;
     wm_xr_direct_hover_haptic(C, state, controller, result);
   }
@@ -1787,7 +1800,7 @@ static wmOperatorStatus wm_xr_hand_tool_invoke(bContext *C, wmOperator *op, cons
   op->customdata = data;
 
   XrHoverResult result;
-  wm_xr_direct_hover_find(C, state, *controller, tool, false, true, result);
+  wm_xr_direct_hover_find(C, state, *controller, tool, false, XR_LOOKUP_EXACT, result);
   Object *obedit = wm_xr_direct_edit_mesh_get(C);
   if (obedit && result.ob) {
     /* Of several objects in edit mode the one that is used. */

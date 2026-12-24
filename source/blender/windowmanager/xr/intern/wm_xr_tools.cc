@@ -1794,7 +1794,7 @@ static void wm_xr_transform_handle_delta(const XrTransformData *data,
 static constexpr int tools_snap_sources_max = 4096;
 
 /** Collect the moved points and the objects to snap to, at the first use in a grab. */
-static void wm_xr_transform_snap_init(bContext *C, XrTransformData *data)
+static void wm_xr_transform_snap_init(bContext *C, wmXrSessionState *state, XrTransformData *data)
 {
   data->snap_init = true;
   Vector<const Object *> exclude;
@@ -1858,7 +1858,7 @@ static void wm_xr_transform_snap_init(bContext *C, XrTransformData *data)
       }
     }
   }
-  data->snap_targets = wm_xr_snap_targets_create(C, exclude);
+  data->snap_targets = wm_xr_snap_targets_create(C, state, exclude);
 }
 
 static void wm_xr_transform_snap_uninit(XrTransformData *data)
@@ -1948,7 +1948,7 @@ static bool wm_xr_transform_snap_geometry(bContext *C,
                                           float3 &r_normal)
 {
   if (!data->snap_init) {
-    wm_xr_transform_snap_init(C, data);
+    wm_xr_transform_snap_init(C, state, data);
   }
   const eSnapSourceOP source_type = CTX_data_scene(C)->toolsettings->snap_target;
   const Vector<float3> points = wm_xr_transform_snap_points(C, data, source_type, ends);
