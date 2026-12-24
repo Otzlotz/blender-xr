@@ -51,6 +51,7 @@
 #include "BLI_rand.hh"
 #include "BLI_string.hh"
 #include "BLI_task.hh"
+#include "BLI_time.hh"
 #include "BLI_vector.hh"
 
 #include "ANIM_action.hh"
@@ -129,6 +130,8 @@ static constexpr float tools_drag_distance = 0.015f;
 static constexpr float tools_drag_angle = DEG2RADF(6.0f);
 /** Steps of the falloff for which the partial transform of proportional editing is computed. */
 static constexpr int tools_falloff_steps = 32;
+/** Pressing a handle for a shorter time (seconds) without moving selects what is behind it. */
+static constexpr double tools_handle_tap_time = 0.35;
 
 /* -------------------------------------------------------------------- */
 /** \name Utilities
@@ -158,7 +161,7 @@ static wmXrSessionState *wm_xr_tools_state_get(bContext *C)
 /** Virtual modifier keys of the VR UI (see `wm_xr_ui_panel.cc`). */
 static int wm_xr_tools_modifier_get(const wmXrSessionState *state)
 {
-  return state->ui_panel.modifier_once | state->ui_panel.modifier_locked;
+  return wm_xr_ui_panel_modifier_for_hands(state->ui_panel);
 }
 
 static void wm_xr_tools_pose_to_mat(const float loc[3], const float rot[4], float r_mat[4][4])
@@ -216,6 +219,8 @@ void wm_xr_tools_update(bContext *C, wmXrSessionState *state)
   }
   STRNCPY(tools.active_tool, active_tool);
   tools.active_tool_workspace = workspace;
+
+  wm_xr_menu_state_update(C, state);
 
   /* Teleporting is done once the trigger is released. */
   bool teleport_running = false;
@@ -453,6 +458,8 @@ struct XrTransformData {
   bool is_cancelled = false;
   /** What the hand pointed at was selected before the press. */
   bool was_selected = false;
+  /** Time of the press on a handle, zero otherwise or once the hand moved: it can be a tap. */
+  double handle_tap_time = 0.0;
   /** Frame that was keyed last while recording the movement during playback. */
   std::optional<int> recorded_frame;
   /** To take the recorded keyframes back, empty if nothing was recorded. */
@@ -2475,6 +2482,7 @@ static wmOperatorStatus wm_xr_transform_grab_invoke(bContext *C,
 
   XrTransformData *data = MEM_new<XrTransformData>(__func__);
   op->customdata = data;
+  state->ui_panel.context_hold_used = true;
   STRNCPY(data->user_path, actiondata->user_path);
   copy_v3_v3(data->press_loc, actiondata->controller_loc);
   copy_qt_qt(data->press_rot, actiondata->controller_rot);
@@ -2499,6 +2507,7 @@ static wmOperatorStatus wm_xr_transform_grab_invoke(bContext *C,
           &state->controllers, data->user_path, offsetof(wmXrController, subaction_path)));
       data->is_cancelled = !wm_xr_transform_start(
           C, state, data, actiondata, controller->hover.handle);
+      data->handle_tap_time = BLI_time_now_seconds();
     }
   }
   tools.grab_continue_path[0] = '\0';
@@ -2529,6 +2538,9 @@ static void wm_xr_transform_grab_update(bContext *C,
                                         XrTransformData *data,
                                         const wmXrActionData *actiondata)
 {
+  if (data->handle_tap_time != 0.0 && wm_xr_transform_is_drag(C, state, data, actiondata)) {
+    data->handle_tap_time = 0.0;
+  }
   if (!data->is_started) {
     if (!wm_xr_transform_is_drag(C, state, data, actiondata)) {
       return;
@@ -2577,10 +2589,19 @@ static bool wm_xr_transform_grab_finish(bContext *C,
   if (data->is_cancelled) {
     return false;
   }
-  if (!data->is_started) {
+  const bool is_handle_tap = data->handle_tap_time != 0.0 &&
+                             BLI_time_now_seconds() - data->handle_tap_time <
+                                 tools_handle_tap_time;
+  if (is_handle_tap) {
+    /* The handle was only in the way of what is behind it. */
+    wm_xr_transform_restore(C, data);
+  }
+  if (!data->is_started || is_handle_tap) {
     /* A tap: what was not selected is since the press. */
     const bool toggle = (wm_xr_tools_modifier_get(state) & KM_SHIFT) != 0;
-    if (data->was_selected && !wm_xr_direct_tap_select(C, state, data->user_path, toggle)) {
+    if ((data->was_selected || is_handle_tap) &&
+        !wm_xr_direct_tap_select(C, state, data->user_path, toggle))
+    {
       return false;
     }
     ED_undo_push(C, "XR Select");
@@ -3025,16 +3046,34 @@ static void wm_xr_tools_save_as(bContext *C)
                                        USER_TEMP_SPACE_DISPLAY_FULLSCREEN);
 }
 
+/**
+ * Size of new objects: comfortable to hold with both hands, also when the user is scaled. A round
+ * number (1, 2 or 5 times a power of ten).
+ */
+static float wm_xr_tools_add_size(const bContext *C)
+{
+  const wmWindowManager *wm = CTX_wm_manager(C);
+  const float size = 0.25f * (wm->xr.runtime ?
+                                  wm_xr_direct_scale(wm, &wm->xr.runtime->session_state) :
+                                  1.0f);
+  const float power = powf(10.0f, floorf(log10f(size)));
+  const float factor = size / power;
+  return power * ((factor < 2.0f) ? 1.0f : (factor < 5.0f) ? 2.0f : 5.0f);
+}
+
 static void wm_xr_tools_command_exec(bContext *C,
                                      wmOperator *op,
                                      const int command,
                                      const float location[3])
 {
-  /* Sizes of new objects, suited to building a room at real scale. */
-  const float size = 0.5f;
+  const float size = wm_xr_tools_add_size(C);
   Object *obedit = CTX_data_edit_object(C);
 
   if (wm_xr_animation_command_exec(C, op, command)) {
+    return;
+  }
+  wmXrSessionState *xr_state = wm_xr_tools_state_get(C);
+  if (xr_state && wm_xr_menu_command_exec(C, op, xr_state, command)) {
     return;
   }
 
@@ -3121,7 +3160,7 @@ static void wm_xr_tools_command_exec(bContext *C,
       break;
     case XR_UI_COMMAND_ADD_PLANE:
       wm_xr_tools_add_object(C, "MESH_OT_primitive_plane_add", location, [&](PointerRNA &ptr) {
-        RNA_float_set(&ptr, "size", size * 2.0f);
+        RNA_float_set(&ptr, "size", size);
       });
       break;
     case XR_UI_COMMAND_ADD_CONE:
