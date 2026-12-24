@@ -227,11 +227,17 @@ void wm_xr_editor_toggle(bContext *C, wmXrSessionState *state, const int index)
     wm_xr_editor_window_close(C, wm, win);
     return;
   }
+  wm_xr_editor_show(C, state, index);
+}
 
+wmWindow *wm_xr_editor_show(bContext *C, wmXrSessionState *state, const int index)
+{
+  wmXrUiPanelState &ui = state->ui_panel;
+  wmWindowManager *wm = CTX_wm_manager(C);
   wmWindow *win = wm_xr_editor_window_ensure(C, state, index);
   if (!win) {
     WM_global_report(RPT_ERROR, "Could not open the editor");
-    return;
+    return nullptr;
   }
   const int panel_index = wm_xr_ui_panel_window_show(state, win, editor_ui_scale);
   if (panel_index == -1) {
@@ -240,7 +246,7 @@ void wm_xr_editor_toggle(bContext *C, wmXrSessionState *state, const int index)
     wm_xr_editor_window_close(C, wm, win);
     WM_global_reportf(
         RPT_ERROR, "At most %d windows can be shown in VR, close one first", XR_UI_PANELS_MAX);
-    return;
+    return nullptr;
   }
   ui.panels_hidden = false;
   wmXrUiPanel &panel = ui.panels[panel_index];
@@ -248,6 +254,7 @@ void wm_xr_editor_toggle(bContext *C, wmXrSessionState *state, const int index)
     panel.scale = xr_editors[index].panel_scale;
     panel.view_all_pending = xr_editors[index].use_view_all;
   }
+  return win;
 }
 
 void wm_xr_editors_close(bContext *C, wmWindowManager *wm)

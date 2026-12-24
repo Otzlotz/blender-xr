@@ -101,6 +101,8 @@ static constexpr int tool_window_popup_hide_updates = 20;
 static constexpr double tool_window_redraw_rate = 30.0;
 /** Trigger value at which the press starts (action threshold), mapped to the lowest pressure. */
 static constexpr float tool_window_trigger_threshold = 0.3f;
+/** B/Y held longer than this doesn't open the context menu any more. */
+static constexpr double tool_window_context_tap_time = 0.5;
 
 /* -------------------------------------------------------------------- */
 /** \name Utilities
@@ -1118,7 +1120,19 @@ bool wm_xr_tool_window_mouse_button(wmXrSessionState *state,
                                     const short val)
 {
   wmXrToolWindowState &tw = state->tool_window;
+  wmXrUiPanelState &ui = state->ui_panel;
   if (val == KM_RELEASE) {
+    if (type == RIGHTMOUSE && STREQ(ui.context_hold_path, controller.subaction_path)) {
+      const bool is_tap = !ui.context_hold_used && BLI_time_now_seconds() - ui.context_hold_time <
+                                                       tool_window_context_tap_time;
+      ui.context_hold_path[0] = '\0';
+      if (is_tap && !tw.is_active && tw.pending_type == 0 && !wm_xr_tools_gesture_running(state))
+      {
+        /* The view has to be at the controller first. */
+        wm_xr_tool_window_pending_set(tw, type, 0, controller.subaction_path);
+      }
+      return true;
+    }
     if (wm_xr_brush_mouse_button(state, controller, type, val)) {
       return true;
     }
@@ -1153,10 +1167,10 @@ bool wm_xr_tool_window_mouse_button(wmXrSessionState *state,
     return false;
   }
   if (type == RIGHTMOUSE && (!tw.win || !tw.is_active)) {
-    /* Context menu with a hand tool: the view has to be at the controller first. */
-    if (tw.pending_type == 0) {
-      wm_xr_tool_window_pending_set(tw, type, 0, controller.subaction_path);
-    }
+    /* With a hand tool: a tap opens the context menu, while held it is Shift for the tool. */
+    STRNCPY(ui.context_hold_path, controller.subaction_path);
+    ui.context_hold_time = BLI_time_now_seconds();
+    ui.context_hold_used = false;
     return true;
   }
   if (!tw.win) {

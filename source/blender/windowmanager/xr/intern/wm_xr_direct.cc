@@ -109,7 +109,10 @@ static constexpr float direct_tool_length = 0.08f;
 static constexpr float direct_brush_radius_default = 0.04f;
 static constexpr float direct_brush_radius_min = 0.005f;
 static constexpr float direct_brush_radius_max = 0.5f;
-/** Movement before the puller extrudes (so a tap doesn't create doubled geometry). */
+/**
+ * Movement before the puller, plane and stamp change the mesh. A tap with them only selects, also
+ * with a shaky hand, instead of creating doubled or tiny geometry.
+ */
 static constexpr float direct_pull_threshold = 0.01f;
 /** A loop cut this close to the middle (0..1 along the edge) jumps to it. */
 static constexpr float direct_slide_magnet = 0.04f;
@@ -138,17 +141,17 @@ const char *wm_xr_direct_hand_tool_label(const int tool)
 {
   switch (eXrHandTool(tool)) {
     case XR_HAND_TOOL_HAND:
-      return "Hand";
+      return "Select & Move";
     case XR_HAND_TOOL_BRUSH:
       return "Select Brush";
     case XR_HAND_TOOL_CHISEL:
-      return "Chisel (Loop Cut)";
+      return "Loop Cut";
     case XR_HAND_TOOL_PULL:
-      return "Puller (Extrude)";
+      return "Extrude";
     case XR_HAND_TOOL_PLANE:
-      return "Plane (Bevel)";
+      return "Bevel";
     case XR_HAND_TOOL_STAMP:
-      return "Stamp (Inset)";
+      return "Inset";
   }
   return "";
 }
@@ -1212,6 +1215,16 @@ static void wm_xr_direct_handles_update(bContext *C, wmXrSessionState *state, co
     /* The active Blender tool shows its own gizmos. */
     return;
   }
+  if (state->ui_panel.radial.is_visible) {
+    /* They are drawn over the menu. */
+    return;
+  }
+  if ((wm_xr_ui_panel_modifier_for_hands(state->ui_panel) & KM_SHIFT) &&
+      !wm_xr_tools_gesture_running(state))
+  {
+    /* In the way of adding more to the selection. */
+    return;
+  }
 
   const bool is_pose = wm_xr_direct_pose_mode(C);
   Object *obedit = is_pose ? nullptr : CTX_data_edit_object(C);
@@ -1578,10 +1591,22 @@ static void wm_xr_hand_tool_chisel_apply(bContext *C,
   data->slide.apply(C, clamp_f(factor, 0.01f, 0.99f));
 }
 
-/** Plane: bevel the selected edges, the distance moved is the width. */
-static void wm_xr_hand_tool_plane_apply(bContext *C, XrHandToolData *data, const float precision)
+/** Plane and stamp: distance moved (world space), starting at zero after the threshold. */
+static float wm_xr_hand_tool_distance(const XrHandToolData *data,
+                                      const float precision,
+                                      const float scale)
 {
-  const float amount = math::distance(data->tip, data->tip_start) * precision;
+  const float distance = math::distance(data->tip, data->tip_start);
+  return max_ff(distance - direct_pull_threshold * scale, 0.0f) * precision;
+}
+
+/** Plane: bevel the selected edges, the distance moved is the width. */
+static void wm_xr_hand_tool_plane_apply(bContext *C,
+                                        XrHandToolData *data,
+                                        const float precision,
+                                        const float scale)
+{
+  const float amount = wm_xr_hand_tool_distance(data, precision, scale);
   const float offset = amount / wm_xr_hand_tool_object_scale(data->obedit);
   if (offset < 1e-6f) {
     data->live.restore(C);
@@ -1597,9 +1622,12 @@ static void wm_xr_hand_tool_plane_apply(bContext *C, XrHandToolData *data, const
 }
 
 /** Stamp: inset the selected faces, the distance moved is the thickness. */
-static void wm_xr_hand_tool_stamp_apply(bContext *C, XrHandToolData *data, const float precision)
+static void wm_xr_hand_tool_stamp_apply(bContext *C,
+                                        XrHandToolData *data,
+                                        const float precision,
+                                        const float scale)
 {
-  const float amount = math::distance(data->tip, data->tip_start) * precision;
+  const float amount = wm_xr_hand_tool_distance(data, precision, scale);
   const float thickness = min_ff(amount / wm_xr_hand_tool_object_scale(data->obedit),
                                  data->thickness_max);
   if (thickness < 1e-6f) {
@@ -1676,7 +1704,7 @@ static void wm_xr_hand_tool_pull_apply(bContext *C,
 /** Show the latest input on the mesh. */
 static void wm_xr_hand_tool_apply(bContext *C, wmXrSessionState *state, XrHandToolData *data)
 {
-  const int modifier = state->ui_panel.modifier_once | state->ui_panel.modifier_locked;
+  const int modifier = wm_xr_ui_panel_modifier_for_hands(state->ui_panel);
   const float precision = (modifier & KM_SHIFT) ? 0.2f : 1.0f;
   const bool snap = (state->tools.snap &&
                      (state->tools.snap_mode & (SCE_SNAP_TO_INCREMENT | SCE_SNAP_TO_GRID)) != 0) !=
@@ -1693,10 +1721,10 @@ static void wm_xr_hand_tool_apply(bContext *C, wmXrSessionState *state, XrHandTo
       wm_xr_hand_tool_pull_apply(C, state, data, precision, scale);
       break;
     case XR_HAND_TOOL_PLANE:
-      wm_xr_hand_tool_plane_apply(C, data, precision);
+      wm_xr_hand_tool_plane_apply(C, data, precision, scale);
       break;
     case XR_HAND_TOOL_STAMP:
-      wm_xr_hand_tool_stamp_apply(C, data, precision);
+      wm_xr_hand_tool_stamp_apply(C, data, precision, scale);
       break;
     case XR_HAND_TOOL_HAND:
     case XR_HAND_TOOL_BRUSH:
@@ -1743,8 +1771,8 @@ static wmOperatorStatus wm_xr_hand_tool_invoke(bContext *C, wmOperator *op, cons
   }
 
   const int tool = wm_xr_direct_hand_tool_get(state, actiondata->user_path);
-  const bool toggle = ((state->ui_panel.modifier_once | state->ui_panel.modifier_locked) &
-                       KM_SHIFT) != 0;
+  const bool toggle = (wm_xr_ui_panel_modifier_for_hands(state->ui_panel) & KM_SHIFT) != 0;
+  state->ui_panel.context_hold_used = true;
 
   XrHandToolData *data = MEM_new<XrHandToolData>(__func__);
   data->tool = tool;
@@ -2028,7 +2056,7 @@ static wmOperatorStatus wm_xr_hand_tool_modal(bContext *C, wmOperator *op, const
   if (data->tip != tip_prev) {
     data->is_dirty = true;
   }
-  const int modifier = state->ui_panel.modifier_once | state->ui_panel.modifier_locked;
+  const int modifier = wm_xr_ui_panel_modifier_for_hands(state->ui_panel);
   /* Stick: size or count. */
   switch (eXrHandTool(data->tool)) {
     case XR_HAND_TOOL_HAND:

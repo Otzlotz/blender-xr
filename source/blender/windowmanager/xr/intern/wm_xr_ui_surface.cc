@@ -49,6 +49,9 @@ namespace blender {
 /** Text height of button labels, in surface pixels. */
 static constexpr float ui_surface_text_size = 20.0f;
 
+/** Long labels of radial menus are drawn smaller to stay in their sector, down to this height. */
+static constexpr float ui_radial_text_size_min = 13.0f;
+
 /** Radial menus: radii as factor of half the surface size. */
 static constexpr float ui_radial_inner_factor = 0.34f;
 static constexpr float ui_radial_outer_factor = 0.98f;
@@ -334,6 +337,20 @@ static void wm_xr_ui_surface_draw_radial(const wmXrUiSurface &surface)
   }
 }
 
+/** Width (pixels) for the label of a radial item, inside of its sector. */
+static float wm_xr_ui_surface_radial_label_width(const wmXrUiSurface &surface, const int index)
+{
+  float center[2], inner, outer;
+  wm_xr_ui_surface_radial_geometry(surface, center, &inner, &outer);
+  const float angle = DEG2RADF(wm_xr_ui_surface_radial_item_angle(surface, index));
+  const float sector = 2.0f * float(M_PI) / float(std::max(surface.buttons_len, 3));
+  /* At the sides text runs along the ring width, at the top and bottom along the arc. */
+  const float width_side = outer - inner;
+  const float width_top = 2.0f * (inner + outer) * 0.5f * tanf(min_ff(sector * 0.5f, 1.0f));
+  const float fac = fabsf(sinf(angle));
+  return (width_top * (1.0f - fac) + width_side * fac) * 0.94f;
+}
+
 static void wm_xr_ui_surface_draw_buttons(const wmXrUiSurface &surface)
 {
   const float bg_color[4] = {0.11f, 0.11f, 0.11f, 1.0f};
@@ -389,7 +406,6 @@ static void wm_xr_ui_surface_draw_buttons(const wmXrUiSurface &surface)
 
   /* Labels. */
   BLFStyle style = BLF_default_style();
-  style.size = ui_surface_text_size;
   BLF_batch_draw_begin();
   for (int i = 0; i < surface.buttons_len; i++) {
     const wmXrUiButton &button = surface.buttons[i];
@@ -402,7 +418,15 @@ static void wm_xr_ui_surface_draw_buttons(const wmXrUiSurface &surface)
     if (surface.is_radial) {
       is_on = is_on || (i == surface.hover_button);
     }
-    const float width = BLF_width(style, button.label);
+    style.size = ui_surface_text_size;
+    float width = BLF_width(style, button.label);
+    if (surface.is_radial) {
+      const float width_max = wm_xr_ui_surface_radial_label_width(surface, i);
+      if (width > width_max) {
+        style.size = max_ff(ui_surface_text_size * width_max / width, ui_radial_text_size_min);
+        width = BLF_width(style, button.label);
+      }
+    }
     BLFDrawParams params;
     if (is_label) {
       /* Left aligned. */

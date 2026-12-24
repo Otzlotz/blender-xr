@@ -249,6 +249,49 @@ struct wmXrUiPanel {
   wmXrUiSurface toolbar;
 };
 
+/** Lists of operators in the radial menu, see `wm_xr_menu_commands.cc`. */
+enum eXrMenuOperators {
+  /** Change the selected part of a mesh. */
+  XR_MENU_OPERATORS_MESH = 0,
+  /** Change what is selected in a mesh. */
+  XR_MENU_OPERATORS_SELECT,
+  /** Selected objects. */
+  XR_MENU_OPERATORS_OBJECT,
+};
+
+/**
+ * Copies of settings that the radial menu shows, updated by #wm_xr_menu_state_update(). Only
+ * integers, so that two states can be compared as memory.
+ */
+struct wmXrMenuState {
+  /** The active object has an edit mode. */
+  int has_edit_mode;
+  /** The active object is a mesh. */
+  int is_mesh;
+  /** The active object can have modifiers / materials. */
+  int has_modifiers;
+  int has_materials;
+  /** #ToolSettings::selectmode. */
+  int select_mode;
+  /** Level of the first subdivision surface modifier, 0 if there is none or it is hidden. */
+  int subdivision;
+  /** There is such a modifier and it is shown. */
+  int use_mirror;
+  int use_bevel;
+  int use_solidify;
+  /** The mesh is shaded smooth. */
+  int is_smooth;
+  /** Proportional editing in the current mode. */
+  int proportional;
+  int proportional_connected;
+  int mesh_mirror_x;
+  /** #eDrawType of the VR view. */
+  int shading;
+  int xray;
+  int object_extras;
+  int floor;
+};
+
 /** State of all VR UI panels. */
 struct wmXrUiPanelState {
   wmXrUiPanel panels[XR_UI_PANELS_MAX];
@@ -257,6 +300,14 @@ struct wmXrUiPanelState {
   int modifier_once;
   /** Virtual modifier keys (#wmEventModifierFlag) that stay active until turned off. */
   int modifier_locked;
+
+  /**
+   * Controller that holds B/Y while the trigger uses the tools in the hands, empty if none. It
+   * counts as Shift for them. Without using a tool it was a tap, which opens the context menu.
+   */
+  char context_hold_path[64];
+  double context_hold_time;
+  bool context_hold_used;
 
   /** Virtual keyboard, shown below the panel that edits text (or where it was opened). */
   wmXrUiSurface keyboard;
@@ -292,6 +343,11 @@ struct wmXrUiPanelState {
   int radial_page;
   /** Controller that opened the radial menu, its ray selects while the button is held. */
   char radial_path[64];
+  /**
+   * Tools chosen in the radial menu go to the hand that opened it, not to the other one: when the
+   * main menu of the working hand leads to them.
+   */
+  bool radial_tools_own_hand;
   /** The menu was opened by holding the radial button: releasing it selects the hovered item. */
   bool radial_held;
   /** The radial button is down (modal actions repeat the press every update). */
@@ -306,6 +362,16 @@ struct wmXrUiPanelState {
 
   /** Wrist menu on the left hand (undo, redo, save, hide windows). */
   wmXrUiSurface wrist;
+
+  /** What was shown in the radial menu, to update it when a setting changes. */
+  wmXrMenuState radial_menu_state;
+
+  /** What the buttons of the left and right controller do, shown while looking at it. */
+  wmXrUiSurface hints[2];
+  /** Time (seconds) since when the viewer looks at the controller, 0 if not. */
+  double hints_look_time[2];
+  /** Turned off in the "View" menu. */
+  bool hints_disabled;
 
   /** Diagnostics (runtime and controller types), shown above the panel #info_panel. */
   wmXrUiSurface info;
@@ -382,12 +448,41 @@ enum eXrUiCommand {
   XR_UI_COMMAND_PREFERENCES,
   /** Render an image and show it. */
   XR_UI_COMMAND_RENDER,
+  /** Enter edit mode, or leave any other mode to object mode. */
+  XR_UI_COMMAND_MODE_TOGGLE,
+  /* Modifiers, material and view settings of the menus, see `wm_xr_menu_commands.cc`. */
+  /** The next subdivision surface level: 1, 2, 3, off. */
+  XR_UI_COMMAND_SUBDIVISION,
+  /** Add the modifier, or show and hide it if there is one already. */
+  XR_UI_COMMAND_MIRROR,
+  XR_UI_COMMAND_BEVEL,
+  XR_UI_COMMAND_SOLIDIFY,
+  /** Switch between smooth and flat shading. */
+  XR_UI_COMMAND_SHADE_SMOOTH,
+  /** Open the Properties editor with the modifiers or the material of the active object. */
+  XR_UI_COMMAND_MODIFIERS_EDIT,
+  XR_UI_COMMAND_MATERIAL_EDIT,
+  /** Proportional editing of the current mode. */
+  XR_UI_COMMAND_PROPORTIONAL,
+  XR_UI_COMMAND_PROPORTIONAL_CONNECTED,
+  /** Mirror option of the edited mesh. */
+  XR_UI_COMMAND_MESH_MIRROR_X,
+  /** How the scene is drawn in VR. */
+  XR_UI_COMMAND_VIEW_WIREFRAME,
+  XR_UI_COMMAND_VIEW_SOLID,
+  XR_UI_COMMAND_VIEW_MATERIAL,
+  XR_UI_COMMAND_VIEW_RENDERED,
+  XR_UI_COMMAND_VIEW_XRAY,
+  XR_UI_COMMAND_VIEW_OBJECT_EXTRAS,
+  XR_UI_COMMAND_VIEW_FLOOR,
   /** Activate a tool of the toolbar: the index into the VR tool list is added to this. */
   XR_UI_COMMAND_TOOL_SET_FIRST = 1000,
   /** Activate a brush: the index into the VR brush list is added to this. */
   XR_UI_COMMAND_BRUSH_SET_FIRST = 2000,
   /** Open or close an editor: the #wm_xr_editor_count() index is added to this. */
   XR_UI_COMMAND_EDITOR_FIRST = 3000,
+  /** Run an operator of the menus: the #wm_xr_menu_operator_get() index is added to this. */
+  XR_UI_COMMAND_OPERATOR_FIRST = 4000,
   /**
    * Change the snap settings of the scene: the snap element (#eSnapMode) is added to this,
    * #SCE_SNAP_TO_NONE turns snapping off.
@@ -555,6 +650,8 @@ struct wmXrToolsState {
   bool active_is_armature;
   /** Object mode of the context (#eContextObjectMode) at the last update, for the tool menu. */
   int ctx_mode;
+
+  wmXrMenuState menu;
 
   /** Tool held by the left and right hand (#eXrHandTool). */
   int hand_tool[2];
@@ -1416,12 +1513,22 @@ bool wm_xr_ui_panel_controller_is_captured(const wmXrSessionState *state,
 void wm_xr_ui_panel_draw(const wmXrSessionState *state);
 /** One-shot modifier keys are used up, e.g. by a click, key press or grab. */
 void wm_xr_ui_panel_modifier_once_clear(wmXrUiPanelState &ui);
+/**
+ * Modifier keys (#wmEventModifierFlag) for the tools in the hands: the virtual ones, and Shift
+ * while B/Y is held.
+ */
+int wm_xr_ui_panel_modifier_for_hands(const wmXrUiPanelState &ui);
 /** Stop showing a window as VR panel. */
 void wm_xr_ui_panel_window_hide(const wmWindowManager *wm, wmXrSessionState *state, wmWindow *win);
 /** Show the temporary window that opens next, e.g. the file browser of an operator. */
 void wm_xr_ui_panel_next_window_show(const wmWindowManager *wm, wmXrSessionState *state);
 /** Show a window as VR panel if not shown already. \return The panel index, -1 if all are used. */
 int wm_xr_ui_panel_window_show(wmXrSessionState *state, wmWindow *win, float ui_scale);
+/** Orientation that faces \a target from \a location (Z towards the target, Y up). */
+void wm_xr_ui_mat_facing(const float location[3],
+                         const float target[3],
+                         const float fallback_z[3],
+                         float r_mat[4][4]);
 /** Whether \a win (may be null) is shown as a panel. */
 bool wm_xr_ui_panel_window_is_shown(const wmXrSessionState *state, const wmWindow *win);
 
@@ -1456,10 +1563,32 @@ void wm_xr_editors_validate(const wmWindowManager *wm, wmXrUiPanelState &ui);
 wmWindow *wm_xr_editor_window_ensure(bContext *C, wmXrSessionState *state, int index);
 /** Show the editor in VR, or close it if it is shown already. */
 void wm_xr_editor_toggle(bContext *C, wmXrSessionState *state, int index);
+/** Show the editor in VR if it isn't already. \return Its window, null if it failed. */
+wmWindow *wm_xr_editor_show(bContext *C, wmXrSessionState *state, int index);
 /** A window that shows a node, image or animation editor should frame its content once. */
 bool wm_xr_editor_use_view_all(int index);
 /** Physical size factor of the panel. */
 float wm_xr_editor_panel_scale(int index);
+
+/* `wm_xr_menu_commands.cc` */
+
+/** Update #wmXrToolsState::menu. */
+void wm_xr_menu_state_update(const bContext *C, wmXrSessionState *state);
+/**
+ * Operator \a index of the list \a type for the radial menu.
+ * \return Index into the list of all operators (for #XR_UI_COMMAND_OPERATOR_FIRST), -1 if out of
+ * range.
+ */
+int wm_xr_menu_operator_get(eXrMenuOperators type, int index, const char **r_label);
+/** Run a command (#eXrUiCommand) of these menus. \return False if it is not one of them. */
+bool wm_xr_menu_command_exec(bContext *C, wmOperator *op, wmXrSessionState *state, int command);
+/** The radial menu stays open for the next change after this command. */
+bool wm_xr_menu_command_keeps_menu(int command);
+
+/* `wm_xr_hints.cc` */
+
+/** Labels, visibility and location of the button hints at the controllers. */
+void wm_xr_hints_update(const wmWindowManager *wm, wmXrSessionState *state);
 
 /* `wm_xr_tool_window.cc` */
 
