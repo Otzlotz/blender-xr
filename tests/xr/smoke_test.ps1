@@ -12,7 +12,7 @@ param(
   [Parameter(Mandatory)] [string]$Blender,
   [Parameter(Mandatory)] [string]$Output,
   [string]$MesaVersion = "26.3.3",
-  [string]$MesaSha256 = ""
+  [string]$MesaSha256 = "4C4480B7378BC82658DCC7C78A8E0A2CFF74490F7738E06771678B3F897FAE47"
 )
 $ErrorActionPreference = "Stop"
 
