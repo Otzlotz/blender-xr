@@ -25,6 +25,29 @@ void wm_xr_exit(wmWindowManager *wm);
 void wm_xr_session_toggle(wmWindowManager *wm, wmXrSessionExitFn session_exit_fn);
 bool wm_xr_events_handle(wmWindowManager *wm);
 
+/* `wm_xr_draw.cc` */
+
+/* While a session runs, the windows on the desktop are drawn less often. Every redraw delays the
+ * next image for the headset, and mostly nobody looks at them. */
+
+/** Before the windows are drawn. */
+void wm_xr_window_redraws_begin(wmWindowManager *wm);
+/** \return False if \a win has to wait, what is tagged for redraw stays tagged. */
+bool wm_xr_window_redraw_test(const wmWindowManager *wm, const wmWindow *win);
+/** Before \a win is drawn, its GPU context is active. Also after the session. */
+void wm_xr_window_draw_begin(wmWindowManager *wm, wmWindow *win);
+/**
+ * Drawing a 3D view of a window costs about as much as drawing the scene for one eye. While a
+ * session runs, only one is drawn per update, and each of them only some times a second.
+ * \return False if \a region (tagged for redraw) has to wait. It stays tagged.
+ */
+bool wm_xr_view3d_redraw_test(wmWindowManager *wm,
+                              const wmWindow *win,
+                              const ScrArea *area,
+                              const ARegion *region);
+/** The last result of #wm_xr_view3d_redraw_test in this update. */
+bool wm_xr_view3d_redraw_waits(const wmWindowManager *wm, const ARegion *region);
+
 /* `wm_xr_operators.cc` */
 
 void wm_xr_operatortypes_register();

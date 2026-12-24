@@ -8,6 +8,7 @@
 
 #pragma once
 
+#include <functional>
 #include <optional>
 
 #include "CLG_log.h"
@@ -724,8 +725,6 @@ struct wmXrToolWindowState {
 
   /** The view moved since the window was last redrawn. */
   bool redraw_pending;
-  /** Time of the last redraw requested for a moved view. */
-  double redraw_time;
 };
 
 /**
@@ -804,6 +803,8 @@ struct wmXrSessionState {
   wmXrGesturesState gestures;
   /** Created when needed, see `wm_xr_ray_cast.cc`. */
   struct wmXrSceneCache *scene_cache;
+  /** Created when needed, see `wm_xr_draw.cc`. */
+  struct wmXrWindowRedraws *window_redraws;
 
   /** Last known viewer pose (centroid of eyes, in world space) stored for queries. */
   GHOST_XrPose viewer_pose;
@@ -1246,7 +1247,9 @@ bool wm_xr_snap_mode_is_geometry(eSnapMode mode);
  * out: \a exclude (moved objects, their children and instances move along) and the elements with
  * selected vertices of the meshes in edit mode (they move).
  */
-wmXrSnapTargets *wm_xr_snap_targets_create(bContext *C, Span<const Object *> exclude);
+wmXrSnapTargets *wm_xr_snap_targets_create(bContext *C,
+                                           wmXrSessionState *state,
+                                           Span<const Object *> exclude);
 void wm_xr_snap_targets_free(wmXrSnapTargets *targets);
 /**
  * The pair of a moved point (\a sources, world space) and a point on the elements in \a mode that
@@ -1290,6 +1293,12 @@ void wm_xr_tools_command_event_ensure(const wmWindowManager *wm,
                                       wmXrSessionState *state,
                                       wmWindow *win);
 
+/* `wm_xr_draw.cc` */
+
+/** When the windows and their 3D views were drawn. */
+struct wmXrWindowRedraws;
+void wm_xr_window_redraws_free(wmXrSessionState *state);
+
 /* `wm_xr_ray_cast.cc` */
 
 struct BMElem;
@@ -1297,10 +1306,48 @@ struct BMFace;
 /** Lookup data of the scene for rays and touching, kept until the scene changes. */
 struct wmXrSceneCache;
 void wm_xr_scene_cache_free(wmXrSessionState *state);
+
+/** What to do if the lookup data of a large mesh has to be built first, that takes a while. */
+enum eXrLookup {
+  /** Wait for it: something is picked. */
+  XR_LOOKUP_EXACT,
+  /** Build it in the background, until then the result may be out of date or nothing is found. */
+  XR_LOOKUP_HOVER,
+  /** Like #XR_LOOKUP_HOVER, but large meshes and scenes that changed are not looked up: they
+   * change on every update, by a gesture of the other hand or an animation. */
+  XR_LOOKUP_LIVE,
+};
+
+/** The trees that are cached on a mesh in object mode. */
+enum eXrMeshTree {
+  /** #Mesh::bvh_corner_tris(). */
+  XR_MESH_TREE_RAY,
+  /** #Mesh::bvh_verts(). */
+  XR_MESH_TREE_VERTS,
+  /** #Mesh::bvh_edges(). */
+  XR_MESH_TREE_EDGES,
+  /** #Mesh::bvh_tris(). */
+  XR_MESH_TREE_TRIS,
+};
+/**
+ * Whether a tree of an evaluated mesh can be used without a noticeable delay. If not, it is built
+ * in the background and available a few updates later.
+ */
+bool wm_xr_scene_mesh_tree_ready(bContext *C,
+                                 wmXrSessionState *state,
+                                 const Mesh &mesh,
+                                 eXrMeshTree type);
+/** False if the scene has many objects and changed, it takes a while to look them up then. */
+bool wm_xr_scene_objects_ready(bContext *C, wmXrSessionState *state);
+/** Run \a fn in the background, after what was added before. It must own all data it uses. */
+void wm_xr_scene_background_run(bContext *C, wmXrSessionState *state, std::function<void()> fn);
+
 /**
  * Cast a ray (\a dir is normalized) on the visible objects and instances of the scene, including
  * the meshes in edit mode as they are drawn.
- * \param r_dist, r_location, r_normal: The surface hit (world space), only set if something was hit.
+ * \param r_is_pending: It is not known yet what is hit (never for #XR_LOOKUP_EXACT).
+ * \param r_dist, r_location, r_normal: The surface hit (world space), only valid if something was
+ * hit.
  * \return The original object that was hit or null. For instances the object that creates them.
  */
 const Object *wm_xr_scene_ray_cast(bContext *C,
@@ -1308,14 +1355,14 @@ const Object *wm_xr_scene_ray_cast(bContext *C,
                                    const float origin[3],
                                    const float dir[3],
                                    bool only_selectable,
+                                   eXrLookup lookup_type,
+                                   bool *r_is_pending,
                                    float *r_dist,
                                    float r_location[3],
                                    float r_normal[3]);
 /**
  * The vertex, edge or face (\a elem_type) of a mesh in edit mode closest to \a co, within
  * \a radius (world space). \return Null if there is none.
- * \param allow_rebuild: False while the geometry changes on every update: large meshes that
- * changed are not looked up then.
  */
 BMElem *wm_xr_scene_edit_mesh_nearest(bContext *C,
                                       wmXrSessionState *state,
@@ -1323,7 +1370,7 @@ BMElem *wm_xr_scene_edit_mesh_nearest(bContext *C,
                                       char elem_type,
                                       const float co[3],
                                       float radius,
-                                      bool allow_rebuild,
+                                      eXrLookup lookup_type,
                                       float r_location[3]);
 /** The first face of a mesh in edit mode along a ray (\a dir is normalized), null if none. */
 BMFace *wm_xr_scene_edit_mesh_ray_cast(bContext *C,
@@ -1331,7 +1378,7 @@ BMFace *wm_xr_scene_edit_mesh_ray_cast(bContext *C,
                                        Object *obedit,
                                        const float origin[3],
                                        const float dir[3],
-                                       bool allow_rebuild,
+                                       eXrLookup lookup_type,
                                        float r_location[3]);
 /**
  * Median of the selected vertices of a mesh in edit mode (world space) and their extent along
