@@ -146,7 +146,7 @@ static void popup_block_position(wmWindow *window, ARegion *butregion, Button *b
   const int center_x = (block->direction & UI_DIR_CENTER_X) ? size_x / 2 : 0;
   const int center_y = (block->direction & UI_DIR_CENTER_Y) ? size_y / 2 : 0;
 
-  const int2 win_size = WM_window_native_pixel_size(window);
+  const rcti bounds = WM_window_popup_bounds_get(window);
 
   /* Take into account maximum size so we don't have to flip on refresh. */
   const float2 max_size = {
@@ -160,21 +160,21 @@ static void popup_block_position(wmWindow *window, ARegion *butregion, Button *b
     bool left = false, right = false, top = false, down = false;
 
     /* check if there's space at all */
-    if (butrct.xmin - max_size[0] + center_x > 0.0f) {
+    if (butrct.xmin - max_size[0] + center_x > bounds.xmin) {
       left = true;
     }
-    if (butrct.xmax + max_size[0] - center_x < win_size[0]) {
+    if (butrct.xmax + max_size[0] - center_x < bounds.xmax) {
       right = true;
     }
-    if (butrct.ymin - max_size[1] + center_y > 0.0f) {
+    if (butrct.ymin - max_size[1] + center_y > bounds.ymin) {
       down = true;
     }
-    if (butrct.ymax + max_size[1] - center_y < win_size[1]) {
+    if (butrct.ymax + max_size[1] - center_y < bounds.ymax) {
       top = true;
     }
 
     if (top == 0 && down == 0) {
-      if (butrct.ymin - max_size[1] < win_size[1] - butrct.ymax - max_size[1]) {
+      if (butrct.ymin - bounds.ymin < bounds.ymax - butrct.ymax) {
         top = true;
       }
       else {
@@ -270,10 +270,10 @@ static void popup_block_position(wmWindow *window, ARegion *butregion, Button *b
     offset_y = (butrct.ymax - block->rect.ymin) - offset_overlap;
 
     if (but->type == ButtonType::Color &&
-        block->rect.ymax + offset_y > win_size[1] - UI_POPUP_MENU_TOP)
+        block->rect.ymax + offset_y > bounds.ymax - UI_POPUP_MENU_TOP)
     {
       /* Shift this down, aligning the top edge close to the window top. */
-      offset_y = win_size[1] - block->rect.ymax - UI_POPUP_MENU_TOP;
+      offset_y = bounds.ymax - block->rect.ymax - UI_POPUP_MENU_TOP;
       /* All four corners should be rounded since this no longer button-aligned. */
       block->direction = UI_DIR_CENTER_Y;
       dir1 = UI_DIR_CENTER_Y;
@@ -289,9 +289,11 @@ static void popup_block_position(wmWindow *window, ARegion *butregion, Button *b
   else if (dir1 == UI_DIR_DOWN) {
     offset_y = (butrct.ymin - block->rect.ymax) + offset_overlap;
 
-    if (but->type == ButtonType::Color && block->rect.ymin + offset_y < UI_SCREEN_MARGIN) {
+    if (but->type == ButtonType::Color &&
+        block->rect.ymin + offset_y < bounds.ymin + UI_SCREEN_MARGIN)
+    {
       /* Shift this up, aligning the bottom edge close to the window bottom. */
-      offset_y = -block->rect.ymin + UI_SCREEN_MARGIN;
+      offset_y = bounds.ymin - block->rect.ymin + UI_SCREEN_MARGIN;
       /* All four corners should be rounded since this no longer button-aligned. */
       block->direction = UI_DIR_CENTER_Y;
       dir1 = UI_DIR_CENTER_Y;
@@ -329,7 +331,7 @@ static void popup_block_position(wmWindow *window, ARegion *butregion, Button *b
 
     /* when you are outside parent button, safety there should be smaller */
 
-    const int s1 = (U.flag & USER_MENU_CLOSE_LEAVE) ? 40 * UI_SCALE_FAC : win_size[0];
+    const int s1 = (U.flag & USER_MENU_CLOSE_LEAVE) ? 40 * UI_SCALE_FAC : BLI_rcti_size_x(&bounds);
     const int s2 = 3 * UI_SCALE_FAC;
 
     /* parent button to left */
@@ -374,8 +376,8 @@ static void popup_block_position(wmWindow *window, ARegion *butregion, Button *b
 
     const bool fully_aligned_with_button = BLI_rctf_size_x(&block->rect) <=
                                            BLI_rctf_size_x(&butrct) + 1;
-    const bool off_screen_left = (block->rect.xmin < 0);
-    const bool off_screen_right = (block->rect.xmax > win_size[0]);
+    const bool off_screen_left = (block->rect.xmin < bounds.xmin);
+    const bool off_screen_right = (block->rect.xmax > bounds.xmax);
 
     if (fully_aligned_with_button) {
       /* Popup is neither left or right from the button. */
@@ -484,23 +486,23 @@ static void popup_block_clip(wmWindow *window, Block *block)
     return;
   }
 
-  const int2 win_size = WM_window_native_pixel_size(window);
+  const rcti bounds = WM_window_popup_bounds_get(window);
 
   /* shift to left if outside of view */
-  if (block->rect.xmax > win_size[0] - margin) {
-    const float xofs = win_size[0] - margin - block->rect.xmax;
+  if (block->rect.xmax > bounds.xmax - margin) {
+    const float xofs = bounds.xmax - margin - block->rect.xmax;
     block->rect.xmin += xofs;
     block->rect.xmax += xofs;
   }
   /* shift menus to right if outside of view */
-  if (block->rect.xmin < margin) {
-    const float xofs = (margin - block->rect.xmin);
+  if (block->rect.xmin < bounds.xmin + margin) {
+    const float xofs = (bounds.xmin + margin - block->rect.xmin);
     block->rect.xmin += xofs;
     block->rect.xmax += xofs;
   }
 
-  block->rect.ymin = std::max<float>(block->rect.ymin, margin);
-  block->rect.ymax = std::min<float>(block->rect.ymax, win_size[1] - UI_POPUP_MENU_TOP);
+  block->rect.ymin = std::max<float>(block->rect.ymin, bounds.ymin + margin);
+  block->rect.ymax = std::min<float>(block->rect.ymax, bounds.ymax - UI_POPUP_MENU_TOP);
 
   /* ensure menu items draw inside left/right boundary */
   const float xofs = block->rect.xmin - xmin_orig;

@@ -366,6 +366,19 @@ struct XrPoseChannelStart {
   float rot_angle;
 };
 
+/** The bone on the other side of a moved one, it follows with X-axis mirror. */
+struct XrPoseMirror {
+  Object *ob;
+  const bPoseChannel *pchan_from;
+  bPoseChannel *pchan;
+  bool is_connected;
+  /** Moves its chain with Auto IK. */
+  bool use_ik;
+  XrPoseChannelStart start;
+  /** Keeps the difference between both sides ("Relative Mirror"). */
+  float4x4 offset;
+};
+
 /** What moves of one object in edit mode. */
 struct XrTransformEdit {
   Object *ob = nullptr;
@@ -496,6 +509,15 @@ struct XrTransformData {
   /** Connected to the parent: the head stays, the bone turns towards the hand. */
   Vector<bool> pchan_connected;
   Vector<XrPoseChannelStart> pchan_channels;
+  Vector<XrPoseMirror> pchan_mirrors;
+  /** Auto IK: the bone pulls its chain, its tail follows the hand. */
+  Vector<bool> pchan_use_ik;
+  /** Tail of the bone at the start (world space). */
+  Vector<float3> pchan_ik_start;
+  /** Armatures with temporary IK constraints, until the grab ends. */
+  Vector<Object *> ik_objects;
+  /** The bones of the chains, once they have the result. */
+  Vector<std::pair<Object *, bPoseChannel *>> ik_changed;
 
   /** Grabbed a handle: `type * 3 + axis` (#eXrHandleType), -1 if none. */
   int handle = -1;
@@ -585,6 +607,11 @@ static void wm_xr_transform_start_store(XrTransformData *data, const float frame
   for (int i = 0; i < data->pchans.size(); i++) {
     data->pchan_start[i] = data->pchan_objects[i]->object_to_world() *
                            float4x4(data->pchans[i]->pose_mat);
+    if (data->pchan_use_ik[i]) {
+      data->pchan_ik_start[i] = math::transform_point(
+          data->pchan_objects[i]->object_to_world(),
+          float3(ed::transform::pose_auto_ik_target_get(*data->pchans[i])));
+    }
   }
   data->edit_delta_start = data->edit_delta;
 }
@@ -699,6 +726,94 @@ static bool wm_xr_tools_pose_mode(const bContext *C)
   return obact && (obact->mode & OB_MODE_POSE) && obact->type == OB_ARMATURE && obact->pose;
 }
 
+static XrPoseChannelStart wm_xr_pose_channel_start_get(const bPoseChannel &pchan)
+{
+  return {float3(pchan.loc),
+          float3(pchan.scale),
+          float3(pchan.eul),
+          float3(pchan.rotAxis),
+          float4(pchan.quat),
+          pchan.rotAngle};
+}
+
+static void wm_xr_pose_channel_start_restore(const XrPoseChannelStart &start, bPoseChannel &pchan)
+{
+  copy_v3_v3(pchan.loc, start.loc);
+  copy_v3_v3(pchan.scale, start.scale);
+  copy_v3_v3(pchan.eul, start.eul);
+  copy_v3_v3(pchan.rotAxis, start.rot_axis);
+  copy_qt_qt(pchan.quat, start.quat);
+  pchan.rotAngle = start.rot_angle;
+}
+
+/** The channels of a bone as matrix, mirrored to the other side. */
+static float4x4 wm_xr_pose_mirror_matrix(Object &ob, const bPoseChannel &pchan)
+{
+  float4x4 flip = float4x4::identity();
+  flip[0][0] = -1.0f;
+  float4x4 mat;
+  BKE_pchan_to_mat4(bke::PChanBoneConst(&pchan, pchan.bone_get(ob)), mat.ptr());
+  return flip * mat * flip;
+}
+
+/** With "X-Axis Mirror" of the pose, the bones on the other side follow, like the transform. */
+static void wm_xr_pose_mirror_init(XrTransformData *data)
+{
+  for (const int i : data->pchans.index_range()) {
+    Object *ob = data->pchan_objects[i];
+    if (!(ob->pose->flag & POSE_MIRROR_EDIT)) {
+      continue;
+    }
+    const bPoseChannel *pchan_from = data->pchans[i];
+    /* Both sides are selected: the first one leads. */
+    if (std::any_of(data->pchan_mirrors.begin(),
+                    data->pchan_mirrors.end(),
+                    [&](const XrPoseMirror &mirror) { return mirror.pchan == pchan_from; }))
+    {
+      continue;
+    }
+    bPoseChannel *pchan = BKE_pose_channel_get_mirrored(ob->pose, pchan_from->name);
+    if (!pchan) {
+      continue;
+    }
+    const Bone *bone = pchan->bone_get(*ob);
+    XrPoseMirror mirror{};
+    mirror.use_ik = data->pchan_use_ik[i] && ed::transform::pose_auto_ik_target_get(*pchan);
+    mirror.ob = ob;
+    mirror.pchan_from = pchan_from;
+    mirror.pchan = pchan;
+    mirror.is_connected = pchan->parent && bone && (bone->flag & BONE_CONNECTED);
+    mirror.start = wm_xr_pose_channel_start_get(*pchan);
+    mirror.offset = float4x4::identity();
+    if (ob->pose->flag & POSE_MIRROR_RELATIVE) {
+      float4x4 mat;
+      BKE_pchan_to_mat4(bke::PChanBoneConst(pchan, bone), mat.ptr());
+      mirror.offset = mat * math::invert(wm_xr_pose_mirror_matrix(*ob, *pchan_from));
+    }
+    data->pchan_mirrors.append(mirror);
+  }
+}
+
+static void wm_xr_pose_mirror_apply(const XrTransformData *data)
+{
+  for (const XrPoseMirror &mirror : data->pchan_mirrors) {
+    if (mirror.use_ik) {
+      float *target = ed::transform::pose_auto_ik_target_get(*mirror.pchan);
+      copy_v3_v3(
+          target,
+          ed::transform::pose_auto_ik_target_get(*const_cast<bPoseChannel *>(mirror.pchan_from)));
+      target[0] = -target[0];
+      continue;
+    }
+    const float4x4 mat = mirror.offset * wm_xr_pose_mirror_matrix(*mirror.ob, *mirror.pchan_from);
+    float loc[3], rot[3][3], scale[3];
+    mat4_to_loc_rot_size(loc, rot, scale, mat.ptr());
+    BKE_pchan_protected_location_set(mirror.pchan, loc);
+    BKE_pchan_protected_rotation_set(mirror.pchan, rot);
+    BKE_pchan_protected_scale_set(mirror.pchan, scale);
+  }
+}
+
 /** Pose mode: the selected bones whose parents are not selected (those move along). */
 static bool wm_xr_transform_data_init_pose(bContext *C, XrTransformData *data)
 {
@@ -733,13 +848,31 @@ static bool wm_xr_transform_data_init_pose(bContext *C, XrTransformData *data)
   }
   data->pchan_start.resize(data->pchans.size());
   for (const bPoseChannel *pchan : data->pchans) {
-    data->pchan_channels.append({float3(pchan->loc),
-                                 float3(pchan->scale),
-                                 float3(pchan->eul),
-                                 float3(pchan->rotAxis),
-                                 float4(pchan->quat),
-                                 pchan->rotAngle});
+    data->pchan_channels.append(wm_xr_pose_channel_start_get(*pchan));
   }
+
+  /* Auto IK is for moving, like the transform. */
+  data->pchan_use_ik.append_n_times(false, data->pchans.size());
+  data->pchan_ik_start.append_n_times(float3(0.0f), data->pchans.size());
+  if (data->handle == -1 || data->handle / 3 == XR_HANDLE_MOVE) {
+    for (const int i : data->pchans.index_range()) {
+      Object *ob = data->pchan_objects[i];
+      if (!data->ik_objects.contains(ob) &&
+          ed::transform::pose_auto_ik_begin(
+              *CTX_data_main(C), *ob, CTX_data_scene(C)->toolsettings->autoik_chainlen))
+      {
+        data->ik_objects.append(ob);
+      }
+    }
+    for (const int i : data->pchans.index_range()) {
+      if (ed::transform::pose_auto_ik_target_get(*data->pchans[i])) {
+        data->pchan_use_ik[i] = true;
+        /* The chain follows, it is not held by its parent. */
+        data->pchan_connected[i] = false;
+      }
+    }
+  }
+  wm_xr_pose_mirror_init(data);
   return !data->pchans.is_empty();
 }
 
@@ -1328,6 +1461,13 @@ static void wm_xr_transform_write(bContext *C, XrTransformData *data, Span<float
       if (!bone) {
         continue;
       }
+      if (data->pchan_use_ik[i]) {
+        const float3 target = math::transform_point(ob->world_to_object() * ends[i] *
+                                                        math::invert(data->pchan_start[i]),
+                                                    data->pchan_ik_start[i]);
+        copy_v3_v3(ed::transform::pose_auto_ik_target_get(*pchan), target);
+        continue;
+      }
       /* World to pose space, then to the bone's own channels, respecting its locks. */
       const float4x4 pose_mat = ob->world_to_object() * ends[i];
       float local[4][4];
@@ -1340,6 +1480,7 @@ static void wm_xr_transform_write(bContext *C, XrTransformData *data, Span<float
       BKE_pchan_protected_rotation_set(pchan, rot);
       BKE_pchan_protected_scale_set(pchan, size);
     }
+    wm_xr_pose_mirror_apply(data);
     Object *ob_prev = nullptr;
     for (Object *ob : data->pchan_objects) {
       if (ob != ob_prev) {
@@ -1461,10 +1602,38 @@ static void wm_xr_transform_record_restore(bContext *C, XrTransformData *data)
   WM_event_add_notifier(C, NC_ANIMATION | ND_KEYFRAME | NA_EDITED, nullptr);
 }
 
+/** Remove the temporary IK constraints. \param apply: Give the bones the pose of the chains. */
+static void wm_xr_transform_ik_end(bContext *C, XrTransformData *data, const bool apply)
+{
+  if (data->ik_objects.is_empty()) {
+    return;
+  }
+  Main *bmain = CTX_data_main(C);
+  if (apply) {
+    /* The solved chains with the last location of the hand. */
+    CTX_data_ensure_evaluated_depsgraph(C);
+  }
+  for (Object *ob : data->ik_objects) {
+    /* Undo or loading a file may have removed the armature. */
+    if (BLI_findindex(&bmain->objects, ob) == -1 || ob->type != OB_ARMATURE || !ob->pose) {
+      continue;
+    }
+    for (bPoseChannel *pchan : ed::transform::pose_auto_ik_end(*bmain, *ob, apply)) {
+      data->ik_changed.append({ob, pchan});
+    }
+    WM_event_add_notifier(C, NC_OBJECT | ND_POSE, ob);
+  }
+  data->ik_objects.clear();
+}
+
 /** Go back to the state before the grab. */
 static void wm_xr_transform_restore(bContext *C, XrTransformData *data)
 {
+  wm_xr_transform_ik_end(C, data, false);
   wm_xr_transform_record_restore(C, data);
+  for (const XrPoseMirror &mirror : data->pchan_mirrors) {
+    wm_xr_pose_channel_start_restore(mirror.start, *mirror.pchan);
+  }
   if (data->is_edit) {
     wm_xr_transform_restore_edit(C, data);
     if (data->is_extruded) {
@@ -1474,13 +1643,7 @@ static void wm_xr_transform_restore(bContext *C, XrTransformData *data)
   }
   for (const int i : data->pchans.index_range()) {
     bPoseChannel *pchan = data->pchans[i];
-    const XrPoseChannelStart &start = data->pchan_channels[i];
-    copy_v3_v3(pchan->loc, start.loc);
-    copy_v3_v3(pchan->scale, start.scale);
-    copy_v3_v3(pchan->eul, start.eul);
-    copy_v3_v3(pchan->rotAxis, start.rot_axis);
-    copy_qt_qt(pchan->quat, start.quat);
-    pchan->rotAngle = start.rot_angle;
+    wm_xr_pose_channel_start_restore(data->pchan_channels[i], *pchan);
     Object *ob = data->pchan_objects[i];
     DEG_id_tag_update(&ob->id, ID_RECALC_GEOMETRY);
     WM_event_add_notifier(C, NC_OBJECT | ND_POSE, ob);
@@ -1644,7 +1807,11 @@ static void wm_xr_transform_snap_init(bContext *C, XrTransformData *data)
      * are left out: they move or deform with the bones. */
     for (int i = 0; i < data->pchans.size(); i++) {
       if (!data->pchan_connected[i]) {
-        data->snap_sources.append(float3(0.0f));
+        /* Auto IK moves the tail. */
+        data->snap_sources.append(data->pchan_use_ik[i] ?
+                                      math::transform_point(math::invert(data->pchan_start[i]),
+                                                            data->pchan_ik_start[i]) :
+                                      float3(0.0f));
         data->snap_source_items.append(i);
       }
       exclude.append_non_duplicates(data->pchan_objects[i]);
@@ -1729,7 +1896,10 @@ static Vector<float3> wm_xr_transform_snap_points(bContext *C,
       if (!data->pchans.is_empty() && data->pchan_connected[i]) {
         continue;
       }
-      const float3 co = ends[i].location();
+      const float3 co = (!data->pchans.is_empty() && data->pchan_use_ik[i]) ?
+                            math::transform_point(ends[i] * math::invert(data->pchan_start[i]),
+                                                  data->pchan_ik_start[i]) :
+                            ends[i].location();
       if (source == SCE_SNAP_SOURCE_ACTIVE &&
           (data->pchans.is_empty() ? data->objects[i] == obact : data->pchans[i] == pchan_active))
       {
@@ -2120,12 +2290,31 @@ static void wm_xr_transform_autokey(bContext *C, XrTransformData *data)
   }
   for (int i = 0; i < data->pchans.size(); i++) {
     bPoseChannel *pchan = data->pchans[i];
+    if (data->pchan_use_ik[i]) {
+      continue;
+    }
     animrig::autokeyframe_pose_channel(
         C,
         scene,
         data->pchan_objects[i],
         pchan,
         wm_xr_transform_key_paths(pchan->rotmode, !data->pchan_connected[i]),
+        0);
+  }
+  for (const auto &[ob, pchan] : data->ik_changed) {
+    animrig::autokeyframe_pose_channel(
+        C, scene, ob, pchan, wm_xr_transform_key_paths(pchan->rotmode, false), 0);
+  }
+  for (const XrPoseMirror &mirror : data->pchan_mirrors) {
+    if (mirror.use_ik) {
+      continue;
+    }
+    animrig::autokeyframe_pose_channel(
+        C,
+        scene,
+        mirror.ob,
+        mirror.pchan,
+        wm_xr_transform_key_paths(mirror.pchan->rotmode, !mirror.is_connected),
         0);
   }
   for (Object *ob : data->objects) {
@@ -2140,10 +2329,46 @@ static void wm_xr_transform_autokey(bContext *C, XrTransformData *data)
   WM_event_add_notifier(C, NC_ANIMATION | ND_KEYFRAME | NA_EDITED, nullptr);
 }
 
+/** "Auto Merge" of the tool settings: merge the moved vertices with others, like the transform. */
+static void wm_xr_transform_automerge(bContext *C, XrTransformData *data)
+{
+  const ToolSettings &ts = *CTX_data_scene(C)->toolsettings;
+  if (!data->is_edit || !(ts.automerge & AUTO_MERGE)) {
+    return;
+  }
+  for (const std::unique_ptr<XrTransformEdit> &edit : data->edits) {
+    if (edit->ob->type != OB_MESH) {
+      continue;
+    }
+    EditMesh *em = BKE_editmesh_from_object(edit->ob);
+    BMesh *bm = em->bm;
+    const bool has_face_select = bm->totfacesel != 0;
+    BM_mesh_elem_hflag_disable_all(bm, BM_VERT, BM_ELEM_TAG, false);
+    for (const XrMirrorVert &mirror : edit->verts_mirror) {
+      BM_elem_flag_enable(mirror.vert, BM_ELEM_TAG);
+    }
+    const char hflag = BM_ELEM_SELECT | BM_ELEM_TAG;
+    /* Merged vertices are freed. */
+    edit->deform.clear();
+    edit->verts.clear();
+    edit->verts_mirror.clear();
+    if (ts.automerge & AUTO_MERGE_AND_SPLIT) {
+      EDBM_automerge_and_split(edit->ob, true, true, true, hflag, ts.doublimit);
+    }
+    else {
+      EDBM_automerge(edit->ob, true, hflag, ts.doublimit, false);
+    }
+    if (has_face_select && em->selectmode == SCE_SELECT_FACE) {
+      EDBM_selectmode_flush_ex(bm, SCE_SELECT_EDGE);
+    }
+  }
+}
+
 static void wm_xr_transform_uninit(bContext *C, wmOperator *op)
 {
   XrTransformData *data = static_cast<XrTransformData *>(op->customdata);
   if (data) {
+    wm_xr_transform_ik_end(C, data, false);
     wm_xr_transform_snap_uninit(data);
   }
   if (wmXrSessionState *state = wm_xr_tools_state_get(C)) {
@@ -2365,7 +2590,9 @@ static bool wm_xr_transform_grab_finish(bContext *C,
     /* Catch up if the last input was skipped. */
     wm_xr_transform_apply(C, op, data, actiondata);
   }
+  wm_xr_transform_ik_end(C, data, true);
   wm_xr_transform_autokey(C, data);
+  wm_xr_transform_automerge(C, data);
   ED_undo_push(C,
                data->is_edit            ? "XR Transform Mesh" :
                !data->pchans.is_empty() ? "XR Transform Pose" :

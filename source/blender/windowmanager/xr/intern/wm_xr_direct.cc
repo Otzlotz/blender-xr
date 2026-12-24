@@ -1114,6 +1114,10 @@ int wm_xr_direct_grab_select(bContext *C,
   if (!result.hover.is_selected) {
     wm_xr_direct_select(C, result, toggle, false);
   }
+  else if (result.hover.type == XR_HOVER_POINT && result.point.circle != XrElementCircle::None) {
+    /* Choose what scaling the element changes. */
+    wm_xr_points_select(C, *result.ob, result.point, true);
+  }
   return result.hover.type;
 }
 

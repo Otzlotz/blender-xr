@@ -1478,6 +1478,7 @@ static ARegion *tooltip_create_with_data(bContext *C,
 {
   wmWindow *win = CTX_wm_window(C);
   const int2 win_size = WM_window_native_pixel_size(win);
+  const rcti bounds = WM_window_popup_bounds_get(win);
   rcti rect_i;
   FontFlags font_flag = BLF_NONE;
 
@@ -1579,10 +1580,10 @@ static ARegion *tooltip_create_with_data(bContext *C,
       init_rect.ymin = init_rect_overlap->ymin - pad;
       init_rect.ymax = init_rect_overlap->ymax + pad;
       rcti rect_clamp;
-      rect_clamp.xmin = pad_x + pad;
-      rect_clamp.xmax = win_size[0] - pad_x - pad;
-      rect_clamp.ymin = pad_y + pad;
-      rect_clamp.ymax = win_size[1] - pad_y - pad;
+      rect_clamp.xmin = bounds.xmin + pad_x + pad;
+      rect_clamp.xmax = bounds.xmax - pad_x - pad;
+      rect_clamp.ymin = bounds.ymin + pad_y + pad;
+      rect_clamp.ymax = bounds.ymax - pad_y - pad;
       /* try right. */
       const int size_x = BLI_rcti_size_x(&rect_i);
       const int size_y = BLI_rcti_size_y(&rect_i);
@@ -1664,10 +1665,10 @@ static ARegion *tooltip_create_with_data(bContext *C,
       const int clamp_pad_x = int((5.0f * UI_SCALE_FAC) + (pad_x * 0.5f));
       const int clamp_pad_y = int((7.0f * UI_SCALE_FAC) + (pad_y * 0.5f));
       rcti rect_clamp;
-      rect_clamp.xmin = clamp_pad_x;
-      rect_clamp.xmax = win_size[0] - clamp_pad_x;
-      rect_clamp.ymin = clamp_pad_y;
-      rect_clamp.ymax = win_size[1] - clamp_pad_y;
+      rect_clamp.xmin = bounds.xmin + clamp_pad_x;
+      rect_clamp.xmax = bounds.xmax - clamp_pad_x;
+      rect_clamp.ymin = bounds.ymin + clamp_pad_y;
+      rect_clamp.ymax = bounds.ymax - clamp_pad_y;
       int offset_dummy[2];
       BLI_rcti_clamp(&rect_i, &rect_clamp, offset_dummy);
     }
@@ -1676,14 +1677,14 @@ static ARegion *tooltip_create_with_data(bContext *C,
 #undef USE_ALIGN_Y_CENTER
 
   if (BLI_rcti_isect_pt(&rect_i, init_position[0], init_position[1]) &&
-      rect_i.ymin < (win_size[1] / 4))
+      rect_i.ymin < bounds.ymin + (win_size[1] / 4))
   {
     /* Near bottom and overlapping mouse and highlighted item. */
     BLI_rcti_translate(&rect_i, 0, h * 3);
   }
-  else if (init_position[1] < UI_UNIT_Y) {
+  else if (init_position[1] < bounds.ymin + UI_UNIT_Y) {
     /* At the very bottom. */
-    BLI_rcti_translate(&rect_i, 0, UI_UNIT_Y - init_position[1]);
+    BLI_rcti_translate(&rect_i, 0, bounds.ymin + UI_UNIT_Y - init_position[1]);
   }
 
   /* add padding */

@@ -10,10 +10,12 @@
 
 #include "BLI_math_vector_types.hh"
 #include "BLI_sys_types.hh"
+#include "BLI_vector.hh"
 
 namespace blender {
 
 struct BMesh;
+struct bPoseChannel;
 
 /* ******************* Registration Function ********************** */
 
@@ -265,6 +267,22 @@ bool snap_sequencer_calc_drag_drop(Scene *scene,
                                    float2 *r_snap_point);
 
 void snap_sequencer_draw_drag_drop(Scene *scene, ARegion *region, const float2 snap_point);
+
+/* `transform_convert_armature.cc` */
+
+/**
+ * "Auto IK" of the pose for moving the selected bones without a transform operator: adds temporary
+ * IK constraints. \return False if the option is off or no chain moves.
+ */
+bool pose_auto_ik_begin(Main &bmain, Object &ob, short chain_length);
+/** Location (pose space) the end of the chain of a bone is pulled to, null if it has none. */
+float *pose_auto_ik_target_get(bPoseChannel &pchan);
+/**
+ * Remove the temporary constraints.
+ * \param apply: Transfer the evaluated pose of the chains to their bones first.
+ * \return The bones that were changed.
+ */
+Vector<bPoseChannel *> pose_auto_ik_end(Main &bmain, Object &ob, bool apply);
 
 }  // namespace ed::transform
 }  // namespace blender

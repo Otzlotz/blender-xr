@@ -149,6 +149,8 @@ struct CurvesTransformData {
  * Change the chain-length of auto-IK.
  */
 void transform_autoik_update(TransInfo *t, short mode);
+/** Change the length of the temporary IK chain of a bone. \return True if it changed. */
+bool pchan_autoik_adjust(bPoseChannel *pchan, short chainlen);
 int special_transform_moving(TransInfo *t);
 /**
  * Inserting keys, point-cache, redraw events.

@@ -942,23 +942,21 @@ static void searchbox_region_layout_fn(const bContext *C, ARegion *region)
 
     BLI_rcti_translate(&rect_i, butregion->winrct.xmin, butregion->winrct.ymin);
 
-    int winx = WM_window_native_pixel_x(win);
-    // winy = WM_window_pixels_y(win);  /* UNUSED */
-    // wm_window_get_size(win, &winx, &winy);
+    const rcti bounds = WM_window_popup_bounds_get(win);
 
-    if (rect_i.xmax > winx) {
+    if (rect_i.xmax > bounds.xmax) {
       /* super size */
-      if (rect_i.xmax > winx + rect_i.xmin) {
-        rect_i.xmax = winx;
-        rect_i.xmin = 0;
+      if (BLI_rcti_size_x(&rect_i) > BLI_rcti_size_x(&bounds)) {
+        rect_i.xmax = bounds.xmax;
+        rect_i.xmin = bounds.xmin;
       }
       else {
-        rect_i.xmin -= rect_i.xmax - winx;
-        rect_i.xmax = winx;
+        rect_i.xmin -= rect_i.xmax - bounds.xmax;
+        rect_i.xmax = bounds.xmax;
       }
     }
 
-    if (rect_i.ymin < 0) {
+    if (rect_i.ymin < bounds.ymin) {
       int newy1 = but->rect.ymax + ofsy;
 
       if (butregion->v2d.cur.xmin != butregion->v2d.cur.xmax) {

@@ -117,6 +117,10 @@ enum eXrUiButtonFlag {
   XR_UI_BUTTON_LOCKED = (1 << 1),
   /** Text only, can't be pressed. */
   XR_UI_BUTTON_LABEL = (1 << 2),
+  /** Text only: marked with the color of a report. */
+  XR_UI_BUTTON_INFO = (1 << 3),
+  XR_UI_BUTTON_WARNING = (1 << 4),
+  XR_UI_BUTTON_ERROR = (1 << 5),
 };
 
 struct wmXrUiButton {
@@ -124,7 +128,7 @@ struct wmXrUiButton {
   int id;
   /** Location in surface pixels, origin at the bottom left. */
   rcti rect;
-  char label[32];
+  char label[128];
   /** #eXrUiButtonFlag. */
   int flag;
 };
@@ -179,6 +183,12 @@ struct wmXrUiPanel {
   GPUOffScreen *offscreen;
   /** Size of #offscreen (window size in pixels) when it was last updated. */
   int win_size[2];
+  /**
+   * Menus and other pop-ups of the window, drawn slightly in front of it. They can extend past its
+   * borders: #popup_rect is the covered part of the window coordinates, empty if there are none.
+   */
+  GPUOffScreen *popup_offscreen;
+  rcti popup_rect;
 
   /** Whether #mat_base is set, the panel is placed lazily once the viewer pose is known. */
   bool is_placed;
@@ -265,6 +275,8 @@ struct wmXrUiPanelState {
   /** The keyboard was opened with the toolbar button (and is not only shown for text editing). */
   bool keyboard_forced;
   bool keyboard_shift;
+  /** The keyboard was hidden while editing a text object, it stays hidden until that ends. */
+  bool keyboard_text_hidden;
 
   /** All panels are hidden (toggled with the wrist menu), widgets of the hands stay. */
   bool panels_hidden;
@@ -285,6 +297,25 @@ struct wmXrUiPanelState {
   char drag_path[64];
   /** Panel that gets the events of the drag, -1 for the scene (VR Tool View). */
   int drag_panel;
+
+  /**
+   * Window in which an eyedropper runs, null if none. It gets all events of the controller
+   * #eyedropper_path, also while that points at the scene or another window: then the location to
+   * pick from is #eyedropper_xy in #eyedropper_target.
+   */
+  wmWindow *eyedropper_win;
+  char eyedropper_path[64];
+  wmWindow *eyedropper_target;
+  int eyedropper_xy[2];
+  /** The trigger is held to pick. */
+  bool eyedropper_is_pressed;
+  /** The view of the VR Tool View follows the controller for the eyedropper. */
+  bool eyedropper_in_scene;
+
+  /** Reports, hints and values of running operators, see `wm_xr_message.cc`. */
+  wmXrUiSurface message;
+  /** Controller that was used last, the message is shown at that hand. */
+  char message_path[64];
 
   /** Radial menu (#eXrUiRadialMenu), opened at the controller #radial_path. */
   wmXrUiSurface radial;
@@ -640,6 +671,10 @@ struct wmXrToolWindowState {
   bool panel_requested;
   /** The panel was shown once for using the toolbar tools (it may be closed since). */
   bool panel_offered;
+  /** A text object is in edit mode. */
+  bool is_text_edit;
+  /** The panel is only shown for typing into a text object. */
+  bool panel_for_text;
   /** The panel is only shown for a menu that is open in the window. */
   bool panel_for_popup;
   /** Updates since the menu closed, the next one may open right away (sub-menus, dialogs). */
@@ -671,6 +706,10 @@ struct wmXrToolWindowState {
   char drag_path[64];
   /** The view and cursor followed the drag, so it can be dropped. */
   bool drag_is_ready;
+  /** Bounding box of a dragged object where it would be dropped (world space). */
+  bool drag_has_box;
+  float drag_box_mat[4][4];
+  float drag_box_dimensions[3];
   /** Controller that holds a mouse button, empty if none. */
   char press_path[64];
   /** #LEFTMOUSE or #RIGHTMOUSE. */
@@ -1116,6 +1155,9 @@ void wm_xr_disable_passthrough(void *customdata);
 /* `wm_xr_ui_surface.cc` */
 
 /** Remove all buttons and set the size (pixels) and scale (base space units per pixel). */
+/** Text height of button labels, in surface pixels. */
+static constexpr float wm_xr_ui_surface_text_size = 20.0f;
+
 void wm_xr_ui_surface_reset(wmXrUiSurface &surface, int width, int height, float px_size);
 /** \return Index of the new button, -1 if the surface is full. */
 int wm_xr_ui_surface_button_add(
@@ -1417,6 +1459,15 @@ void wm_xr_ui_panel_draw(const wmXrSessionState *state);
 /** One-shot modifier keys are used up, e.g. by a click, key press or grab. */
 void wm_xr_ui_panel_modifier_once_clear(wmXrUiPanelState &ui);
 /** Stop showing a window as VR panel. */
+/** A modal operator (moving nodes, box select, ...) runs in the window. */
+bool wm_xr_ui_panel_window_modal_running(const wmWindow *win);
+/** Size of a pixel of the VR-only widgets of a panel, in base space units. */
+float wm_xr_ui_panel_px_size_get(const wmXrUiPanel &panel);
+/** Orientation that faces \a target from \a location (Z towards the target, Y up). */
+void wm_xr_ui_mat_facing(const float location[3],
+                         const float target[3],
+                         const float fallback_z[3],
+                         float r_mat[4][4]);
 void wm_xr_ui_panel_window_hide(const wmWindowManager *wm, wmXrSessionState *state, wmWindow *win);
 /** Show the temporary window that opens next, e.g. the file browser of an operator. */
 void wm_xr_ui_panel_next_window_show(const wmWindowManager *wm, wmXrSessionState *state);
@@ -1435,6 +1486,11 @@ int wm_xr_tools_toolbar_count(int ctx_mode);
  * #XR_UI_COMMAND_TOOL_SET_FIRST command), -1 if out of range.
  */
 int wm_xr_tools_toolbar_get(int ctx_mode, int index, const char **r_idname, const char **r_label);
+
+/* `wm_xr_message.cc` */
+
+/** Update the message: reports, and the hints and values of running operators. */
+void wm_xr_message_update(const wmWindowManager *wm, wmXrSessionState *state);
 
 /* `wm_xr_editors.cc` */
 
@@ -1473,6 +1529,8 @@ bool wm_xr_tool_window_operator_running(const wmWindowManager *wm);
 void wm_xr_tool_window_drag_set(wmXrSessionState *state, const char *subaction_path);
 /** Drop it where the ray points. \return False if the window was not ready yet. */
 bool wm_xr_tool_window_drag_drop(wmXrSessionState *state);
+/** Location in the window of what is dragged, false if its view doesn't follow the drag yet. */
+bool wm_xr_tool_window_drag_cursor_get(const wmXrSessionState *state, int r_xy[2]);
 void wm_xr_tool_window_open(bContext *C, wmXrSessionState *state);
 /** Per actions update: view and cursor of the tool window follow the pointing controller. */
 void wm_xr_tool_window_update(bContext *C, wmXrSessionState *state);

@@ -687,9 +687,17 @@ static void wm_xr_tool_window_panel_update(const wmWindowManager *wm,
 {
   wmXrToolWindowState &tw = state->tool_window;
   if (tw.panel_requested) {
+    if (!wm_xr_tool_window_panel_shown(state)) {
+      tw.panel_for_text = tw.is_text_edit;
+    }
     tw.panel_requested = false;
     tw.panel_for_popup = false;
     wm_xr_ui_panel_window_show(state, win, tool_window_ui_scale);
+    return;
+  }
+  if (tw.panel_for_text && !tw.is_text_edit && !tw.has_popup) {
+    tw.panel_for_text = false;
+    wm_xr_ui_panel_window_hide(wm, state, win);
     return;
   }
   if (tw.has_popup) {
@@ -826,6 +834,16 @@ static void wm_xr_tool_window_drag_move(bContext *C,
         nullptr, C, region, int2(xy[0] - region->winrct.xmin, xy[1] - region->winrct.ymin));
     wm_xr_tool_window_context_restore(C, prev);
   }
+
+  /* The bounding box that is drawn at the cursor on the desktop. */
+  const V3DSnapCursorState *snap_state = ED_view3d_cursor_snap_state_active_get();
+  tw.drag_has_box = snap_state && snap_state->draw_box;
+  if (tw.drag_has_box) {
+    const V3DSnapCursorData *snap_data = ED_view3d_cursor_snap_data_get();
+    copy_m4_m3(tw.drag_box_mat, snap_data->plane_omat);
+    copy_v3_v3(tw.drag_box_mat[3], snap_data->loc);
+    copy_v3_v3(tw.drag_box_dimensions, snap_state->box_dimensions);
+  }
 }
 
 void wm_xr_tool_window_drag_set(wmXrSessionState *state, const char *subaction_path)
@@ -838,6 +856,17 @@ void wm_xr_tool_window_drag_set(wmXrSessionState *state, const char *subaction_p
   }
   STRNCPY(tw.drag_path, subaction_path);
   tw.drag_is_ready = false;
+  tw.drag_has_box = false;
+}
+
+bool wm_xr_tool_window_drag_cursor_get(const wmXrSessionState *state, int r_xy[2])
+{
+  const wmXrToolWindowState &tw = state->tool_window;
+  if (!tw.win || !tw.drag_path[0] || !tw.drag_is_ready) {
+    return false;
+  }
+  copy_v2_v2_int(r_xy, tw.cursor_xy);
+  return true;
 }
 
 bool wm_xr_tool_window_drag_drop(wmXrSessionState *state)
@@ -888,6 +917,13 @@ void wm_xr_tool_window_update(bContext *C, wmXrSessionState *state)
      * the hand it would only be in the way, the radial menu shows it. */
     tw.panel_requested = true;
   }
+
+  /* The text and the keyboard to type it are at the window. */
+  const bool is_text_edit = state->tools.ctx_mode == CTX_MODE_EDIT_TEXT;
+  if (is_text_edit && !tw.is_text_edit) {
+    tw.panel_requested = true;
+  }
+  tw.is_text_edit = is_text_edit;
 
   if (!win) {
     /* Opened with a context by #WM_OT_xr_ui_command. */
@@ -1258,7 +1294,20 @@ bool wm_xr_tool_window_cursor_get(const wmXrSessionState *state,
                                   int r_xy[2])
 {
   const wmXrToolWindowState &tw = state->tool_window;
-  if (!tw.win || tw.win != win || !tw.has_cursor) {
+  if (!tw.win || tw.win != win) {
+    return false;
+  }
+  if (tw.is_text_edit) {
+    /* Typed text goes to the 3D viewport, wherever the ray points. */
+    ScrArea *area;
+    ARegion *region;
+    View3D *v3d;
+    if (wm_xr_tool_window_view_get(tw.win, &area, &region, &v3d)) {
+      wm_xr_tool_window_region_center(region, r_xy);
+      return true;
+    }
+  }
+  if (!tw.has_cursor) {
     return false;
   }
   copy_v2_v2_int(r_xy, tw.cursor_xy);
@@ -1453,6 +1502,26 @@ static void wm_xr_tool_window_drag_draw(const wmXrToolWindowState &tw, const flo
   }
   else {
     negate_v3_v3(normal, tw.view_mat[2]);
+  }
+  if (tw.drag_has_box) {
+    const float *size = tw.drag_box_dimensions;
+    float3 corners[8];
+    for (int i = 0; i < 8; i++) {
+      /* The object stands on the surface. */
+      const float corner[3] = {(i & 1) ? size[0] : -size[0],
+                               (i & 2) ? size[1] : -size[1],
+                               (i & 4) ? size[2] * 2.0f : 0.0f};
+      mul_v3_m4v3(corners[i], tw.drag_box_mat, corner);
+    }
+    const float *color = wmXrUiPanelState::hover_color;
+    for (const int i : {0, 4}) {
+      wm_xr_tool_window_lines_draw(
+          {corners[i], corners[i + 1], corners[i + 3], corners[i + 2]}, true, color);
+    }
+    for (int i = 0; i < 4; i++) {
+      wm_xr_tool_window_lines_draw({corners[i], corners[i + 4]}, false, color);
+    }
+    return;
   }
   for (const float radius : {0.01f, 0.04f}) {
     Vector<float3> points;

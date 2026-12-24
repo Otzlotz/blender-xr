@@ -142,6 +142,10 @@ static constexpr float ui_panel_widget_gap = 0.01f;
 static constexpr float ui_panel_handle_size = 0.035f;
 /** Interval of updates of the diagnostics text (seconds). */
 static constexpr double ui_panel_info_interval = 0.5;
+/** Distance of menus and other pop-ups in front of their window (base space units, unscaled). */
+static constexpr float ui_panel_popup_offset = 0.004f;
+/** Cursor location outside of the window and everything that can extend past its borders. */
+static constexpr int ui_panel_outside_xy[2] = {-20000, -20000};
 
 static const char *ui_click_ot_idname = "WM_OT_xr_ui_click";
 static const char *ui_context_ot_idname = "WM_OT_xr_ui_context";
@@ -226,8 +230,7 @@ static int wm_xr_ui_panel_index_of_window(const wmXrUiPanelState &ui, const wmWi
   return -1;
 }
 
-/** A modal operator (moving nodes, box select, ...) runs in the window. */
-static bool wm_xr_ui_panel_window_modal_running(const wmWindow *win)
+bool wm_xr_ui_panel_window_modal_running(const wmWindow *win)
 {
   for (const wmEventHandler &handler : win->runtime->modalhandlers) {
     if (handler.type == WM_HANDLER_TYPE_OP) {
@@ -238,6 +241,11 @@ static bool wm_xr_ui_panel_window_modal_running(const wmWindow *win)
     }
   }
   return false;
+}
+
+float wm_xr_ui_panel_px_size_get(const wmXrUiPanel &panel)
+{
+  return ui_panel_size_per_pixel * panel.scale;
 }
 
 static int wm_xr_ui_panel_count(const wmXrUiPanelState &ui)
@@ -314,10 +322,11 @@ static void wm_xr_ui_panel_remove(const wmWindowManager *wm, wmXrSessionState *s
                          nullptr);
     }
     if (panel.has_cursor) {
-      const int xy[2] = {-1, -1};
+      const int *xy = ui_panel_outside_xy;
       wm_event_add_xr_ui(panel.win, MOUSEMOVE, KM_NOTHING, xy, wmEventModifierFlag(0), nullptr);
     }
     wm_xr_ui_panel_window_ui_scale_set(panel.win, 1.0f);
+    panel.win->runtime->xr_popup_margin = 0;
   }
 
   /* The window contents are drawn in the GPU context of the window: don't reuse them for another
@@ -325,6 +334,9 @@ static void wm_xr_ui_panel_remove(const wmWindowManager *wm, wmXrSessionState *s
    * would exceed that). The toolbar is drawn in the XR context and stays allocated for reuse. */
   if (panel.offscreen) {
     GPU_offscreen_free(panel.offscreen);
+  }
+  if (panel.popup_offscreen) {
+    GPU_offscreen_free(panel.popup_offscreen);
   }
   GPUOffScreen *toolbar_offscreen = panel.toolbar.offscreen;
   panel = wmXrUiPanel{};
@@ -378,6 +390,9 @@ void wm_xr_ui_panel_free(wmXrSessionState *state)
     if (panel.offscreen) {
       GPU_offscreen_free(panel.offscreen);
     }
+    if (panel.popup_offscreen) {
+      GPU_offscreen_free(panel.popup_offscreen);
+    }
     wm_xr_ui_surface_free(panel.toolbar);
     panel = wmXrUiPanel{};
   }
@@ -385,6 +400,7 @@ void wm_xr_ui_panel_free(wmXrSessionState *state)
   wm_xr_ui_surface_free(ui.info);
   wm_xr_ui_surface_free(ui.radial);
   wm_xr_ui_surface_free(ui.wrist);
+  wm_xr_ui_surface_free(ui.message);
   ui = wmXrUiPanelState{};
   ui.keyboard_panel = -1;
   ui.info_panel = -1;
@@ -478,8 +494,9 @@ static void wm_xr_ui_panel_uv_to_window_xy(const wmXrUiPanel &panel,
                                            const float uv[2],
                                            int r_xy[2])
 {
-  r_xy[0] = int(uv[0] * float(panel.win_size[0]));
-  r_xy[1] = int(uv[1] * float(panel.win_size[1]));
+  /* Menus can be left of and below the window. */
+  r_xy[0] = int(floorf(uv[0] * float(panel.win_size[0])));
+  r_xy[1] = int(floorf(uv[1] * float(panel.win_size[1])));
 }
 
 /** Whether any button of the window is in text or number editing. */
@@ -527,6 +544,7 @@ void wm_xr_ui_panel_window_draw_post(bContext *C, wmWindowManager *wm, wmWindow 
   wmXrUiPanel &panel = ui.panels[index];
 
   wm_draw_window_to_offscreen(C, win, &panel.offscreen);
+  wm_draw_window_popups_to_offscreen(win, &panel.popup_offscreen, &panel.popup_rect);
   if (panel.offscreen) {
     panel.win_size[0] = GPU_offscreen_width(panel.offscreen);
     panel.win_size[1] = GPU_offscreen_height(panel.offscreen);
@@ -846,8 +864,20 @@ static void wm_xr_ui_panel_widgets_update(const wmWindowManager *wm, wmXrSession
       break;
     }
   }
+  const int tool_panel = state->tool_window.win ?
+                             wm_xr_ui_panel_index_of_window(ui, state->tool_window.win) :
+                             -1;
+  if (!state->tool_window.is_text_edit) {
+    ui.keyboard_text_hidden = false;
+  }
   if (editing_panel != -1) {
     ui.keyboard_panel = editing_panel;
+  }
+  else if (state->tool_window.is_text_edit && tool_panel != -1 && !ui.keyboard_forced &&
+           !ui.keyboard_text_hidden)
+  {
+    /* The text object gets what is typed. */
+    ui.keyboard_panel = tool_panel;
   }
   else if (!ui.keyboard_forced) {
     ui.keyboard_panel = -1;
@@ -948,6 +978,7 @@ void wm_xr_ui_panel_surfaces_render(wmWindowManager *wm)
   wm_xr_ui_surface_render(ui.info);
   wm_xr_ui_surface_render(ui.radial);
   wm_xr_ui_surface_render(ui.wrist);
+  wm_xr_ui_surface_render(ui.message);
 }
 
 /**
@@ -972,6 +1003,7 @@ static void wm_xr_ui_panel_keyboard_key_send(wmXrSessionState *state, const int 
   if (button.id == XR_UI_KEY_HIDE) {
     ui.keyboard_forced = false;
     ui.keyboard_panel = -1;
+    ui.keyboard_text_hidden = state->tool_window.is_text_edit;
     /* Stays hidden only if no text is edited, end text editing like the escape key would. */
   }
   if (button.id == XR_UI_KEY_SHIFT) {
@@ -1015,6 +1047,9 @@ static void wm_xr_ui_panel_keyboard_key_send(wmXrSessionState *state, const int 
     if (ui.keyboard_shift) {
       modifier = wmEventModifierFlag(modifier | KM_SHIFT);
     }
+  }
+  else if (key->special == XR_UI_KEY_SPACE) {
+    utf8 = " ";
   }
   /* Typing with the cursor outside of the window would send key presses nowhere (e.g. for
    * shortcuts), use the last location inside the window. */
@@ -1137,7 +1172,9 @@ static void wm_xr_ui_panel_toolbar_exec(const wmWindowManager *wm,
       wm_xr_ui_panel_modifier_toggle(ui, KM_ALT);
       break;
     case XR_UI_TOOLBAR_KEYBOARD:
-      if (ui.keyboard_panel == panel_index && ui.keyboard_forced) {
+      ui.keyboard_text_hidden = state->tool_window.is_text_edit &&
+                                ui.keyboard_panel == panel_index;
+      if (ui.keyboard_panel == panel_index && (ui.keyboard_forced || ui.keyboard_text_hidden)) {
         ui.keyboard_forced = false;
         ui.keyboard_panel = -1;
       }
@@ -1650,11 +1687,10 @@ static constexpr float ui_wrist_offset = 0.06f;
 static constexpr float ui_wrist_show_threshold = 0.6f;
 static constexpr float ui_wrist_hide_threshold = 0.35f;
 
-/** Orientation that faces \a target from \a location (Z towards the target, Y up). */
-static void wm_xr_ui_mat_facing(const float location[3],
-                                const float target[3],
-                                const float fallback_z[3],
-                                float r_mat[4][4])
+void wm_xr_ui_mat_facing(const float location[3],
+                         const float target[3],
+                         const float fallback_z[3],
+                         float r_mat[4][4])
 {
   float z_axis[3];
   sub_v3_v3v3(z_axis, target, location);
@@ -2475,6 +2511,26 @@ static void wm_xr_ui_wrist_activate(wmXrSessionState *state, const int button_in
 
 static int wm_xr_ui_panel_add(wmXrSessionState *state, wmWindow *win, float ui_scale);
 
+/** Is there a menu or other pop-up at the location (window coordinates)? */
+static bool wm_xr_ui_panel_popup_at(const wmXrUiPanel &panel, const float xy[2])
+{
+  if (!BLI_rcti_isect_pt(&panel.popup_rect, int(floorf(xy[0])), int(floorf(xy[1])))) {
+    return false;
+  }
+  const bScreen *screen = WM_window_get_active_screen(panel.win);
+  if (!screen) {
+    return false;
+  }
+  for (const ARegion &region : screen->regionbase) {
+    if (region.runtime->visible &&
+        BLI_rcti_isect_pt(&region.winrct, int(floorf(xy[0])), int(floorf(xy[1]))))
+    {
+      return true;
+    }
+  }
+  return false;
+}
+
 /** Hit test of one controller against all panels and widgets, the closest hit wins. */
 static void wm_xr_ui_panel_controller_hit_test(wmXrSessionState *state,
                                                wmXrController &controller,
@@ -2553,17 +2609,20 @@ static void wm_xr_ui_panel_controller_hit_test(wmXrSessionState *state,
     const float handle = ui_panel_handle_size * panel.scale;
     const float uv[2] = {local[0] / panel.size[0] + 0.5f, local[1] / panel.size[1] + 0.5f};
 
+    const float xy[2] = {uv[0] * float(panel.win_size[0]), uv[1] * float(panel.win_size[1])};
+    const bool in_popup = wm_xr_ui_panel_popup_at(panel, xy);
     const bool in_window = uv[0] >= 0.0f && uv[0] <= 1.0f && uv[1] >= 0.0f && uv[1] <= 1.0f;
     const bool in_handle = local[0] >= half_x && local[0] <= half_x + handle &&
                            local[1] <= -half_y && local[1] >= -half_y - handle;
 
-    if (force_panel == i || ((in_window || in_handle) && dist < best_dist)) {
-      best_dist = dist;
+    if (force_panel == i || ((in_popup || in_window || in_handle) && dist < best_dist)) {
+      /* Menus are in front of the widgets next to the window. */
+      best_dist = in_popup ? dist - ui_panel_popup_offset * 2.0f * panel.scale : dist;
       copy_v3_v3(best_hit, hit_base);
       copy_v2_v2(best_uv, uv);
       controller.ui_panel_index = i;
       controller.ui_surface = nullptr;
-      controller.ui_ray_target = (force_resize || (force_panel != i && in_handle)) ?
+      controller.ui_ray_target = (force_resize || (force_panel != i && in_handle && !in_popup)) ?
                                      XR_UI_RAY_TARGET_HANDLE :
                                      XR_UI_RAY_TARGET_WINDOW;
     }
@@ -2716,7 +2775,7 @@ static void wm_xr_ui_panel_drag_cancel(wmXrSessionState *state)
     win = state->tool_window.win;
   }
   if (win) {
-    const int xy[2] = {-1, -1};
+    const int *xy = ui_panel_outside_xy;
     wm_event_add_xr_ui(win, EVT_ESCKEY, KM_PRESS, xy, wmEventModifierFlag(0), nullptr);
     wm_event_add_xr_ui(win, EVT_ESCKEY, KM_RELEASE, xy, wmEventModifierFlag(0), nullptr);
   }
@@ -2778,7 +2837,7 @@ static void wm_xr_ui_panel_drag_update(const wmWindowManager *wm, wmXrSessionSta
     panel.press_path[0] = '\0';
     panel.press_is_drag = false;
     panel.has_cursor = false;
-    const int xy[2] = {-1, -1};
+    const int *xy = ui_panel_outside_xy;
     wm_event_add_xr_ui(panel.win, MOUSEMOVE, KM_NOTHING, xy, wmEventModifierFlag(0), nullptr);
     panel.win->runtime->eventstate->type = LEFTMOUSE;
     panel.win->runtime->eventstate->val = KM_RELEASE;
@@ -2835,6 +2894,156 @@ static void wm_xr_ui_panel_scroll_update(const wmXrUiPanelState &ui,
   pointer.ui_panel_scroll_next_time = time + ui_panel_scroll_interval_slow +
                                       (ui_panel_scroll_interval - ui_panel_scroll_interval_slow) *
                                           fac;
+}
+
+/** The window in which an eyedropper runs. */
+static wmWindow *wm_xr_ui_panel_eyedropper_find(const wmXrUiPanelState &ui)
+{
+  for (const wmXrUiPanel &panel : ui.panels) {
+    if (!panel.win) {
+      continue;
+    }
+    for (const wmEventHandler &handler : panel.win->runtime->modalhandlers) {
+      if (handler.type != WM_HANDLER_TYPE_OP) {
+        continue;
+      }
+      const wmEventHandler_Op &op_handler = reinterpret_cast<const wmEventHandler_Op &>(handler);
+      if (op_handler.op && op_handler.op->type &&
+          STR_ELEM(op_handler.op->type->idname,
+                   "UI_OT_eyedropper_id",
+                   "UI_OT_eyedropper_bone",
+                   "UI_OT_eyedropper_color"))
+      {
+        return panel.win;
+      }
+    }
+  }
+  return nullptr;
+}
+
+/**
+ * While an eyedropper runs in a window, that window gets the events of the controller, also when
+ * it points into the scene or at another window. #wm_xr_ui_panel_eyedropper_window_find tells the
+ * eyedropper what that is.
+ */
+static void wm_xr_ui_panel_eyedropper_update(const wmWindowManager *wm, wmXrSessionState *state)
+{
+  wmXrUiPanelState &ui = state->ui_panel;
+  wmWindow *win = wm_xr_ui_panel_eyedropper_find(ui);
+  wmWindow *target = nullptr;
+  int target_xy[2] = {0, 0};
+  bool in_scene = false;
+
+  if (win) {
+    if (win != ui.eyedropper_win) {
+      /* The hand that started it. */
+      const wmXrUiPanel &panel = ui.panels[wm_xr_ui_panel_index_of_window(ui, win)];
+      STRNCPY(ui.eyedropper_path, panel.pointer_path);
+      ui.eyedropper_is_pressed = false;
+    }
+    const wmXrController *controller = wm_xr_ui_panel_controller_find(state, ui.eyedropper_path);
+    if (controller && controller->aim_active) {
+      if (controller->ui_ray_target == XR_UI_RAY_TARGET_NONE) {
+        in_scene = true;
+        if (wm_xr_tool_window_drag_cursor_get(state, target_xy)) {
+          target = wm_xr_tool_window_get(wm, state);
+        }
+      }
+      else if (ELEM(controller->ui_ray_target,
+                    XR_UI_RAY_TARGET_WINDOW,
+                    XR_UI_RAY_TARGET_WINDOW_BUTTON))
+      {
+        const wmXrUiPanel &panel = ui.panels[controller->ui_panel_index];
+        if (panel.win != win) {
+          target = panel.win;
+          wm_xr_ui_panel_uv_to_window_xy(panel, controller->ui_panel_uv, target_xy);
+        }
+      }
+    }
+  }
+
+  /* The view of the VR Tool View follows the ray, like when something is dragged. */
+  if (in_scene != ui.eyedropper_in_scene) {
+    wm_xr_tool_window_drag_set(state, in_scene ? ui.eyedropper_path : "");
+    ui.eyedropper_in_scene = in_scene;
+  }
+
+  ui.eyedropper_win = win;
+  ui.eyedropper_target = target;
+  if (!target) {
+    return;
+  }
+  copy_v2_v2_int(ui.eyedropper_xy, target_xy);
+  /* The scene can move under the cursor: alternate the location, so this counts as movement. */
+  wmXrUiPanel &panel = ui.panels[wm_xr_ui_panel_index_of_window(ui, win)];
+  const int xy[2] = {ui_panel_outside_xy[0] -
+                         (panel.cursor_xy[0] == ui_panel_outside_xy[0] ? 1 : 0),
+                     ui_panel_outside_xy[1]};
+  wm_event_add_xr_ui(win, MOUSEMOVE, KM_NOTHING, xy, wmEventModifierFlag(0), nullptr);
+  copy_v2_v2_int(panel.cursor_xy, xy);
+}
+
+/** \return True if the button is used by a running eyedropper. */
+static bool wm_xr_ui_panel_eyedropper_button(wmXrSessionState *state,
+                                             const wmXrController &controller,
+                                             const wmEventType type,
+                                             const short val)
+{
+  wmXrUiPanelState &ui = state->ui_panel;
+  if (!ui.eyedropper_win || !STREQ(ui.eyedropper_path, controller.subaction_path) ||
+      wm_xr_ui_panel_index_of_window(ui, ui.eyedropper_win) == -1)
+  {
+    return false;
+  }
+  if (val == KM_PRESS) {
+    if (type == RIGHTMOUSE) {
+      wm_event_add_xr_ui(ui.eyedropper_win,
+                         EVT_ESCKEY,
+                         KM_PRESS,
+                         ui_panel_outside_xy,
+                         wmEventModifierFlag(0),
+                         nullptr);
+      wm_event_add_xr_ui(ui.eyedropper_win,
+                         EVT_ESCKEY,
+                         KM_RELEASE,
+                         ui_panel_outside_xy,
+                         wmEventModifierFlag(0),
+                         nullptr);
+      return true;
+    }
+    if (!ui.eyedropper_target) {
+      /* The window of the eyedropper itself, or nothing to pick from yet. */
+      return controller.ui_ray_target == XR_UI_RAY_TARGET_NONE;
+    }
+  }
+  else if (type != LEFTMOUSE || !ui.eyedropper_is_pressed) {
+    return false;
+  }
+  wm_event_add_xr_ui(
+      ui.eyedropper_win, type, val, ui_panel_outside_xy, wmEventModifierFlag(0), nullptr);
+  ui.eyedropper_is_pressed = (val == KM_PRESS);
+  return true;
+}
+
+wmWindow *wm_xr_ui_panel_eyedropper_window_find(const wmWindow *win,
+                                                const int event_xy[2],
+                                                int r_event_xy[2])
+{
+  if (event_xy[0] > ui_panel_outside_xy[0] || event_xy[1] > ui_panel_outside_xy[1]) {
+    return nullptr;
+  }
+  const wmWindowManager *wm = G_MAIN->wm.first();
+  if (!wm || !wm->xr.runtime) {
+    return nullptr;
+  }
+  const wmXrUiPanelState &ui = wm->xr.runtime->session_state.ui_panel;
+  if (!win || win != ui.eyedropper_win ||
+      !wm_xr_ui_panel_window_is_valid(wm, ui.eyedropper_target))
+  {
+    return nullptr;
+  }
+  copy_v2_v2_int(r_event_xy, ui.eyedropper_xy);
+  return ui.eyedropper_target;
 }
 
 void wm_xr_ui_panel_actions_update(const wmWindowManager *wm, wmXrSessionState *state)
@@ -2926,6 +3135,8 @@ void wm_xr_ui_panel_actions_update(const wmWindowManager *wm, wmXrSessionState *
     wm_xr_ui_panel_controller_hit_test(state, controller, nav_mat);
   }
   wm_xr_ui_panel_drag_update(wm, state);
+  wm_xr_ui_panel_eyedropper_update(wm, state);
+  wm_xr_message_update(wm, state);
 
   /* Hover highlight of VR-only buttons (only changes tag the surface for redraw). */
   auto surface_hover_update = [&](wmXrUiSurface &surface) {
@@ -3016,7 +3227,7 @@ void wm_xr_ui_panel_actions_update(const wmWindowManager *wm, wmXrSessionState *
     }
     else if (panel.has_cursor && panel.press_path[0] == '\0') {
       /* Cursor left the window: move it out so hover highlights are cleared. */
-      const int xy[2] = {-1, -1};
+      const int *xy = ui_panel_outside_xy;
       wm_event_add_xr_ui(panel.win, MOUSEMOVE, KM_NOTHING, xy, wmEventModifierFlag(0), nullptr);
       panel.has_cursor = false;
     }
@@ -3031,6 +3242,10 @@ static void wm_xr_ui_panel_mouse_button(const wmWindowManager *wm,
                                         const short val)
 {
   wmXrUiPanelState &ui = state->ui_panel;
+
+  if (wm_xr_ui_panel_eyedropper_button(state, controller, type, val)) {
+    return;
+  }
 
   if (val == KM_PRESS) {
     /* Repeated presses of a held button are filtered out already, see
@@ -3349,6 +3564,9 @@ bool wm_xr_ui_panel_action_handle(const wmWindowManager *wm,
   if (val == KM_NOTHING || !controller) {
     return true;
   }
+  if (val == KM_PRESS && !is_repeat) {
+    STRNCPY(state->ui_panel.message_path, subaction_path);
+  }
   if (is_radial) {
     wm_xr_ui_radial_button(state, *controller, val);
     return true;
@@ -3508,6 +3726,62 @@ static void wm_xr_ui_panel_draw_one(const wmXrSessionState *state,
   wm_xr_ui_surface_draw(panel.toolbar, nav_mat);
 }
 
+/** Draw the menus and other pop-ups of a window, which can cover the widgets next to it. */
+static void wm_xr_ui_panel_draw_popups(const wmXrUiPanel &panel, const float nav_mat[4][4])
+{
+  if (!panel.popup_offscreen || BLI_rcti_is_empty(&panel.popup_rect)) {
+    return;
+  }
+  float mat[4][4];
+  mul_m4_m4m4(mat, nav_mat, panel.mat_base);
+
+  GPU_matrix_push();
+  GPU_matrix_mul(mat);
+  GPU_matrix_translate_3f(0.0f, 0.0f, ui_panel_popup_offset * panel.scale);
+  GPU_depth_test(GPU_DEPTH_LESS_EQUAL);
+  GPU_blend(GPU_BLEND_ALPHA_PREMULT);
+
+  GPUVertFormat *format = immVertexFormat();
+  const uint pos = GPU_vertformat_attr_add(format, "pos", gpu::VertAttrType::SFLOAT_32_32);
+  const uint texco = GPU_vertformat_attr_add(format, "texCoord", gpu::VertAttrType::SFLOAT_32_32);
+  immBindBuiltinProgram(GPU_SHADER_3D_IMAGE_COLOR);
+  immUniformColor4f(1.0f, 1.0f, 1.0f, 1.0f);
+  gpu::Texture *texture = GPU_offscreen_color_texture(panel.popup_offscreen);
+  const GPUSamplerExtendMode extend = GPU_SAMPLER_EXTEND_MODE_CLAMP_TO_BORDER;
+  immBindTextureSampler("image", texture, {GPU_SAMPLER_FILTERING_LINEAR, extend, extend});
+
+  const float px_size = panel.size[0] / float(panel.win_size[0]);
+  const float half_x = panel.size[0] * 0.5f;
+  const float half_y = panel.size[1] * 0.5f;
+  const rctf rect = {float(panel.popup_rect.xmin) * px_size - half_x,
+                     float(panel.popup_rect.xmax) * px_size - half_x,
+                     float(panel.popup_rect.ymin) * px_size - half_y,
+                     float(panel.popup_rect.ymax) * px_size - half_y};
+  const rctf uv = {0.0f, 1.0f, 0.0f, 1.0f};
+  immRectf_with_texco(pos, texco, rect, uv);
+  immUnbindProgram();
+
+  /* The cursor is on the menu. */
+  const uint pos_dot = GPU_vertformat_attr_add(
+      immVertexFormat(), "pos", gpu::VertAttrType::SFLOAT_32_32);
+  immBindBuiltinProgram(GPU_SHADER_3D_UNIFORM_COLOR);
+  GPU_blend(GPU_BLEND_NONE);
+  GPU_matrix_translate_3f(0.0f, 0.0f, 0.0005f);
+  if (panel.has_cursor) {
+    const float xy[2] = {float(panel.cursor_xy[0]), float(panel.cursor_xy[1])};
+    if (wm_xr_ui_panel_popup_at(panel, xy)) {
+      const float dot = 0.003f * panel.scale;
+      const float x = xy[0] * px_size - half_x;
+      const float y = xy[1] * px_size - half_y;
+      immUniformColor4fv((panel.press_path[0] != '\0') ? wmXrUiPanelState::accent_color :
+                                                         wmXrUiPanelState::hover_color);
+      immRectf(pos_dot, x - dot, y - dot, x + dot, y + dot);
+    }
+  }
+  immUnbindProgram();
+  GPU_matrix_pop();
+}
+
 void wm_xr_ui_panel_draw(const wmXrSessionState *state)
 {
   const wmXrUiPanelState &ui = state->ui_panel;
@@ -3524,7 +3798,13 @@ void wm_xr_ui_panel_draw(const wmXrSessionState *state)
   }
   wm_xr_ui_surface_draw(ui.keyboard, nav_mat);
   wm_xr_ui_surface_draw(ui.info, nav_mat);
+  for (const wmXrUiPanel &panel : ui.panels) {
+    if (panel.win && panel.is_placed && panel.win_size[0] > 0 && !ui.panels_hidden) {
+      wm_xr_ui_panel_draw_popups(panel, nav_mat);
+    }
+  }
   wm_xr_ui_surface_draw(ui.wrist, nav_mat);
+  wm_xr_ui_surface_draw(ui.message, nav_mat);
   /* Last: the radial menu is transparent outside of its ring. */
   wm_xr_ui_surface_draw(ui.radial, nav_mat);
 }

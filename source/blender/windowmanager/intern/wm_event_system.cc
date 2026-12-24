@@ -6183,6 +6183,8 @@ void wm_event_add_ghostevent(wmWindowManager *wm,
   switch (type) {
     /* Mouse move, also to inactive window (X11 does this). */
     case GHOST_kEventCursorMove: {
+      /* Used on the desktop: menus that open now have to fit into the window. */
+      win->runtime->xr_popup_margin = 0;
       const GHOST_TEventCursorData *cd = static_cast<const GHOST_TEventCursorData *>(customdata);
 
       copy_v2_v2_int(event.xy, &cd->x);
@@ -6656,6 +6658,9 @@ void wm_event_add_xrevent(wmWindow *win, wmXrActionData *actiondata, short val)
   WM_event_add(win, &event);
 }
 
+/** See #WindowRuntime::xr_popup_margin. */
+static constexpr int xr_popup_margin = 600;
+
 void wm_event_add_xr_ui(wmWindow *win,
                         const wmEventType type,
                         const short val,
@@ -6672,6 +6677,9 @@ void wm_event_add_xr_ui(wmWindow *win,
    * combined with the real keyboard modifiers but never stored in the window's event state, so
    * they can't get stuck. */
   wmEvent *event_state = win->runtime->eventstate;
+
+  /* In VR nothing is in the way next to a window: menus don't have to fit into it. */
+  win->runtime->xr_popup_margin = xr_popup_margin;
 
   wmEvent event = *event_state;
   event.flag = eWM_EventFlag(0);

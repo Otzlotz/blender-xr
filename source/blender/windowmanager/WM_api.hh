@@ -350,6 +350,11 @@ int WM_window_native_pixel_x(const wmWindow *win);
 int WM_window_native_pixel_y(const wmWindow *win);
 
 int2 WM_window_native_pixel_size(const wmWindow *win);
+/**
+ * The space for menus, tooltips and other pop-ups in window coordinates: the window. Inside VR
+ * they can extend past its borders.
+ */
+rcti WM_window_popup_bounds_get(const wmWindow *win);
 
 void WM_window_native_pixel_coords(const wmWindow *win, int *x, int *y);
 /**

@@ -53,11 +53,16 @@ void wm_xr_points_foreach(const Scene &scene,
                           Object &obedit,
                           FunctionRef<void(int index, const XrEditPoint &point)> fn);
 
+/** The circles of a metaball element, they choose what scaling the element changes. */
+enum class XrElementCircle { None, Radius, Stiffness };
+
 /** What a controller touches or points at. */
 struct XrPointPick {
   int index = -1;
   /** A bone: \a index is its tail and this the head. */
   int index_head = -1;
+  /** A circle of the metaball element was picked, not its center. */
+  XrElementCircle circle = XrElementCircle::None;
   bool by_touch = false;
   bool is_selected = false;
   /** World space. */

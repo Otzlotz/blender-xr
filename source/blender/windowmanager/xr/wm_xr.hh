@@ -41,6 +41,15 @@ void wm_xr_ui_panel_window_draw_post(bContext *C, wmWindowManager *wm, wmWindow 
  * after the windows are drawn, with a window's GPU context active.
  */
 void wm_xr_ui_panel_surfaces_render(wmWindowManager *wm);
+/**
+ * While an eyedropper of \a win is used in VR, it can pick from the scene and from other windows.
+ * \param event_xy: Cursor location of an event of the eyedropper.
+ * \return The window the controller points at (the VR Tool View for the scene) and the location in
+ * it, or null if the event didn't come from a controller that points somewhere else.
+ */
+wmWindow *wm_xr_ui_panel_eyedropper_window_find(const wmWindow *win,
+                                                const int event_xy[2],
+                                                int r_event_xy[2]);
 
 /** Close all windows that were opened for the session (tool view, editors, ...) when it ends. */
 void wm_xr_session_windows_close(bContext *C, wmWindowManager *wm);

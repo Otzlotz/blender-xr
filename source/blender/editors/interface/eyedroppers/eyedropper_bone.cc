@@ -145,6 +145,7 @@ static void bonedropper_exit(bContext *C, wmOperator *op)
 {
   wmWindow *win = CTX_wm_window(C);
   WM_cursor_modal_restore(win);
+  ED_workspace_status_text(C, nullptr);
 
   if (op->customdata) {
     BoneDropper *bdr = static_cast<BoneDropper *>(op->customdata);
@@ -479,8 +480,9 @@ static wmOperatorStatus bonedropper_modal(bContext *C, wmOperator *op, const wmE
     if (win && area) {
       /* Set the region for eyedropper cursor text drawing */
       bonedropper_set_draw_callback_region(*area, *bdr);
-      bonedropper_sample_pt(C, *win, *area, *bdr, event->xy);
+      bonedropper_sample_pt(C, *win, *area, *bdr, event_xy_win);
     }
+    ED_workspace_status_text(C, bdr->name[0] ? bdr->name : nullptr);
   }
 
   return OPERATOR_RUNNING_MODAL;

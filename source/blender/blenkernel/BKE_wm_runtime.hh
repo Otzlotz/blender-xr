@@ -253,6 +253,12 @@ struct WindowRuntime {
    */
   float xr_ui_scale = 1.0f;
 
+  /**
+   * How far (pixels) menus and other pop-ups can extend past the borders of the window, see
+   * #WM_window_popup_bounds_get. Used while the window is operated inside VR.
+   */
+  int xr_popup_margin = 0;
+
   /** Private runtime info to show text in the status bar. */
   void *cursor_keymap_status = nullptr;
 
