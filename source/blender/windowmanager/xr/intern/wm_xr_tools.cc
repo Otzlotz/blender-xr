@@ -90,6 +90,7 @@
 #include "DNA_view3d_types.h"
 #include "DNA_workspace_types.h"
 
+#include "ED_image.hh"
 #include "ED_mesh.hh"
 #include "ED_object.hh"
 #include "ED_screen.hh"
@@ -113,6 +114,7 @@
 #include "wm_xr_intern.hh"
 #include "wm_xr_model.hh"
 #include "wm_xr_points.hh"
+#include "wm_xr_test_input.hh"
 
 namespace blender {
 
@@ -322,6 +324,7 @@ void wm_xr_tools_haptic(wmXrData *xr,
   if (!state->active_action_set || !WM_xr_session_is_ready(xr)) {
     return;
   }
+  wm_xr_test_haptic(type);
   /* Duration in nanoseconds. Hovering happens all the time, so it is the weakest. */
   int64_t duration = 0;
   float amplitude = 0.0f;
@@ -2756,9 +2759,11 @@ static void wm_xr_tools_tool_window_call(bContext *C, FunctionRef<void()> fn)
  * window in VR.
  * \param use_fullscreen: The operator opens it in the window it is called from instead.
  */
-static void wm_xr_tools_window_operator_call(bContext *C,
-                                             const char *idname,
-                                             const bool use_fullscreen = false)
+static void wm_xr_tools_window_operator_call(
+    bContext *C,
+    const char *idname,
+    const bool use_fullscreen = false,
+    const FunctionRef<void(PointerRNA &ptr)> set_props = nullptr)
 {
   wmXrSessionState *state = wm_xr_tools_state_get(C);
   wmWindow *win = CTX_wm_window(C);
@@ -2782,6 +2787,9 @@ static void wm_xr_tools_window_operator_call(bContext *C,
   CTX_wm_area_set(C, WM_window_get_active_screen(win)->areabase.first());
   CTX_wm_region_set(C, nullptr);
   PointerRNA ptr = WM_operator_properties_create_ptr(ot);
+  if (set_props) {
+    set_props(ptr);
+  }
   WM_operator_name_call_ptr(C, ot, wm::OpCallContext::InvokeDefault, &ptr, nullptr);
   WM_operator_properties_free(&ptr);
   CTX_wm_window_set(C, win);
@@ -2789,13 +2797,46 @@ static void wm_xr_tools_window_operator_call(bContext *C,
   CTX_wm_region_set(C, region_prev);
 }
 
+/** Images with changes that are not saved together with the file (e.g. painted textures). */
+static bool wm_xr_tools_save_asks_images(const Main *bmain)
+{
+  return U.save_modified_images == USER_SAVE_MODIFIED_IMAGES_ASK &&
+         ED_image_save_all_modified_info(bmain, nullptr) > 0;
+}
+
 /** Open Blender's file browser to save a new file and show its window in VR. */
 static void wm_xr_tools_save_as(bContext *C)
 {
-  wm_xr_tools_window_operator_call(C,
-                                   "WM_OT_save_as_mainfile",
-                                   U.filebrowser_display_type ==
-                                       USER_TEMP_SPACE_DISPLAY_FULLSCREEN);
+  const bool ask_images = wm_xr_tools_save_asks_images(CTX_data_main(C));
+  const bool is_fullscreen = U.filebrowser_display_type == USER_TEMP_SPACE_DISPLAY_FULLSCREEN;
+  if (ask_images && !is_fullscreen) {
+    /* The dialog comes first, in the window itself. The file browser follows from there. */
+    if (wmXrSessionState *state = wm_xr_tools_state_get(C)) {
+      wm_xr_ui_panel_next_window_show(CTX_wm_manager(C), state);
+    }
+  }
+  wm_xr_tools_window_operator_call(
+      C, "WM_OT_save_as_mainfile", ask_images || is_fullscreen, [&](PointerRNA &ptr) {
+        RNA_boolean_set(&ptr, "show_save_modified_images_dialog", ask_images);
+      });
+}
+
+/**
+ * Save the file at its location. When the desktop would ask first, that dialog is shown in VR:
+ * painted images that are not saved with the file, or overwriting a file that would lose data
+ * (e.g. saved with a newer version of Blender).
+ */
+static void wm_xr_tools_save(bContext *C)
+{
+  const Main *bmain = CTX_data_main(C);
+  const bool ask_images = wm_xr_tools_save_asks_images(bmain);
+  if (!ask_images && !BKE_main_needs_overwrite_confirm(bmain)) {
+    wm_xr_tools_operator_call(C, "WM_OT_save_mainfile", nullptr);
+    return;
+  }
+  wm_xr_tools_window_operator_call(C, "WM_OT_save_mainfile", true, [&](PointerRNA &ptr) {
+    RNA_boolean_set(&ptr, "show_save_modified_images_dialog", ask_images);
+  });
 }
 
 static void wm_xr_tools_command_exec(bContext *C,
@@ -2831,7 +2872,7 @@ static void wm_xr_tools_command_exec(bContext *C,
         wm_xr_tools_save_as(C);
         break;
       }
-      wm_xr_tools_operator_call(C, "WM_OT_save_mainfile", nullptr);
+      wm_xr_tools_save(C);
       break;
     }
     case XR_UI_COMMAND_DESKTOP:

@@ -94,6 +94,7 @@
 #include "wm_window.hh"
 #include "wm_xr.hh"
 #include "wm_xr_intern.hh"
+#include "wm_xr_test_input.hh"
 
 namespace blender {
 
@@ -2215,6 +2216,16 @@ static void wm_xr_ui_radial_animation_update(wmXrSessionState *state)
   radial.hover_button = hover;
   radial.press_button = press;
 }
+
+#ifdef WITH_XR_TEST_INPUT
+bool wm_xr_test_menu_item_exec(wmXrSessionState *state, const int id, const char *subaction_path)
+{
+  STRNCPY(state->ui_panel.radial_path, subaction_path);
+  const bool result = wm_xr_ui_menu_item_exec(state, id, nullptr);
+  state->ui_panel.radial_path[0] = '\0';
+  return result;
+}
+#endif
 
 static void wm_xr_ui_radial_activate(wmXrSessionState *state, const int button_index)
 {

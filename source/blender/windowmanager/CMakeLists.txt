@@ -218,7 +218,15 @@ if(WITH_XR_OPENXR)
     xr/intern/wm_xr_intern.hh
     xr/intern/wm_xr_model.hh
     xr/intern/wm_xr_points.hh
+    xr/intern/wm_xr_test_input.hh
   )
+
+  if(WITH_XR_TEST_INPUT)
+    add_definitions(-DWITH_XR_TEST_INPUT)
+    list(APPEND SRC
+      xr/intern/wm_xr_test_input.cc
+    )
+  endif()
 endif()
 
 blender_add_lib_nolist(bf_windowmanager "${SRC}" "${INC}" "${INC_SYS}" "${LIB}")
