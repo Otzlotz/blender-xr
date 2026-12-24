@@ -1,0 +1,87 @@
+# name|time limit in seconds|script|environment|arguments
+a_anim|170|test_animation.py|PART=base,anim|
+a_camera|170|test_animation.py|PART=camera|
+a_exit|170|test_animation.py|PART=exit|
+a_radial|170|test_animation.py|PART=radial|
+a_record|170|test_animation.py|PART=record|
+a_timeline|170|test_animation.py|PART=timeline|
+b_paint|170|test_brushes.py|PART=paint|
+b_sculpt|170|test_brushes.py|PART=sculpt|
+b_size|170|test_brushes.py|PART=size|
+c_combined|250|test_combined.py||
+c_controls|250|test_controls.py||
+c_over|250|test_overlays_restore.py||
+c_pose|250|test_pose_snap.py||
+c_snap|250|test_snap_handles.py||
+c_tools|250|test_tools.py||
+c_work|250|test_workspaces.py||
+e_cross|110|test_editors.py|PART=cross|
+e_drag|110|test_editors.py|PART=drag|
+e_layout|110|test_editors.py|PART=layout|
+e_load|110|test_editors.py|PART=load,end|
+e_menu|110|test_editors.py|PART=menu|
+e_open|110|test_editors.py|PART=open|
+e_pan|110|test_editors.py|PART=pan|
+e_text|110|test_editors.py|PART=text|
+f_1|290|test_robust.py|PART=fuzz SEED=1|
+f_2|290|test_robust.py|PART=fuzz SEED=2|
+f_3|290|test_robust.py|PART=fuzz SEED=3|
+f_4|290|test_robust.py|PART=fuzz SEED=4|
+f_5|290|test_robust.py|PART=fuzz SEED=5|
+f_6|290|test_robust.py|PART=fuzz SEED=6|
+f_7|290|test_robust.py|PART=fuzz SEED=7|
+f_9|290|test_robust.py|PART=fuzz SEED=9|
+g_browser|170|test_grab.py|PART=browser|
+g_cancel|170|test_grab.py|PART=cancel,locks,prop|
+g_edge|170|test_grab.py|PART=edge|
+g_nav|170|test_grab.py|PART=nav,tap|
+g_safe|170|test_grab.py|PART=safe,save|
+g_two|170|test_grab.py|PART=two|
+i_drag_end|110|test_interplay.py|PART=drag_end|
+i_drag_remove|110|test_interplay.py|PART=drag_remove|
+i_file_open|90|test_interplay.py|PART=file_open|
+i_headset|110|test_interplay.py|PART=headset_end|
+i_layout|110|test_interplay.py|PART=layout|
+i_load_no_ui|140|test_interplay.py|PART=load_no_ui|
+i_load|140|test_interplay.py|PART=load|
+i_undo_key|110|test_interplay.py|PART=undo_key|
+i_windows|110|test_interplay.py|PART=windows|
+l_live1|250|test_live.py||plane stamp chisel
+l_live2|250|test_live.py||pull mirror
+r_pick|250|test_reach.py|PART=pick,prop,align|
+r_points|250|test_reach.py|PART=points,cmd|
+r_pull|250|test_reach.py|PART=pull,multi,inst,grid,ext|
+s_close_stroke|200|test_robust.py|PART=close_stroke|
+s_close_windows|200|test_robust.py|PART=close_windows|
+s_headset_grab|200|test_robust.py|PART=headset_grab|
+s_headset_pull|200|test_robust.py|PART=headset_pull|
+s_headset_stroke|200|test_robust.py|PART=headset_stroke|
+s_headset_transform|200|test_robust.py|PART=headset_transform|
+s_layout_stroke|120|test_robust.py|PART=layout_stroke|
+s_load_new|200|test_robust.py|PART=load_new|
+s_load_no_ui|200|test_robust.py|PART=load_no_ui|
+s_load_ui|200|test_robust.py|PART=load_ui|
+s_quit|200|test_robust.py|PART=quit|
+s_runtime_lost|200|test_robust.py|PART=runtime_lost|
+s_sculpt_restart|200|test_robust.py|PART=sculpt_restart|
+s_stop_grab|200|test_robust.py|PART=stop_grab|
+s_stop_in_tool_window|200|test_robust.py|PART=stop_in_tool_window|
+s_stop_pull|200|test_robust.py|PART=stop_pull|
+s_stop_stroke|200|test_robust.py|PART=stop_stroke|
+s_stop_transform|200|test_robust.py|PART=stop_transform|
+r_pullall|170|test_reach.py|PART=pullall|
+r_center|110|test_reach.py|PART=instcenter|
+r_surface|200|test_reach.py|PART=points,surface KIND=surface|
+r_pointcloud|200|test_reach.py|PART=points,pointcloud KIND=pointcloud|
+i_save_image|110|test_interplay.py|PART=save_image|
+i_save_new|110|test_interplay.py|PART=save_image_new|
+i_autosave|130|test_interplay.py|PART=autosave|
+c_gest|250|test_gestures.py|alone|
+v_open|170|test_editors.py|PART=open GPU=vulkan|
+v_drag|170|test_editors.py|PART=drag GPU=vulkan|
+v_cross|170|test_editors.py|PART=cross GPU=vulkan|
+v_menu|170|test_editors.py|PART=menu GPU=vulkan|
+v_pan|170|test_editors.py|PART=pan GPU=vulkan|
+v_text|170|test_editors.py|PART=text GPU=vulkan|
+v_windows|170|test_interplay.py|PART=windows GPU=vulkan|
+v_layout|170|test_interplay.py|PART=layout GPU=vulkan|

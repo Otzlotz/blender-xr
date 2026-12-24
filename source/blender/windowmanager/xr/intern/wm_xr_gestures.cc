@@ -46,6 +46,7 @@
 #include "wm_event_system.hh"
 #include "wm_event_types.hh"
 #include "wm_xr_intern.hh"
+#include "wm_xr_test_input.hh"
 
 namespace blender {
 
@@ -310,6 +311,7 @@ static void wm_xr_gestures_scale_update(wmXrSessionState *state,
 
 void wm_xr_gestures_update(const wmWindowManager *wm, wmXrSessionState *state)
 {
+  wm_xr_test_stick_apply(state);
   wmXrGesturesState &gestures = state->gestures;
 
   /* Holding the undo button: redo, repeated. */

@@ -305,6 +305,8 @@ Use the system's Bullet library (currently unsupported due to missing features i
 mark_as_advanced(WITH_SYSTEM_BULLET)
 
 option(WITH_XR_OPENXR "Enable VR features through the OpenXR specification" ON)
+option(WITH_XR_TEST_INPUT "Operators that simulate VR controllers, for the tests in tests/xr (not for releases)" OFF)
+mark_as_advanced(WITH_XR_TEST_INPUT)
 
 option(WITH_GMP "Enable features depending on GMP (Exact Boolean)" ON)
 option(WITH_MANIFOLD "Enable features depending on Manifold (Fast Robust Boolean)" ON)

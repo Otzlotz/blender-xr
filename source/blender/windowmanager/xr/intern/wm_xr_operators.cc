@@ -56,6 +56,7 @@
 #include "WM_types.hh"
 
 #include "wm_xr_intern.hh"
+#include "wm_xr_test_input.hh"
 
 namespace blender {
 
@@ -1922,6 +1923,7 @@ void wm_xr_operatortypes_register()
   wm_xr_ui_panel_operatortypes_register();
   wm_xr_tools_operatortypes_register();
   wm_xr_gestures_operatortypes_register();
+  wm_xr_test_operatortypes_register();
 }
 
 /** \} */
