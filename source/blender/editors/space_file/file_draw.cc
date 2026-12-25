@@ -435,6 +435,21 @@ static void draw_tile_background(const rcti *draw_rect, bool is_selected, bool i
       &draw_rect_fl, color_background_1, color_background_2, 1.0f, color_outline, 1.0f, roundness);
 }
 
+/**
+ * In VR, dragging a pose asset blends it by the distance (`poselib.blend_pose_asset` in the keymap
+ * of the pose library), like in the asset shelf. There is nothing a pose could be dropped on.
+ */
+static bool file_drag_blends_pose(const bContext *C, const FileDirEntry *file)
+{
+#ifdef WITH_XR_OPENXR
+  return file->asset && file->asset->get_id_type() == ID_AC &&
+         WM_xr_session_exists(&CTX_wm_manager(C)->xr) && CTX_data_mode_enum(C) == CTX_MODE_POSE;
+#else
+  UNUSED_VARS(C, file);
+  return false;
+#endif
+}
+
 static void file_but_enable_drag(ui::Button *but,
                                  const SpaceFile *sfile,
                                  const FileDirEntry *file,
@@ -1536,7 +1551,7 @@ void file_draw_list(const bContext *C, ARegion *region)
     draw_roundbox_corner_set(ui::CNR_NONE);
 
     /* don't drag parent or refresh items */
-    do_drag = !FILENAME_IS_CURRPAR(file->relpath);
+    do_drag = !FILENAME_IS_CURRPAR(file->relpath) && !file_drag_blends_pose(C, file);
     const bool is_hidden = (file->attributes & FILE_ATTR_HIDDEN);
 
     if (FILE_IMGDISPLAY == params->display) {
