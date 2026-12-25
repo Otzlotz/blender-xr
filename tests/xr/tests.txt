@@ -76,6 +76,13 @@ r_pointcloud|200|test_reach.py|PART=points,pointcloud KIND=pointcloud|
 i_save_image|110|test_interplay.py|PART=save_image|
 i_save_new|110|test_interplay.py|PART=save_image_new|
 i_autosave|130|test_interplay.py|PART=autosave|
+d_add|600|test_draw.py|PART=add|
+d_modes|300|test_draw.py|PART=modes|
+d_draw|400|test_draw.py|PART=draw|
+d_surface|250|test_draw.py|PART=surface|
+d_sculpt|300|test_draw.py|PART=sculpt|
+d_paint|300|test_draw.py|PART=weight,vertex|
+d_hair|500|test_draw.py|PART=hair|
 w_model|290|test_workflow.py|PART=model|
 w_mods|250|test_workflow.py|PART=modifiers|
 w_view|250|test_workflow.py|PART=view,hints|
