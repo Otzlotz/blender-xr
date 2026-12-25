@@ -82,6 +82,8 @@ static void debug_controller_apply(wmXrController &controller)
     unit_m4(rot);
     rotate_m4(rot, 'Z', -debug_roll);
     mul_m4_m4_post(controller.aim_mat, rot);
+    /* Also for the events. */
+    mat4_to_quat(controller.aim_pose.orientation_quat, controller.aim_mat);
   }
   if (STREQ(controller.subaction_path, "/user/hand/left")) {
     add_v3_v3(controller.grip_mat[3], debug_left_offset);

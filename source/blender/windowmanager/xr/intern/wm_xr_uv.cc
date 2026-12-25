@@ -138,9 +138,27 @@ static void wm_xr_uv_seam(bContext *C, wmOperator *op, const Span<Object *> obje
       C, "MESH_OT_mark_seam", [&](PointerRNA &ptr) { RNA_boolean_set(&ptr, "clear", clear); });
 }
 
+/** Are only seams selected, like after marking them? A closed loop also selects its faces. */
+static bool wm_xr_uv_only_seams_selected(const bContext *C, const Span<Object *> objects)
+{
+  if (CTX_data_scene(C)->toolsettings->selectmode & SCE_SELECT_FACE) {
+    return false;
+  }
+  for (Object *ob : objects) {
+    BMIter iter;
+    BMEdge *e;
+    BM_ITER_MESH (e, &iter, BKE_editmesh_from_object(ob)->bm, BM_EDGES_OF_MESH) {
+      if (BM_elem_flag_test(e, BM_ELEM_SELECT) && !BM_elem_flag_test(e, BM_ELEM_SEAM)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 /**
- * Run a UV operator on the selected faces, or on the whole mesh if there are none: after marking
- * seams only edges are selected.
+ * Run a UV operator on the selected faces, or on the whole mesh if there are none or if the
+ * selection is only the seams.
  */
 static void wm_xr_uv_operator(bContext *C, const Span<Object *> objects, const char *idname)
 {
@@ -152,6 +170,7 @@ static void wm_xr_uv_operator(bContext *C, const Span<Object *> objects, const c
   for (Object *ob : objects) {
     has_selected_faces |= BKE_editmesh_from_object(ob)->bm->totfacesel > 0;
   }
+  has_selected_faces = has_selected_faces && !wm_xr_uv_only_seams_selected(C, objects);
 
   /* UVs are selected like the faces in the 3D view. */
   ToolSettings *ts = CTX_data_scene(C)->toolsettings;

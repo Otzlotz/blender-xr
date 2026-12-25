@@ -9,10 +9,11 @@ PART=slide,fatten,bisect,spin,rip,knife,menu. SHOT=1 saves screenshots.
 See README.md.
 """
 import os
-P = os.environ.get("PART", "slide,fatten,bisect,spin,rip,knife,menu").split(",")
+PARTS = os.environ.get("PART", "slide,fatten,bisect,spin,rip,knife,menu").split(",")
 os.environ["PART"] = "none"
 src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "test_workflow.py")).read()
 exec(src.split('\nif "model" in P:')[0])  # Helpers and the start of the session.
+P = PARTS
 
 SLIDE, FATTEN, BISECT, SPIN, RIP, KNIFE = range(6, 12)
 O = (0, 0, 0)
@@ -30,19 +31,23 @@ def gesture(**kw):
     step(lambda: bpy.ops.wm.xr_debug_gesture(**kw), 0.7)
 
 
-def cubes(offset=O, mode='FACE', cuts=0, select=False, mirror=False, second=None):
-    """Cube of 0.2 m, the ray hits its front (+X) at a distance of 0.5. Its axes are the axes of
-    the world. A second one, that is in edit mode too, is at the offset \\a second."""
+def cubes(offset=O, mode='FACE', cuts=0, select=False, mirror=False, second=None, turned=False):
+    """Cube of 0.2 m, the ray hits the center of its front (+X) at a distance of 0.5. Its axes are
+    the axes of the world. A second one, that is in edit mode too, is at the offset \\a second.
+    \\a turned: the X axis is 5 degrees off the right side of the hand."""
     def fn():
         empty()
-        CTX["rot"] = Quaternion(bpy.context.window_manager.xr_session_state.controller_aim_rotation_get(bpy.context, 1))
-        CTX["at"] = CTX["loc"] + CTX["dir"] * 0.6 + Vector(offset)
+        rot = bpy.context.window_manager.xr_session_state.controller_aim_rotation_get(bpy.context, 1)
+        CTX["right"] = Quaternion(rot) @ Vector((1, 0, 0))
+        CTX["at"] = CTX["loc"] + CTX["dir"] * 0.5 - Vector((0.1, 0, 0)) + Vector(offset)
         for i, off in enumerate([second, O] if second else [O]):
             bpy.ops.mesh.primitive_cube_add(size=0.2, location=CTX["at"] + Vector(off))
             bpy.context.active_object.name = "Second" if second and i == 0 else "First"
         for o in bpy.data.objects:
             o.select_set(True)
             o.data.use_mirror_x = mirror
+            if turned:
+                o.rotation_euler.z = math.atan2(CTX["right"].y, CTX["right"].x) + math.radians(5)
         bpy.ops.object.mode_set(mode='EDIT')
         bpy.ops.mesh.select_mode(type=mode)
         if cuts:
@@ -140,7 +145,9 @@ def compare(name, *fns):
         for i, fn in enumerate(fns):
             if i:
                 bpy.ops.ed.undo()
+            bpy.ops.ed.undo_push(message="before the operator")
             fn()
+            bpy.ops.ed.undo_push(message="operator")
             ok = ok or same(CTX["got"], mesh())
         check(name + "_like_blender", ok, "" if ok else (info(CTX["got"]), info(mesh()), diff(CTX["got"], mesh())))
     step(in_window(run), 0.7)
@@ -203,12 +210,19 @@ if "slide" in P:
             lambda: bpy.ops.transform.edge_slide(value=-0.4))
 
 
+def tip_at(co):
+    """Offset of the hand so that the tip of its tool is there, from the center of the cube."""
+    return tuple(CTX["at"] + Vector(co) - CTX["dir"] * TIP - CTX["loc"])
+
+
 def pick_now(fn):
     for o in bpy.context.objects_in_mode:
         b = bmesh.from_edit_mesh(o.data)
-        for v in b.verts:
-            if fn(v.co):
-                v.select = True
+        # In edge mode only edges can be selected.
+        by_edge = bpy.context.scene.tool_settings.mesh_select_mode[1]
+        for e in b.edges if by_edge else b.verts:
+            if all(fn(v.co) for v in (e.verts if by_edge else [e])):
+                e.select = True
         b.select_flush_mode()
         bmesh.update_edit_mesh(o.data)
 
@@ -241,9 +255,9 @@ def bisect(at, no, **kw):
 
 
 if "bisect" in P:
-    # The tip is in the cube, 0.03 right (+Y) of its center.
+    # The tip is in the cube, 0.03 beside its center.
     def inside():
-        CTX["in"] = tuple(CTX["dir"] * (0.6 - TIP) + Vector((0, 0.03, 0)))
+        CTX["in"] = tip_at((0, 0.03, 0))
         inp(offset=CTX["in"])
     for name, second, fill, clear in (("bisect", None, 0, 0), ("bisect_two_objects", (0.3, 0, 0), 0, 0),
                                       ("bisect_fill_clear", None, 1, 1)):
@@ -261,10 +275,16 @@ if "bisect" in P:
         step(inside)
         do(trigger=True)
         release()
-        compare(name, lambda f=fill, c=clear: bisect((0, 0.03, 0), (0, 1, 0), use_fill=bool(f), clear_outer=bool(c)))
+        compare(name, lambda f=fill, c=clear: bisect((0, 0.03, 0), CTX["right"], use_fill=bool(f), clear_outer=bool(c)))
     choose("Hand Tools...", "More...", "Bisect: Fill")
     choose("Bisect: Clear")
     close_menu()
+    # Close to an axis of the object the plane jumps to it.
+    cubes(turned=True)
+    step(inside)
+    do(trigger=True)
+    release()
+    compare("bisect_magnet", lambda: bisect((0, 0.03, 0), ob().matrix_world.col[0].xyz))
     # Beside the mesh nothing changes, also not the selection.
     cubes()
     step(lambda: inp(offset=tuple(Vector(CTX["in"]) + Vector((0, 0.5, 0)))))
@@ -279,7 +299,7 @@ if "spin" in P:
                           axis=CTX["dir"])
 
     def center():
-        CTX["spin"] = tuple(CTX["dir"] * (0.6 - TIP) + Vector((0, 0.2, 0.1)))
+        CTX["spin"] = tip_at((0, 0.2, 0.1))
         inp(offset=CTX["spin"])
     for name, second in (("spin", None), ("spin_two_objects", (0.4, 0, 0))):
         cubes(second=second)
@@ -291,12 +311,13 @@ if "spin" in P:
             gesture(roll=roll)
         shot("mesh_" + name)
         if not second:
-            # The selection turns with the hand (clockwise as seen from there): from the bottom
-            # left of the center to its top left.
+            # The selection turns with the hand, clockwise as seen from there.
             def turned():
                 b = bmesh.from_edit_mesh(bpy.data.objects["First"].data)
                 c = [f.calc_center_median() for f in b.faces if f.select]
-                check("spin_follows_hand", len(c) == 1 and near(c[0], (0, 0.1, 0.2)), [x[:] for x in c])
+                at = Vector((0, 0.2, 0.1))
+                to = at + Matrix.Rotation(math.pi / 2, 3, CTX["dir"]) @ (Vector((0, 0.1, 0)) - at)
+                check("spin_follows_hand", len(c) == 1 and near(c[0], to), ([x[:] for x in c], to[:]))
             step(turned, 0.1)
             cancelled("spin")
             gesture(roll=0)

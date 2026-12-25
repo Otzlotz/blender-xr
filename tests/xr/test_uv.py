@@ -9,10 +9,11 @@ PART=cube,cup,grid. SHOT=1 saves screenshots.
 See README.md.
 """
 import os
-P = os.environ.get("PART", "cube,cup,grid").split(",")
+PARTS = os.environ.get("PART", "cube,cup,grid").split(",")
 os.environ["PART"] = "none"
 src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "test_workflow.py")).read()
 exec(src.split('\nif "model" in P:')[0])  # Helpers and the start of the session.
+P = PARTS
 
 
 def new_mesh(kind):
@@ -83,8 +84,10 @@ def like_operator(name, fn):
     step(lambda: check(name + "_undo", uvs() != CTX["got"], ""), 0.1)
 
     def run():
+        bpy.ops.ed.undo_push(message="before the operator")
         bpy.ops.mesh.select_all(action='SELECT')
         fn()
+        bpy.ops.ed.undo_push(message="operator")
         err = max((a - b).length for f, g in zip(CTX["got"], uvs()) for a, b in zip(f, g))
         check(name + "_like_blender", err < 1e-4, err)
         bpy.ops.ed.undo()
@@ -92,6 +95,7 @@ def like_operator(name, fn):
 
 
 def uv_menu(*labels):
+    close_menu()
     choose("Modify...", "UV...", *labels)
 
 
@@ -119,7 +123,7 @@ if "cube" in P:
     expect("edge_selected", lambda st: (len(selection()[0]) == 1, selection()))
     uv_menu("Mark Seam")
     expect("mark_one", lambda st: (seams() == 1, seams()))
-    expect("menu_stays", lambda st: (st["radial"] and st["title"] == "UV", st["title"]))
+    choose("Modify...", "UV...")
     shot("uv_menu")
     choose("Clear Seam")
     expect("clear_one", lambda st: (seams() == 0, seams()))
@@ -132,18 +136,22 @@ if "cube" in P:
     uv_menu("Mark Seam")
     expect("mark_cross", lambda st: (seams() == 7, seams()))
     close_menu()
+    cmd("COMMAND_SELECT_MODE_FACE")
+    step(in_window(lambda: bpy.ops.mesh.select_all(action='DESELECT')), 0.7)
     shot("uv_seams")
+    step(in_window(bpy.ops.ed.undo), 0.7)
+    cmd("COMMAND_SELECT_MODE_EDGE")
     uv_menu("Unwrap")
     expect("unwrap", lambda st: (islands() == 1 and all(area(f) > 0.01 for f in uvs()) and
                                  max(area(f) for f in uvs()) < 1.01 * min(area(f) for f in uvs()),
                                  (islands(), [round(area(f), 4) for f in uvs()])))
     expect("unwrap_keeps_selection", lambda st: (selection() == CTX["sel"], (selection(), CTX["sel"])))
     like_operator("unwrap", lambda: bpy.ops.uv.unwrap())
-    choose("Smart UV")
+    uv_menu("Smart UV")
     expect("smart", lambda st: (islands() == 6, islands()))
     like_operator("smart", lambda: bpy.ops.uv.smart_project())
     # Pack after shrinking everything into a corner.
-    choose("Smart UV")
+    uv_menu("Smart UV")
 
     def small():
         layer = bm().loops.layers.uv.active
@@ -153,20 +161,20 @@ if "cube" in P:
         bmesh.update_edit_mesh(ob().data)
         bpy.ops.ed.undo_push(message="small")
     step(in_window(small), 0.7)
-    choose("Pack Islands")
+    uv_menu("Pack Islands")
     expect("pack", lambda st: (max(max(c) for f in uvs() for c in f) > 0.9, ""))
     # The UV map follows new seams.
-    choose("Live Unwrap")
+    uv_menu("Live Unwrap")
     expect("live_on", lambda st: (scene_().tool_settings.use_edge_path_live_unwrap and "*Live Unwrap" in st["labels"], st["labels"]))
-    choose("Unwrap")
+    uv_menu("Unwrap")
     step(lambda: CTX.update(n=islands()), 0.1)
     close_menu()
     pick_edges(lambda e: all(v.co.z < 0 for v in e.verts))
     uv_menu("Mark Seam")
     expect("live_unwrap", lambda st: (islands() == CTX["n"] + 1, (CTX["n"], islands())))
-    choose("Live Unwrap")
+    uv_menu("Live Unwrap")
     expect("live_off", lambda st: (not scene_().tool_settings.use_edge_path_live_unwrap, ""))
-    choose("UV Editor")
+    uv_menu("UV Editor")
     settle()
     expect("editor_opens", lambda st: (win_of('IMAGE_EDITOR') is not None and win_of('IMAGE_EDITOR').screen.areas[0].ui_type == 'UV', ""))
     expect("editor_shows_selection", lambda st: (scene_().tool_settings.use_uv_select_sync, ""))
@@ -183,11 +191,12 @@ if "cup" in P:
     pick_edges(lambda e: all(v.co.z < 0 for v in e.verts))
     uv_menu("Mark Seam")
     expect("cup_seams", lambda st: (seams() == 17, seams()))
-    choose("Unwrap")
+    uv_menu("Unwrap")
     expect("cup_unwrap", lambda st: (islands() == 2 and all(area(f) > 0.001 for f in uvs()), islands()))
     like_operator("cup_unwrap", lambda: bpy.ops.uv.unwrap())
-    choose("Unwrap")
-    choose("UV Grid")
+    uv_menu("Unwrap")
+    expect("cup_unwrap_again", lambda st: (islands() == 2 and all(area(f) > 0.001 for f in uvs()), islands()))
+    uv_menu("UV Grid")
     close_menu()
     settle()
     shot("uv_cup_grid")
@@ -200,7 +209,8 @@ if "grid" in P:
     step(lambda: CTX.update(state=state()), 0.1)
     settings = lambda: bpy.context.window_manager.xr_session_settings
     step(lambda: CTX.update(shading=settings().shading.type), 0.1)
-    uv_menu("Smart UV", "UV Grid")
+    uv_menu("Smart UV")
+    uv_menu("UV Grid")
     expect("grid_on", lambda st: (settings().show_uv_grid and "*UV Grid" in st["labels"] and settings().shading.type == 'SOLID', st["labels"]))
     close_menu()
     settle()

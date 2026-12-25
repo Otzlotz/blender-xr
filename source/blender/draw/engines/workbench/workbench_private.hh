@@ -183,6 +183,9 @@ struct SceneState {
 
   bool shadows_use_rt = false;
 
+  /** Show the UV map of meshes in VR, see #V3D_XR_SHOW_UV_GRID. */
+  bool show_uv_grid = false;
+
   int sample = 0;
   int samples_len = 0;
   bool reset_taa_next_sample = false;

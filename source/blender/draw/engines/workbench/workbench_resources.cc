@@ -230,9 +230,7 @@ void SceneResources::init(const SceneState &scene_state, const DRWContext *ctx)
     missing_texture.gpu.texture = GPU_texture_create_error(2, false);
     missing_texture.name = "Missing Texture";
   }
-  if (ctx->v3d && (ctx->v3d->flag2 & V3D_XR_SHOW_UV_GRID) &&
-      uv_grid_texture.gpu.texture == nullptr)
-  {
+  if (scene_state.show_uv_grid && uv_grid_texture.gpu.texture == nullptr) {
     uv_grid_texture = uv_grid_texture_create();
   }
 

@@ -17,8 +17,8 @@ rm -rf "$dir"
 mkdir -p "$dir"/{home,tmp,state,run}
 chmod 700 "$dir/run"
 export HOME=$dir/home TMPDIR=$dir/tmp XR_STATE_DIR=$dir/state XDG_RUNTIME_DIR=$dir/run
-# Small images, they are drawn on the CPU.
-export XRT_COMPOSITOR_SCALE_PERCENTAGE=25 OXR_VIEWPORT_SCALE_PERCENTAGE=25
+# Small images, they are drawn on the CPU. SCALE=100 for screenshots.
+export XRT_COMPOSITOR_SCALE_PERCENTAGE=${SCALE:-25} OXR_VIEWPORT_SCALE_PERCENTAGE=${SCALE:-25}
 export XR_RUNTIME_JSON=${XR_RUNTIME_JSON:-/usr/share/openxr/1/openxr_monado.json}
 
 # A free display number.

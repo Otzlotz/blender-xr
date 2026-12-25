@@ -104,7 +104,7 @@ v_windows|170|test_interplay.py|PART=windows GPU=vulkan|
 v_layout|170|test_interplay.py|PART=layout GPU=vulkan|
 m_slide|290|test_mesh_tools.py|PART=slide|
 m_fatten|250|test_mesh_tools.py|PART=fatten|
-m_bisect|290|test_mesh_tools.py|PART=bisect|
+m_bisect|350|test_mesh_tools.py|PART=bisect|
 m_spin|200|test_mesh_tools.py|PART=spin|
 m_rip|200|test_mesh_tools.py|PART=rip|
 m_knife|200|test_mesh_tools.py|PART=knife,menu|
