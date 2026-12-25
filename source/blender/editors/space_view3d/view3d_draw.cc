@@ -1992,8 +1992,8 @@ void ED_view3d_draw_offscreen_simple(Depsgraph *depsgraph,
     if ((draw_flags & V3D_OFSDRAW_SHOW_OBJECT_EXTRAS) == 0) {
       v3d.overlay.flag |= V3D_OVERLAY_HIDE_OBJECT_XTRAS;
     }
-    if (!is_xr_surface || (draw_flags & V3D_OFSDRAW_SHOW_OBJECT_EXTRAS) == 0) {
-      /* There are only some after calculating them. */
+    if (!is_xr_surface) {
+      /* In VR they are useful for posing, and there are only some after calculating them. */
       v3d.overlay.flag |= V3D_OVERLAY_HIDE_MOTION_PATHS;
     }
     if ((object_type_exclude_viewport_override & (1 << OB_ARMATURE)) != 0) {
