@@ -89,7 +89,10 @@ static const char *wm_xr_hints_trigger_text(const wmXrSessionState *state,
   if (wm_xr_brush_mode(state)) {
     const bool is_brush_hand = tools.brush_left_hand ==
                                (wm_xr_direct_hand_index(subaction_path) == 0);
-    return is_brush_hand ? "Use brush" : "Smooth";
+    if (is_brush_hand) {
+      return tools.ctx_mode == CTX_MODE_PAINT_GREASE_PENCIL ? "Draw" : "Use brush";
+    }
+    return "Smooth";
   }
   if (wm_xr_tools_trigger_uses_blender(state)) {
     return "Use tool";
@@ -123,7 +126,9 @@ static void wm_xr_hints_build(const wmXrSessionState *state,
   const char *undo, *context;
   wm_xr_hints_button_names(profile, is_left, &undo, &context);
 
-  const char *context_text = wm_xr_brush_mode(state) ? "Settings, hold: invert" :
+  const bool is_drawing = state->tools.ctx_mode == CTX_MODE_PAINT_GREASE_PENCIL;
+  const char *context_text = wm_xr_brush_mode(state) ? (is_drawing ? "Settings, hold: erase" :
+                                                                     "Settings, hold: invert") :
                              wm_xr_tools_trigger_uses_blender(state) ?
                                                        "Right click" :
                                                        "Menu, hold: add to selection";

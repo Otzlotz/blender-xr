@@ -108,7 +108,7 @@ struct PinchOperationExecutor {
     curve_selection_ = curves::retrieve_selected_curves(*curves_id_, selected_curve_memory_);
 
     brush_pos_re_ = stroke_extension.mouse_position;
-    const eBrushFalloffShape falloff_shape = eBrushFalloffShape(brush_->falloff_shape);
+    const eBrushFalloffShape falloff_shape = brush_falloff_shape(*brush_, *ctx_.region);
 
     if (stroke_extension.is_first) {
       if (falloff_shape == PAINT_FALLOFF_SHAPE_SPHERE || (U.uiflag & USER_ORBIT_SELECTION)) {

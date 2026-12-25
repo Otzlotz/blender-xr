@@ -955,6 +955,8 @@ struct EraseOperationExecutor {
     /* Get the grease pencil drawing. */
     GreasePencil &grease_pencil = *id_cast<GreasePencil *>(obact->data);
 
+    const BrushReach reach(*region, *CTX_wm_region_view3d(&C), this->eraser_radius);
+
     bool changed = false;
     const auto execute_eraser_on_drawing = [&](const int layer_index, Drawing &drawing) {
       const Layer &layer = grease_pencil.layer(layer_index);
@@ -967,12 +969,12 @@ struct EraseOperationExecutor {
 
       /* Compute screen space positions. */
       Array<float2> screen_space_positions(src.points_num());
+      const float4x4 layer_to_world = layer.to_world_space(*ob_eval);
       threading::parallel_for(src.points_range(), 4096, [&](const IndexRange src_points) {
         for (const int src_point : src_points) {
           const int result = ED_view3d_project_float_global(
               region,
-              math::transform_point(layer.to_world_space(*ob_eval),
-                                    deformation.positions[src_point]),
+              math::transform_point(layer_to_world, deformation.positions[src_point]),
               screen_space_positions[src_point],
               V3D_PROJ_TEST_CLIP_NEAR | V3D_PROJ_TEST_CLIP_FAR);
           if (result != V3D_PROJ_RET_OK) {
@@ -983,6 +985,33 @@ struct EraseOperationExecutor {
           }
         }
       });
+      if (reach.is_limited()) {
+        /* Points out of reach stay, except where the stroke next to them is in reach. */
+        const OffsetIndices<int> points_by_curve = src.points_by_curve();
+        const VArray<bool> cyclic = src.cyclic();
+        threading::parallel_for(src.curves_range(), 256, [&](const IndexRange src_curves) {
+          for (const int src_curve : src_curves) {
+            const IndexRange points = points_by_curve[src_curve];
+            const auto world_position = [&](const int point) {
+              return math::transform_point(layer_to_world, deformation.positions[point]);
+            };
+            const bool is_cyclic = cyclic[src_curve];
+            for (const int point : points) {
+              const float3 position = world_position(point);
+              const bool has_prev = point != points.first() || is_cyclic;
+              const bool has_next = point != points.last() || is_cyclic;
+              const int prev = (point == points.first()) ? points.last() : point - 1;
+              const int next = (point == points.last()) ? points.first() : point + 1;
+              if (!reach.contains(position) &&
+                  !(has_prev && reach.contains_segment(world_position(prev), position)) &&
+                  !(has_next && reach.contains_segment(position, world_position(next))))
+              {
+                screen_space_positions[point] = float2(1e20);
+              }
+            }
+          }
+        });
+      }
 
       /* Erasing operator. */
       bke::CurvesGeometry dst;

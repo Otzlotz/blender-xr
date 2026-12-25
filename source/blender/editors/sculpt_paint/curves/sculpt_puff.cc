@@ -107,7 +107,7 @@ struct PuffOperationExecutor {
         ".selection", bke::AttrDomain::Point, 1.0f);
     curve_selection_ = curves::retrieve_selected_curves(*curves_id_, selected_curve_memory_);
 
-    const eBrushFalloffShape falloff_shape = eBrushFalloffShape(brush_->falloff_shape);
+    const eBrushFalloffShape falloff_shape = brush_falloff_shape(*brush_, *ctx_.region);
 
     surface_ob_ = curves_id_->surface;
     surface_ = id_cast<const Mesh *>(surface_ob_->data);

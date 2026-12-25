@@ -53,6 +53,8 @@ class WeightPaintOperation : public GreasePencilStrokeOperation {
     Vector<bool> bone_deformed_vgroups;
 
     Array<float2> point_positions;
+    /** Only when working in space in VR, see #BrushReach. */
+    Array<float3> point_positions_world;
 
     /* A stroke point can be read-only in case of material locking. Read-only means that the
      * vertex weight can't be changed, but the weight does count for average, blur and smear. */
@@ -90,6 +92,8 @@ class WeightPaintOperation : public GreasePencilStrokeOperation {
   float2 mouse_position;
   float2 mouse_position_previous;
   rctf brush_bbox;
+  /** Limits the brush to the points around the hand in VR. */
+  BrushReach reach;
 
   /* Flag for Auto-normalize weights of bone deformed vertex groups. */
   bool auto_normalize;
@@ -142,6 +146,8 @@ class WeightPaintOperation : public GreasePencilStrokeOperation {
     this->brush_weight = BKE_brush_weight_get(paint, brush);
     this->mouse_position_previous = start_sample.mouse_position;
     this->invert_brush_weight = false;
+    this->reach = BrushReach(
+        *CTX_wm_region(&C), *CTX_wm_region_view3d(&C), this->initial_brush_radius);
 
     BKE_curvemapping_init(brush->curve_distance_falloff);
 
@@ -211,6 +217,7 @@ class WeightPaintOperation : public GreasePencilStrokeOperation {
     const Object *ob_eval = DEG_get_evaluated(depsgraph, this->object);
     const RegionView3D *rv3d = CTX_wm_region_view3d(&C);
     const ARegion *region = CTX_wm_region(&C);
+    const bool is_in_space = this->reach.is_limited();
 
     this->drawing_weight_data[frame_group].reinitialize(drawings.size());
 
@@ -257,6 +264,11 @@ class WeightPaintOperation : public GreasePencilStrokeOperation {
                 region, deformation.positions[point], projection);
           }
         });
+        if (is_in_space) {
+          drawing_weight_data.point_positions_world.reinitialize(deformation.positions.size());
+          math::transform_points(
+              deformation.positions, layer_to_world, drawing_weight_data.point_positions_world);
+        }
 
         /* Get the read-only state of stroke points (can be true in case of material locking). */
         drawing_weight_data.point_is_read_only.reinitialize(deformation.positions.size());
@@ -276,7 +288,8 @@ class WeightPaintOperation : public GreasePencilStrokeOperation {
   }
 
   /* Get mouse position and pressure. */
-  void get_mouse_input_sample(const InputSample &input_sample,
+  void get_mouse_input_sample(const bContext &C,
+                              const InputSample &input_sample,
                               const float brush_widen_factor = 1.0f)
   {
     this->mouse_position = input_sample.mouse_position;
@@ -289,6 +302,8 @@ class WeightPaintOperation : public GreasePencilStrokeOperation {
       this->brush_strength *= input_sample.pressure;
     }
     this->brush_radius_wide = this->brush_radius * brush_widen_factor;
+    this->reach = BrushReach(
+        *CTX_wm_region(&C), *CTX_wm_region_view3d(&C), this->brush_radius_wide);
 
     BLI_rctf_init(&this->brush_bbox,
                   this->mouse_position.x - this->brush_radius_wide,
@@ -307,6 +322,11 @@ class WeightPaintOperation : public GreasePencilStrokeOperation {
     }
     const float dist_point_to_brush_center = math::distance(point_position, this->mouse_position);
     if (dist_point_to_brush_center > this->brush_radius_wide) {
+      return;
+    }
+    if (this->reach.is_limited() && !drawing_weight.point_positions_world.is_empty() &&
+        !this->reach.contains(drawing_weight.point_positions_world[point_index]))
+    {
       return;
     }
 

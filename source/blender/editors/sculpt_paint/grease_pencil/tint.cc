@@ -46,6 +46,8 @@ class TintOperation : public GreasePencilStrokeOperation {
   ColorGeometry4f color_;
   Vector<MutableDrawingInfo> drawings_;
   Array<Array<float2>> screen_positions_per_drawing_;
+  /** Only when working in space in VR, see #BrushReach. */
+  Array<Array<float3>> world_positions_per_drawing_;
 
   void execute_tint(const bContext &C, const InputSample &extension_sample);
 
@@ -67,7 +69,7 @@ class TintOperation : public GreasePencilStrokeOperation {
                   MutableSpan<bool> touched_strokes);
 };
 
-void TintOperation::on_stroke_begin(const bContext &C, const InputSample & /*start_sample*/)
+void TintOperation::on_stroke_begin(const bContext &C, const InputSample &start_sample)
 {
   using namespace blender::bke::greasepencil;
   Scene *scene = CTX_data_scene(&C);
@@ -120,6 +122,10 @@ void TintOperation::on_stroke_begin(const bContext &C, const InputSample & /*sta
   Object *ob_eval = DEG_get_evaluated(depsgraph, obact);
 
   screen_positions_per_drawing_.reinitialize(drawings_.size());
+  const bool is_in_space = start_sample.world_position.has_value();
+  if (is_in_space) {
+    world_positions_per_drawing_.reinitialize(drawings_.size());
+  }
 
   threading::parallel_for_each(drawings_, [&](const MutableDrawingInfo &drawing_info) {
     const int drawing_index = (&drawing_info - drawings_.data());
@@ -139,6 +145,12 @@ void TintOperation::on_stroke_begin(const bContext &C, const InputSample & /*sta
           math::transform_point(layer.to_world_space(*ob_eval), deformation.positions[point]),
           screen_positions_per_drawing_[drawing_index][point],
           V3D_PROJ_TEST_NOP);
+    }
+    if (is_in_space) {
+      world_positions_per_drawing_[drawing_index].reinitialize(strokes.points_num());
+      math::transform_points(deformation.positions,
+                             layer.to_world_space(*ob_eval),
+                             world_positions_per_drawing_[drawing_index]);
     }
   });
 }
@@ -281,6 +293,10 @@ void TintOperation::execute_tint(const bContext &C, const InputSample &extension
 
   GreasePencil &grease_pencil = *id_cast<GreasePencil *>(obact->data);
 
+  const BrushReach reach = world_positions_per_drawing_.is_empty() ?
+                               BrushReach() :
+                               BrushReach(*CTX_wm_region(&C), *CTX_wm_region_view3d(&C), radius);
+
   std::atomic<bool> changed = false;
   const auto execute_tint_on_drawing = [&](Drawing &drawing, const int drawing_index) {
     bke::CurvesGeometry &strokes = drawing.strokes_for_write();
@@ -294,10 +310,21 @@ void TintOperation::execute_tint(const bContext &C, const InputSample &extension
 
     Array<bool> touched_strokes(strokes.curves_num(), false);
     if (tint_strokes) {
+      Array<float2> positions_in_reach;
+      if (reach.is_limited()) {
+        positions_in_reach = screen_space_positions;
+        const Span<float3> world_positions = world_positions_per_drawing_[drawing_index];
+        for (const int point : positions_in_reach.index_range()) {
+          if (!reach.contains(world_positions[point])) {
+            positions_in_reach[point] = float2(invalid_screen_position);
+          }
+        }
+      }
       this->tint_strokes(strokes,
                          points_by_curve,
                          brush,
-                         screen_space_positions,
+                         reach.is_limited() ? positions_in_reach.as_span() :
+                                              screen_space_positions,
                          mouse_position,
                          radius,
                          strength,

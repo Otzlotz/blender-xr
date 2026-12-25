@@ -729,6 +729,14 @@ struct wmXrBrushState {
    * #wm_xr_brush_stroke_leaves_view.
    */
   bool can_continue_stroke;
+  /**
+   * The brush works in the air at the tip of the controller (grease pencil), not where the ray
+   * hits something. Doesn't change during a stroke.
+   */
+  bool is_in_space;
+  /** The brush draws strokes in space: show a dot of this color at the tip. */
+  bool has_dot;
+  float dot_color[4];
 
   /**
    * Trigger press that starts a stroke on the next update, after the view was moved to the
@@ -753,8 +761,9 @@ struct wmXrBrushState {
   double strength_draw_until;
   float strength;
 
-  /** Aim direction (world space) of the hand when the view was set. */
+  /** Aim direction (world space) of the hand when the view was set, and where the view is. */
   float view_dir[3];
+  float view_location[3];
   /** Where the hand holds the running stroke (world space). */
   bool has_point;
   float point[3];
@@ -1321,6 +1330,8 @@ void wm_xr_tools_haptic(wmXrData *xr,
 
 /* `wm_xr_direct.cc` */
 
+/** Tip of the controller: the end of the tool in the hand, a bit in front of the aim pose. */
+void wm_xr_direct_tip_get(const wmXrController &controller, float scale, float r_tip[3]);
 void wm_xr_direct_update(bContext *C, wmXrSessionState *state);
 /** World units per real meter (the VR world can be scaled with two-handed navigation). */
 float wm_xr_direct_scale(const wmWindowManager *wm, const wmXrSessionState *state);
@@ -1769,6 +1780,21 @@ wmWindow *wm_xr_animation_window_from_identifier(bContext *C,
 
 /** The object is in sculpt, vertex, weight or texture paint mode: the hands hold brushes. */
 bool wm_xr_brush_mode(const wmXrSessionState *state);
+/** The mode is one of the grease pencil modes with brushes. */
+bool wm_xr_brush_mode_is_grease_pencil(int ctx_mode);
+/** Update which kind of brush is in the hand (\a brush of the active tool may be null). */
+void wm_xr_brush_type_update(const bContext *C, wmXrSessionState *state, const Brush *brush);
+/**
+ * Place a brush that works in space at the tip of the controller, seen by the tool view from
+ * behind the hand.
+ * \param r_depth: Distance of the tip from the aim pose.
+ */
+void wm_xr_brush_space_target(wmXrSessionState *state,
+                              const wmXrController &controller,
+                              float *r_depth,
+                              float r_location[3],
+                              float r_normal[3],
+                              float r_view_mat[4][4]);
 /** Controller whose ray moves the cursor, null if the active tool is not a brush. */
 const char *wm_xr_brush_pointer_path(const wmXrSessionState *state);
 /**

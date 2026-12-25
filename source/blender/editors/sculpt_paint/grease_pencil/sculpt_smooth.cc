@@ -33,6 +33,8 @@ class SmoothOperation : public GreasePencilStrokeOperationCommon {
 
   /* Used when temporarily switching to smooth brush, save the previous active brush. */
   Brush *saved_active_brush_;
+  /** Smooth brush of another mode, used while the active brush stays the same. */
+  Brush *foreign_smooth_brush_ = nullptr;
   int saved_smooth_size_; /* Smooth tool copies the size of the current tool. */
 
   void toggle_smooth_brush_on(const bContext &C);
@@ -93,7 +95,18 @@ void SmoothOperation::toggle_smooth_brush_off(const bContext &C)
 void SmoothOperation::on_stroke_begin(const bContext &C, const InputSample &start_sample)
 {
   if (temp_smooth_) {
-    toggle_smooth_brush_on(C);
+    if (CTX_data_active_object(&C)->mode == OB_MODE_SCULPT_GREASE_PENCIL) {
+      toggle_smooth_brush_on(C);
+    }
+    else {
+      /* Smoothing in draw mode (in VR): the brushes of this mode have no smooth brush to switch
+       * to, use the one of sculpt mode without making it active. */
+      saved_active_brush_ = nullptr;
+      foreign_smooth_brush_ = BKE_paint_brush_from_essentials(
+          CTX_data_main(&C), bke::paint::AssetCategory::GPencilSculpt, "Smooth");
+      init_brush(foreign_smooth_brush_ ? *foreign_smooth_brush_ :
+                                         *BKE_paint_brush(BKE_paint_get_active_from_context(&C)));
+    }
     this->start_mouse_position = start_sample.mouse_position;
     this->prev_mouse_position = start_sample.mouse_position;
   }
@@ -107,6 +120,9 @@ void SmoothOperation::on_stroke_extended(const bContext &C, const InputSample &e
 {
   Paint &paint = *BKE_paint_get_active_from_context(&C);
   const Brush &brush = [&]() -> const Brush & {
+    if (foreign_smooth_brush_) {
+      return *foreign_smooth_brush_;
+    }
     if (temp_smooth_ && saved_active_brush_) {
       const Brush *brush = BKE_paint_brush_from_essentials(
           CTX_data_main(&C), bke::paint::AssetCategory::GPencilSculpt, "Smooth");

@@ -106,6 +106,32 @@ std::optional<CurvesBrush3D> sample_curves_3d_brush(const Depsgraph &depsgraph,
                                                     const float brush_radius_re);
 
 /**
+ * Falloff of a brush. In VR always a sphere around the brush: projecting it through the hair would
+ * also change what is on the other side of the object, which the hand doesn't reach.
+ */
+eBrushFalloffShape brush_falloff_shape(const Brush &brush, const ARegion &region);
+
+/**
+ * Position of a brush that moves hair along with the hand in VR, also towards the view and away
+ * from it. On the desktop the brush moves in a plane, there is no position.
+ */
+class BrushHandPosition {
+ private:
+  std::optional<float3> hand_start_wo_;
+  float3 brush_start_wo_ = float3(0.0f);
+  /** The brush is usually in front of the surface the hand points at, so it moves a bit less. */
+  float factor_ = 1.0f;
+  std::optional<float3> last_wo_;
+
+ public:
+  void stroke_begin(const ARegion &region,
+                    const RegionView3D &rv3d,
+                    const float3 &brush_position_wo);
+  /** Positions before and after the last movement, false if there are none. */
+  bool stroke_extend(const ARegion &region, float3 &r_brush_start_wo, float3 &r_brush_end_wo);
+};
+
+/**
  * Updates the position of the stroke so that it can be used by the orbit-around-selection
  * navigation method.
  */

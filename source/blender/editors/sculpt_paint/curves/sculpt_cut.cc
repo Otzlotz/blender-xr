@@ -103,7 +103,7 @@ struct CutOperationExecutor {
         ".selection", bke::AttrDomain::Point, 1.0f);
     transforms_ = CurvesSurfaceTransforms(*object_, curves_id_->surface);
 
-    const eBrushFalloffShape falloff_shape = brush_->falloff_shape;
+    const eBrushFalloffShape falloff_shape = brush_falloff_shape(*brush_, *ctx_.region);
     if (stroke_extension.is_first) {
       if (falloff_shape == PAINT_FALLOFF_SHAPE_SPHERE || (U.uiflag & USER_ORBIT_SELECTION)) {
         self.brush_3d_ = *sample_curves_3d_brush(*ctx_.depsgraph,
@@ -391,7 +391,7 @@ struct CutOperationExecutor {
     /** Only used for sphere falloff. */
     float3 brush_pos_cu;
 
-    const eBrushFalloffShape falloff_shape = brush_->falloff_shape;
+    const eBrushFalloffShape falloff_shape = brush_falloff_shape(*brush_, *ctx_.region);
     switch (falloff_shape) {
       case PAINT_FALLOFF_SHAPE_TUBE: {
         brush_radius = brush_radius_base_re_ * brush_radius_factor_;

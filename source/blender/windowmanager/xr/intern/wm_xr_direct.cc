@@ -197,10 +197,7 @@ static void wm_xr_direct_aim_axes(const wmXrController &controller,
   normalize_v3_v3(r_right, controller.aim_mat[0]);
 }
 
-/** Tip of the controller: the end of the tool in the hand, a bit in front of the aim pose. */
-static void wm_xr_direct_tip_get(const wmXrController &controller,
-                                 const float scale,
-                                 float r_tip[3])
+void wm_xr_direct_tip_get(const wmXrController &controller, const float scale, float r_tip[3])
 {
   float forward[3], up[3], right[3];
   wm_xr_direct_aim_axes(controller, forward, up, right);

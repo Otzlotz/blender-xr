@@ -1083,6 +1083,17 @@ bool paint_supports_dynamic_size(const Brush &br, const PaintMode mode)
   return true;
 }
 
+bool paint_stroke_is_in_space(const bContext *C, const PaintMode mode)
+{
+  float point[3];
+  return ELEM(mode,
+              PaintMode::GPencil,
+              PaintMode::VertexGPencil,
+              PaintMode::SculptGPencil,
+              PaintMode::WeightGPencil) &&
+         WM_xr_brush_point_get(CTX_wm_region(C), point);
+}
+
 bool paint_supports_smooth_stroke(const Brush &brush,
                                   const PaintMode mode,
                                   const BrushSwitchMode brush_switch_mode)
@@ -1413,6 +1424,7 @@ wmOperatorStatus PaintStroke::modal(bContext *C, wmOperator *op, const wmEvent *
   }
   const PaintMode mode = BKE_paintmode_get_active_from_context(C);
   bke::PaintRuntime &paint_runtime = *paint->runtime;
+  const bool is_in_space = paint_stroke_is_in_space(C, mode);
   bool first_dab = false;
   bool first_modal = false;
   bool needs_redraw = false;
@@ -1495,7 +1507,7 @@ wmOperatorStatus PaintStroke::modal(bContext *C, wmOperator *op, const wmEvent *
        * here. */
       br = BKE_paint_brush(paint);
 
-      if (paint_supports_smooth_stroke(*br, mode, brush_switch_mode_)) {
+      if (!is_in_space && paint_supports_smooth_stroke(*br, mode, brush_switch_mode_)) {
 
         stroke_cursor_ = WM_cursor_overlay_activate(
             SPACE_TYPE_ANY, RGN_TYPE_ANY, paint_brush_cursor_poll, paint_draw_smooth_cursor, this);
@@ -1526,7 +1538,7 @@ wmOperatorStatus PaintStroke::modal(bContext *C, wmOperator *op, const wmEvent *
   }
 
   /* Handles shift-key active smooth toggling during a grease pencil stroke. */
-  if (mode == PaintMode::GPencil) {
+  if (mode == PaintMode::GPencil && !is_in_space) {
     if (event->modifier & KM_SHIFT) {
       brush_switch_mode_ = BrushSwitchMode::Smooth;
       if (!stroke_cursor_) {
@@ -1586,16 +1598,24 @@ wmOperatorStatus PaintStroke::modal(bContext *C, wmOperator *op, const wmEvent *
            ((br->stroke_method == BRUSH_STROKE_AIRBRUSH) && event->type == TIMER &&
             event->customdata == timer_))
   {
-    if (paint_smooth_stroke(*this->brush,
-                            &sample_average,
-                            mode,
-                            brush_switch_mode_,
-                            zoom_2d_,
-                            this->last_mouse_position,
-                            last_pressure_,
-                            mouse,
-                            pressure))
-    {
+    bool use_sample = true;
+    if (is_in_space) {
+      /* Stabilizing only works in the plane of the view, and it would drop movements in depth. */
+      mouse = sample_average.mouse;
+      pressure = sample_average.pressure;
+    }
+    else {
+      use_sample = paint_smooth_stroke(*this->brush,
+                                       &sample_average,
+                                       mode,
+                                       brush_switch_mode_,
+                                       zoom_2d_,
+                                       this->last_mouse_position,
+                                       last_pressure_,
+                                       mouse,
+                                       pressure);
+    }
+    if (use_sample) {
       if (stroke_started_) {
         if (paint_space_stroke_enabled(*br, mode)) {
           if (this->space_stroke(C, op, mouse, pressure)) {
