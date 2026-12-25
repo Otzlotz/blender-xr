@@ -2312,6 +2312,11 @@ void ED_area_update_region_sizes(wmWindowManager *wm, wmWindow *win, ScrArea *ar
       region.runtime->type->init(wm, &region);
     }
 
+    if ((region.flag & RGN_FLAG_HIDDEN) && !win->runtime->xr_panel_idname.empty()) {
+      /* A window with a single panel in VR, there is no way to show its header. */
+      continue;
+    }
+
     /* Some AZones use View2D data which is only updated in region init, so call that first! */
     region_azones_add(screen, area, &region);
   }
@@ -2430,6 +2435,11 @@ void ED_area_init(bContext *C, const wmWindow *win, ScrArea *area)
     else {
       /* prevent uiblocks to run */
       ui::blocklist_free(nullptr, &region);
+    }
+
+    if ((region.flag & RGN_FLAG_HIDDEN) && !win->runtime->xr_panel_idname.empty()) {
+      /* A window with a single panel in VR, there is no way to show its header. */
+      continue;
     }
 
     /* Some AZones use View2D data which is only updated in region init, so call that first! */

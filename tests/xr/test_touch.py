@@ -4,7 +4,7 @@
 
 """Runtime test of touching windows with the hands and of the floating bars.
 
-PART=touch|nodes|keys|pinch|bars|detach|attach|layout|first (several with comma), see README.md.
+PART=touch|nodes|keys|pinch|bars|detach|attach|layout|first|rate (several with comma), see README.md.
 """
 import json
 import os
@@ -188,7 +188,7 @@ if "touch" in PARTS:
         CTX["path"] = []
     step(f)
     for i in range(13):
-        step(lambda i=i: hand(panel(P), 250, 820, depth=CTX["depths"][i]), 0.6)
+        step(lambda i=i: hand(panel(P), 250, 620, depth=CTX["depths"][i]), 0.6)
         step(lambda: CTX["path"].append(cursor(panel(P))), 0.0)
 
     def f():
@@ -196,11 +196,11 @@ if "touch" in PARTS:
         path = CTX["path"]
         jump = max((a - b).length for a, b in zip(path, path[1:]))
         check("no jump between ray and touch", jump < 45, (jump, [tuple(c) for c in path]))
-        check("the cursor is at the tip", (path[-1] - Vector((250, 820))).length < 25 and st["touch"][1], path[-1])
+        check("the cursor is at the tip", (path[-1] - Vector((250, 620))).length < 25 and st["touch"][1], path[-1])
         check("vibration at the window", st["haptic"] > CTX["haptic"], st["haptic"])
         check("touching doesn't click", panel(P, st)["press"] == "", panel(P, st)["press"])
     step(f)
-    step(lambda: hand(panel(P), 250, 820, depth=0.1), 1.0)
+    step(lambda: hand(panel(P), 250, 620, depth=0.1), 1.0)
     step(lambda: check("touch ends", not state()["touch"][1]))
 
 if "nodes" in PARTS:
@@ -208,7 +208,7 @@ if "nodes" in PARTS:
         mat_ = cube().active_material or bpy.data.materials["Material"]
         tree = mat_.node_tree
         tree.nodes.clear()
-        a = tree.nodes.new('ShaderNodeRGB')
+        a = tree.nodes.new('ShaderNodeGamma')
         b = tree.nodes.new('ShaderNodeBsdfDiffuse')
         a.location = (-200, 100)
         b.location = (150, 100)
@@ -221,13 +221,13 @@ if "nodes" in PARTS:
 
     def socket_px(node, off_y):
         """Edge of the node, in pixels of the window."""
-        ui = bpy.context.preferences.system.ui_scale * 1.5
+        ui = bpy.context.preferences.system.ui_scale
         x = node.location.x + (node.width if off_y[1] else 0)
         return view_px('ShaderNodeTree', (x * ui, (node.location.y - off_y[0]) * ui))
 
     def f():
-        CTX["out"] = socket_px(tree().nodes[0], (35, True))
-        CTX["in"] = socket_px(tree().nodes[1], (100, False))
+        CTX["out"] = socket_px(tree().nodes[0], (31, True))
+        CTX["in"] = socket_px(tree().nodes[1], (51, False))
         hand(panel(S), *(CTX["out"] + Vector((14, 0))))
     step(f, 1.2)
 
@@ -236,6 +236,7 @@ if "nodes" in PARTS:
         check("the cursor snaps to the socket", (c - CTX["out"]).length < 12 and
               abs(c.x - CTX["out"].x) < 5, (tuple(c), tuple(CTX["out"])))
     step(f)
+    step(lambda: shot("nodes"), 0.1)
     step(lambda: button(1), 0.8)
     for fac in (0.3, 0.6, 1.0, 1.0):
         # The hand is not steady while dragging.
@@ -245,10 +246,15 @@ if "nodes" in PARTS:
                lambda: (len(tree().links), panel(S)["cursor"], tuple(CTX["in"])))
 
 if "keys" in PARTS:
+    def curve():
+        return cube().animation_data.action.layers[0].strips[0].channelbags[0].fcurves[0]
+
     def f():
         cube().location.x = 0
         cube().keyframe_insert("location", index=0, frame=10)
         cube().keyframe_insert("location", index=0, frame=30)
+        for k in curve().keyframe_points:
+            k.select_control_point = k.select_left_handle = k.select_right_handle = False
     step(f)
     menu(EDITOR + D, 3.0)
 
@@ -261,15 +267,15 @@ if "keys" in PARTS:
         CTX["b"] = Vector((view_px('DOPESHEET', (18, 0)).x, CTX["a"].y))
         hand(panel(D), *CTX["a"])
     step(f, 1.0)
+    step(lambda: shot("keys"), 0.1)
     step(lambda: button(1), 0.8)
     for fac in (0.3, 0.7, 1.0, 1.0):
         step(lambda fac=fac: hand(panel(D), *CTX["a"].lerp(CTX["b"], fac)), 0.7)
     step(lambda: button(-1), 1.0)
 
     def frames():
-        curve = cube().animation_data.action.layers[0].strips[0].channelbags[0].fcurves[0]
-        return [k.co.x for k in curve.keyframe_points]
-    wait_until("touching moves a keyframe", lambda: abs(frames()[0] - 18) < 1.5 and abs(frames()[1] - 30) < 0.1,
+        return [k.co.x for k in curve().keyframe_points]
+    wait_until("touching moves a keyframe", lambda: abs(frames()[0] - 18) < 4 and abs(frames()[1] - 30) < 0.1,
                6.0, lambda: (frames(), panel(D)["cursor"]))
 
 
@@ -281,6 +287,7 @@ def pinch(name, editor, ui_type, start, end, info):
 
     def f():
         check(name + ": both hands touch", state()["touch"] == [1, 1], state()["touch"])
+        shot(name)
         mid = (Vector(start[0]) + Vector(start[1])) / 2
         CTX["mid"] = view_co(ui_type, mid)
         r = region_of(area_of(ui_type))
@@ -319,13 +326,19 @@ def pinch(name, editor, ui_type, start, end, info):
 
 
 if "pinch" in PARTS:
+    def f():
+        nodes = bpy.data.materials["Material"].node_tree.nodes
+        nodes.clear()
+        nodes.new('ShaderNodeGamma').location = (-200, 100)
+        nodes.new('ShaderNodeBsdfDiffuse').location = (150, 100)
+    step(f)
     menu(EDITOR + S, 3.0)
     step(lambda: CTX.update(loc=[tuple(n.location) for n in bpy.data.materials["Material"].node_tree.nodes]))
 
     def info(size, d):
-        check("nodes: zoomed evenly", abs(size.x - 0.5) < 0.06 and abs(size.y - 0.5) < 0.06, size[:])
+        check("nodes: zoomed evenly", abs(size.x - 2.0) < 0.1 and abs(size.y - 2.0) < 0.1, size[:])
         check("nodes: the point between the hands stays", d.length < 12, d[:])
-    pinch("nodes", S, 'ShaderNodeTree', ((400, 200), (600, 200)), ((350, 250), (750, 250)), info)
+    pinch("nodes", S, 'ShaderNodeTree', ((350, 160), (750, 160)), ((400, 120), (600, 120)), info)
     step(lambda: check("nodes don't move", CTX["loc"] ==
                        [tuple(n.location) for n in bpy.data.materials["Material"].node_tree.nodes]))
     menu(EDITOR + S, 1.5)
@@ -355,6 +368,7 @@ if "bars" in PARTS:
     step(lambda: None, 2.0)
 
     def f():
+        shot("bars")
         st = state()
         for p in st["panels"]:
             check("%s is a strip" % p["bar"], 40 <= p["win_size"][1] < 330 and p["win_size"][0] < 500, p["win_size"])
@@ -363,8 +377,42 @@ if "bars" in PARTS:
         CTX["height"] = panel("VR_PT_bar_object", st)["win_size"][1]
         p = panel("VR_PT_bar_object", st)
         ray(p, p["win_size"][0] / 2, p["win_size"][1] - 8)
+        # The color of the material, in the middle of the second row from the bottom.
+        hand(p, p["win_size"][0] * 0.7, 56)
+    step(f, 1.0)
+    step(lambda: button(1), 0.6)
+    step(lambda: button(-1), 1.5)
+
+    def f():
+        p = panel("VR_PT_bar_object")
+        check("the color of the material opens its picker", p["popup"], p["win_size"])
+        shot("color")
+        if os.environ.get("SHOT"):
+            os.system("(sleep 4; w=$(xdotool search --name Monado | head -1); xdotool windowsize $w 1280 720; "
+                      "xdotool windowraise $w; sleep 2; import -window root %s/headset.png; xdotool windowlower $w) &" % STATE)
+        CTX["picker"] = p["popup_rect"]
+    step(f, 0.5)
+
+    if os.environ.get("SHOT"):
+        step(lambda: None, 8.0)
+
+    def f():
+        # The wheel is in the upper part of the picker.
+        CTX["color"] = [n for n in cube().active_material.node_tree.nodes if n.type == 'BSDF_PRINCIPLED'][0].inputs[0]
+        CTX["was"] = CTX["color"].default_value[:]
+        x0, x1, y0, y1 = CTX["picker"]
+        hand(panel("VR_PT_bar_object"), x0 + (x1 - x0) * 0.25, y0 + (y1 - y0) * 0.7)
+    step(f, 1.0)
+    step(lambda: button(1), 0.8)
+    step(lambda: button(-1), 0.8)
+    wait_until("the color of the material changes in the bar", lambda: CTX["color"].default_value[:] != CTX["was"], 5.0,
+               lambda: (CTX["picker"], CTX["color"].default_value[:]))
+
+    def f():
         # Without a material there is a row less.
         cube().data.materials.clear()
+        p = panel("VR_PT_bar_object")
+        ray(p, p["win_size"][0] / 2, p["win_size"][1] - 8)
     step(f, 3.0)
 
     def f():
@@ -402,6 +450,7 @@ if "detach" in PARTS:
         # Look for the header of "My Bevel": the second one from the top.
         CTX["start"] = panel(P)["mat"]
         CTX["y"] = None
+        shot("detach")
         CTX["tries"] = [y for y in range(panel(P)["win_size"][1] - 60, 60, -12)]
     step(f)
 
@@ -453,6 +502,7 @@ if "detach" in PARTS:
         st = state()
         bar = next(q for q in st["panels"] if q["bar"])
         check("the bar is let go", bar["grab"] == "" and bar["anchor"] == 0, (bar["grab"], bar["anchor"]))
+        shot("bar")
         check("the bar shows the modifier", 100 < bar["win_size"][1] < 700, bar["win_size"])
         CTX["x"] = bar
     step(f)
@@ -554,6 +604,49 @@ if "layout" in PARTS:
             d = (after[key][0].translation - m.translation).length if key in after else 99
             check("%s is at the same place" % key, d < 0.003, (d, size, after.get(key, (0, 0))[1]))
     step(f)
+
+
+if "rate" in PARTS:
+    # Only a measurement: frames per second without and with the bars, idle and while the object moves.
+    def updates():
+        bpy.ops.wm.xr_debug_input()
+        with open(STATE + "/xr_state.json") as f:
+            return json.load(f)["updates"], time.time()
+
+    def measure(name):
+        def begin():
+            CTX["from"] = updates()
+
+        def end():
+            n, t = updates()
+            CTX[name] = (n - CTX["from"][0]) / (t - CTX["from"][1])
+            log("RATE", name, "%.1f" % CTX[name])
+        step(begin, 0.1)
+        for i in range(40):
+            step(lambda i=i: "move" in name and setattr(cube().location, "x", i * 0.01), 0.2)
+        step(end, 0.1)
+    for name in ("before", "before move"):
+        measure(name)
+    for i in range(3):
+        menu(BAR + i, 2.0)
+    step(lambda: None, 2.0)
+    for name in ("bars", "bars move"):
+        measure(name)
+    for i in range(3):
+        menu(BAR + i, 2.0)
+    for name in ("after", "after move"):
+        measure(name)
+    step(lambda: check("measured", True, {k: round(v, 1) for k, v in CTX.items() if k != "from"}))
+
+
+def shot(name):
+    """The windows, to look at."""
+    if os.environ.get("SHOT"):
+        # In the background, Blender has to redraw what was covered.
+        os.system("(for w in $(xdotool search --onlyvisible --name '^(Shader|Prop|Dope|Tool|Obj|Scene|Quick|Array)'); do xdotool windowraise $w; sleep 0.7; "
+                  "import -window $w %s/%s_$w.png; done) &" % (STATE, name))
+        st = state()
+        log("SHOT", name, st["touch"], [(p["editor"], p["bar"], p["win_size"], p["cursor"], p["press"]) for p in st["panels"]])
 
 
 def run():

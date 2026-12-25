@@ -364,9 +364,7 @@ static bool wm_xr_ui_bar_toggle(
 static bool wm_xr_ui_bar_panel_header_test(const ARegion &region, const int xy[2], Panel *&r_panel)
 {
   for (const ui::Block &block : region.runtime->uiblocks) {
-    if (!block.panel || !block.panel->type || !block.active ||
-        (block.panel->type->flag & PANEL_TYPE_NO_HEADER))
-    {
+    if (!block.panel || !block.panel->type || (block.panel->type->flag & PANEL_TYPE_NO_HEADER)) {
       continue;
     }
     /* The header is above the block. */

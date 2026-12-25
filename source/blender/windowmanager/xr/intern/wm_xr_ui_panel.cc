@@ -3482,13 +3482,16 @@ void wm_xr_ui_panel_actions_update(wmWindowManager *wm, wmXrSessionState *state)
       if (controller.ui_panel_index != i || controller.ui_ray_target != XR_UI_RAY_TARGET_WINDOW) {
         continue;
       }
-      /* The pressing controller always wins, then the one that moved the cursor last. */
+      /* The pressing controller always wins, then the one that touches the window, then the one that
+       * moved the cursor last. */
       if (STREQ(panel.press_path, controller.subaction_path)) {
         pointer = &controller;
         break;
       }
       if (panel.press_path[0] == '\0' &&
-          (!pointer || STREQ(panel.pointer_path, controller.subaction_path)))
+          (!pointer || controller.ui_touch.is_touching > pointer->ui_touch.is_touching ||
+           (controller.ui_touch.is_touching == pointer->ui_touch.is_touching &&
+            STREQ(panel.pointer_path, controller.subaction_path))))
       {
         pointer = &controller;
       }
