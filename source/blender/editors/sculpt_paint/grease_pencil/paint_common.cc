@@ -25,6 +25,8 @@
 #include "ED_grease_pencil.hh"
 #include "ED_view3d.hh"
 
+#include "WM_api.hh"
+
 #include "grease_pencil_intern.hh"
 
 namespace blender::ed::sculpt_paint::greasepencil {
@@ -367,6 +369,58 @@ bke::crazyspace::GeometryDeformation get_drawing_deformation(
       &params.ob_eval, params.ob_orig, params.drawing);
 }
 
+BrushReach::BrushReach(const ARegion &region, const RegionView3D &rv3d, const float radius_px)
+{
+  if (!WM_xr_brush_point_get(&region, center_)) {
+    return;
+  }
+  is_limited_ = true;
+  direction_ = math::normalize(center_ - float3(rv3d.viewinv[3]));
+  /* A bit more than a sphere, the depth is harder to judge than the position in the view. */
+  constexpr float depth_factor = 1.5f;
+  distance_ = depth_factor * radius_px * ED_view3d_pixel_size_no_ui_scale(&rv3d, center_);
+}
+
+bool BrushReach::contains(const float3 &world_position) const
+{
+  return !is_limited_ || math::abs(math::dot(world_position - center_, direction_)) <= distance_;
+}
+
+bool BrushReach::contains_segment(const float3 &world_a, const float3 &world_b) const
+{
+  if (!is_limited_) {
+    return true;
+  }
+  const float depth_a = math::dot(world_a - center_, direction_);
+  const float depth_b = math::dot(world_b - center_, direction_);
+  return math::min(depth_a, depth_b) <= distance_ && math::max(depth_a, depth_b) >= -distance_;
+}
+
+/** Reach of the active brush in the mode of the object. */
+static BrushReach brush_reach_from_params(const GreasePencilStrokeParams &params)
+{
+  const ToolSettings &ts = params.toolsettings;
+  const Paint *paint = nullptr;
+  switch (params.ob_orig.mode) {
+    case OB_MODE_PAINT_GREASE_PENCIL:
+      paint = ts.gp_paint ? &ts.gp_paint->paint : nullptr;
+      break;
+    case OB_MODE_VERTEX_GREASE_PENCIL:
+      paint = ts.gp_vertexpaint ? &ts.gp_vertexpaint->paint : nullptr;
+      break;
+    case OB_MODE_SCULPT_GREASE_PENCIL:
+      paint = ts.gp_sculptpaint ? &ts.gp_sculptpaint->paint : nullptr;
+      break;
+    case OB_MODE_WEIGHT_GREASE_PENCIL:
+      paint = ts.gp_weightpaint ? &ts.gp_weightpaint->paint : nullptr;
+      break;
+    default:
+      break;
+  }
+  const Brush *brush = paint ? BKE_paint_brush_for_read(paint) : nullptr;
+  return BrushReach(params.region, params.rv3d, brush ? BKE_brush_radius_get(paint, brush) : 0.0f);
+}
+
 Array<float2> view_positions_from_point_mask(const GreasePencilStrokeParams &params,
                                              const IndexMask &point_mask)
 {
@@ -376,14 +430,17 @@ Array<float2> view_positions_from_point_mask(const GreasePencilStrokeParams &par
 
   /* Compute screen space positions. */
   const float4x4 transform = params.layer.to_world_space(params.ob_eval);
+  const BrushReach reach = brush_reach_from_params(params);
   point_mask.foreach_index(
       [&](const int64_t point_i) {
-        const eV3DProjStatus result = ED_view3d_project_float_global(
-            &params.region,
-            math::transform_point(transform, deformation.positions[point_i]),
-            view_positions[point_i],
-            V3D_PROJ_TEST_CLIP_NEAR | V3D_PROJ_TEST_CLIP_FAR);
-        if (result != V3D_PROJ_RET_OK) {
+        const float3 world_position = math::transform_point(transform,
+                                                            deformation.positions[point_i]);
+        const eV3DProjStatus result = ED_view3d_project_float_global(&params.region,
+                                                                     world_position,
+                                                                     view_positions[point_i],
+                                                                     V3D_PROJ_TEST_CLIP_NEAR |
+                                                                         V3D_PROJ_TEST_CLIP_FAR);
+        if (result != V3D_PROJ_RET_OK || !reach.contains(world_position)) {
           view_positions[point_i] = float2(invalid_screen_position);
         }
       },
@@ -402,16 +459,19 @@ Array<float2> view_positions_from_curve_mask(const GreasePencilStrokeParams &par
   /* Compute screen space positions. */
   const OffsetIndices points_by_curve = params.drawing.strokes().points_by_curve();
   const float4x4 transform = params.layer.to_world_space(params.ob_eval);
+  const BrushReach reach = brush_reach_from_params(params);
   curve_mask.foreach_index(
       [&](const int64_t curve_i) {
         const IndexRange points = points_by_curve[curve_i];
         for (const int point_i : points) {
-          const eV3DProjStatus result = ED_view3d_project_float_global(
-              &params.region,
-              math::transform_point(transform, deformation.positions[point_i]),
-              view_positions[point_i],
-              V3D_PROJ_TEST_CLIP_NEAR | V3D_PROJ_TEST_CLIP_FAR);
-          if (result != V3D_PROJ_RET_OK) {
+          const float3 world_position = math::transform_point(transform,
+                                                              deformation.positions[point_i]);
+          const eV3DProjStatus result = ED_view3d_project_float_global(&params.region,
+                                                                       world_position,
+                                                                       view_positions[point_i],
+                                                                       V3D_PROJ_TEST_CLIP_NEAR |
+                                                                           V3D_PROJ_TEST_CLIP_FAR);
+          if (result != V3D_PROJ_RET_OK || !reach.contains(world_position)) {
             view_positions[point_i] = float2(invalid_screen_position);
           }
         }
@@ -434,14 +494,17 @@ Array<float2> view_positions_left_from_point_mask(const GreasePencilStrokeParams
 
   /* Compute screen space positions. */
   const float4x4 transform = params.layer.to_world_space(params.ob_eval);
+  const BrushReach reach = brush_reach_from_params(params);
   selection.foreach_index(
       [&](const int64_t point_i) {
-        eV3DProjStatus result = ED_view3d_project_float_global(
-            &params.region,
-            math::transform_point(transform, handle_positions_left[point_i]),
-            view_positions[point_i],
-            V3D_PROJ_TEST_CLIP_NEAR | V3D_PROJ_TEST_CLIP_FAR);
-        if (result != V3D_PROJ_RET_OK) {
+        const float3 world_position = math::transform_point(transform,
+                                                            handle_positions_left[point_i]);
+        const eV3DProjStatus result = ED_view3d_project_float_global(&params.region,
+                                                                     world_position,
+                                                                     view_positions[point_i],
+                                                                     V3D_PROJ_TEST_CLIP_NEAR |
+                                                                         V3D_PROJ_TEST_CLIP_FAR);
+        if (result != V3D_PROJ_RET_OK || !reach.contains(world_position)) {
           view_positions[point_i] = float2(invalid_screen_position);
         }
       },
@@ -463,14 +526,17 @@ Array<float2> view_positions_right_from_point_mask(const GreasePencilStrokeParam
 
   /* Compute screen space positions. */
   const float4x4 transform = params.layer.to_world_space(params.ob_eval);
+  const BrushReach reach = brush_reach_from_params(params);
   selection.foreach_index(
       [&](const int64_t point_i) {
-        eV3DProjStatus result = ED_view3d_project_float_global(
-            &params.region,
-            math::transform_point(transform, handle_positions_right[point_i]),
-            view_positions[point_i],
-            V3D_PROJ_TEST_CLIP_NEAR | V3D_PROJ_TEST_CLIP_FAR);
-        if (result != V3D_PROJ_RET_OK) {
+        const float3 world_position = math::transform_point(transform,
+                                                            handle_positions_right[point_i]);
+        const eV3DProjStatus result = ED_view3d_project_float_global(&params.region,
+                                                                     world_position,
+                                                                     view_positions[point_i],
+                                                                     V3D_PROJ_TEST_CLIP_NEAR |
+                                                                         V3D_PROJ_TEST_CLIP_FAR);
+        if (result != V3D_PROJ_RET_OK || !reach.contains(world_position)) {
           view_positions[point_i] = float2(invalid_screen_position);
         }
       },
@@ -724,6 +790,7 @@ void GreasePencilStrokeOperationCommon::init_stroke(const bContext &C,
 
   this->start_mouse_position = start_sample.mouse_position;
   this->prev_mouse_position = start_sample.mouse_position;
+  this->prev_world_position = start_sample.world_position;
 }
 
 void GreasePencilStrokeOperationCommon::init_auto_masking(const bContext &C,
@@ -872,6 +939,7 @@ void GreasePencilStrokeOperationCommon::init_auto_masking(const bContext &C,
 void GreasePencilStrokeOperationCommon::stroke_extended(const InputSample &extension_sample)
 {
   this->prev_mouse_position = extension_sample.mouse_position;
+  this->prev_world_position = extension_sample.world_position;
 }
 
 }  // namespace blender::ed::sculpt_paint::greasepencil

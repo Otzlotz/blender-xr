@@ -330,11 +330,30 @@ enum eXrMenuOperators {
   XR_MENU_OPERATORS_POSE,
 };
 
+/** Submenus of the "Add" radial menu, see `wm_xr_add.cc`. */
+enum eXrAddGroup {
+  /** Items of the "Add" menu itself. */
+  XR_ADD_GROUP_NONE = 0,
+  XR_ADD_GROUP_MESH,
+  XR_ADD_GROUP_CURVE,
+  XR_ADD_GROUP_SURFACE,
+  XR_ADD_GROUP_METABALL,
+  XR_ADD_GROUP_GREASE_PENCIL,
+  XR_ADD_GROUP_LIGHT,
+  XR_ADD_GROUP_EMPTY,
+  XR_ADD_GROUP_FORCE,
+  XR_ADD_GROUP_OTHER,
+};
+#define XR_ADD_GROUP_COUNT 10
+
 /**
  * Copies of settings that the radial menu shows, updated by #wm_xr_menu_state_update(). Only
  * integers, so that two states can be compared as memory.
  */
 struct wmXrMenuState {
+  /** Mode of the active object and all that it has besides object mode (#eObjectMode). */
+  int object_mode;
+  int object_modes;
   /** The active object has an edit mode. */
   int has_edit_mode;
   /** The active object is a mesh. */
@@ -362,6 +381,8 @@ struct wmXrMenuState {
   int curve_thickness;
   /** Copy of #wmXrToolsState::transform_size. */
   int transform_size;
+  /** Grease pencil strokes are drawn on surfaces and not in space. */
+  int stroke_on_surface;
   /** #eDrawType of the VR view. */
   int shading;
   int xray;
@@ -567,32 +588,13 @@ enum eXrUiCommand {
   XR_UI_COMMAND_NAV_RESET_SCALE,
   XR_UI_COMMAND_DELETE,
   XR_UI_COMMAND_DUPLICATE,
-  XR_UI_COMMAND_ADD_CUBE,
-  XR_UI_COMMAND_ADD_SPHERE,
-  XR_UI_COMMAND_ADD_CYLINDER,
-  XR_UI_COMMAND_ADD_PLANE,
-  XR_UI_COMMAND_ADD_CONE,
-  XR_UI_COMMAND_ADD_TORUS,
-  XR_UI_COMMAND_ADD_MONKEY,
-  XR_UI_COMMAND_ADD_LIGHT_POINT,
-  XR_UI_COMMAND_ADD_LIGHT_AREA,
-  XR_UI_COMMAND_ADD_LIGHT_SUN,
-  XR_UI_COMMAND_ADD_CAMERA,
-  XR_UI_COMMAND_ADD_EMPTY,
   /** Open the VR Tool View window (see `wm_xr_tool_window.cc`). */
   XR_UI_COMMAND_TOOL_WINDOW_OPEN,
-  XR_UI_COMMAND_MODE_OBJECT,
-  XR_UI_COMMAND_MODE_EDIT,
-  XR_UI_COMMAND_MODE_SCULPT,
-  XR_UI_COMMAND_MODE_VERTEX_PAINT,
-  XR_UI_COMMAND_MODE_WEIGHT_PAINT,
-  XR_UI_COMMAND_MODE_TEXTURE_PAINT,
   XR_UI_COMMAND_SELECT_MODE_VERT,
   XR_UI_COMMAND_SELECT_MODE_EDGE,
   XR_UI_COMMAND_SELECT_MODE_FACE,
   /** Leave VR: save the window layout and stop the session (`wm.xr_mode_switch`). */
   XR_UI_COMMAND_DESKTOP,
-  XR_UI_COMMAND_MODE_POSE,
   /** Toggle "Align Rotation to Target" of the snap settings. */
   XR_UI_COMMAND_SNAP_ALIGN_ROTATION,
   /* Animation and camera, see `wm_xr_animation.cc`. */
@@ -652,10 +654,21 @@ enum eXrUiCommand {
   XR_UI_COMMAND_OPERATOR_FIRST = 4000,
 
   /**
-   * Commands from here on have fixed numbers that are also the ids of their buttons, unlike the
-   * ones above they are not limited by the ids of the menus.
+   * Commands from here on have fixed numbers that are also the IDs of their buttons in the menus
+   * (see `wm_xr_ui_menu_item_exec`), unlike the ones above they are not limited by the IDs of the
+   * menus. Every group of features has its own range, up to #XR_UI_COMMAND_SNAP_SET_FIRST.
    */
   XR_UI_COMMAND_DIRECT_FIRST = 5000,
+
+  /* Objects, modes and grease pencil (5000 to 5499). */
+  /** Add an object: the #wm_xr_add_item_get() index is added to this. */
+  XR_UI_COMMAND_ADD_FIRST = 5000,
+  /** Change the mode: the index into #rna_enum_object_mode_items is added to this. */
+  XR_UI_COMMAND_MODE_SET_FIRST = 5300,
+  /** Draw grease pencil strokes on surfaces, or in space. */
+  XR_UI_COMMAND_STROKE_ON_SURFACE = 5400,
+  /** Blender's menu to choose the active grease pencil layer, or to add one. */
+  XR_UI_COMMAND_LAYER_MENU = 5401,
 
   /* Curves, bones, poses and motion paths (7000-7499), see `wm_xr_motion.cc`. */
   /** Turn the bevel of the curve object on or off. */
@@ -721,6 +734,7 @@ enum eXrUiCommand {
   /* Options of the bisect tool, see #wmXrToolsState::bisect_fill. */
   XR_UI_COMMAND_BISECT_FILL = 6020,
   XR_UI_COMMAND_BISECT_CLEAR = 6021,
+
   /**
    * Change the snap settings of the scene: the snap element (#eSnapMode) is added to this,
    * #SCE_SNAP_TO_NONE turns snapping off.
@@ -931,8 +945,6 @@ struct wmXrToolsState {
   bool grab_continue_cancelled;
   /** It holds the 3D cursor. */
   bool grab_continue_cursor;
-  /** The active object is an armature (offers pose mode in the mode menu). */
-  bool active_is_armature;
   /** Object mode of the context (#eContextObjectMode) at the last update, for the tool menu. */
   int ctx_mode;
 
@@ -996,6 +1008,14 @@ struct wmXrBrushState {
    * #wm_xr_brush_stroke_leaves_view.
    */
   bool can_continue_stroke;
+  /**
+   * The brush works in the air at the tip of the controller (grease pencil), not where the ray
+   * hits something. Doesn't change during a stroke.
+   */
+  bool is_in_space;
+  /** The brush draws strokes in space: show a dot of this color at the tip. */
+  bool has_dot;
+  float dot_color[4];
 
   /**
    * Trigger press that starts a stroke on the next update, after the view was moved to the
@@ -1020,8 +1040,9 @@ struct wmXrBrushState {
   double strength_draw_until;
   float strength;
 
-  /** Aim direction (world space) of the hand when the view was set. */
+  /** Aim direction (world space) of the hand when the view was set, and where the view is. */
   float view_dir[3];
+  float view_location[3];
   /** Where the hand holds the running stroke (world space). */
   bool has_point;
   float point[3];
@@ -1618,6 +1639,8 @@ void wm_xr_tools_haptic(wmXrData *xr,
 
 /* `wm_xr_direct.cc` */
 
+/** Tip of the controller: the end of the tool in the hand, a bit in front of the aim pose. */
+void wm_xr_direct_tip_get(const wmXrController &controller, float scale, float r_tip[3]);
 void wm_xr_direct_update(bContext *C, wmXrSessionState *state);
 /** World units per real meter (the VR world can be scaled with two-handed navigation). */
 float wm_xr_direct_scale(const wmWindowManager *wm, const wmXrSessionState *state);
@@ -2162,6 +2185,30 @@ bool wm_xr_menu_command_exec(bContext *C, wmOperator *op, wmXrSessionState *stat
 /** The radial menu stays open for the next change after this command. */
 bool wm_xr_menu_command_keeps_menu(int command);
 
+/* `wm_xr_add.cc` */
+
+const char *wm_xr_add_group_label(eXrAddGroup group);
+/** Pages of the submenu. */
+int wm_xr_add_pages(eXrAddGroup group);
+/**
+ * Item \a index on a page of the submenu.
+ * \return Index into the list of all items (for #XR_UI_COMMAND_ADD_FIRST), -1 if out of range.
+ */
+int wm_xr_add_item_get(eXrAddGroup group, int page, int index, const char **r_label);
+/** Modes (#eObjectMode flags) that the object has besides object mode. */
+int wm_xr_modes_get(const Object *ob);
+/**
+ * Item \a index of the menu for these modes, object mode is the first one.
+ * \return Index for #XR_UI_COMMAND_MODE_SET_FIRST, -1 if out of range.
+ */
+int wm_xr_mode_item_get(int modes, int index, int *r_mode, const char **r_label);
+/**
+ * Run a command (#eXrUiCommand) of these menus. New objects are \a size large.
+ * \return False if it is not one of them.
+ */
+bool wm_xr_add_command_exec(
+    bContext *C, wmOperator *op, int command, const float location[3], float size);
+
 /* `wm_xr_hints.cc` */
 
 /** Labels, visibility and location of the button hints at the controllers. */
@@ -2318,6 +2365,21 @@ wmWindow *wm_xr_animation_window_from_identifier(bContext *C,
 
 /** The object is in sculpt, vertex, weight or texture paint mode: the hands hold brushes. */
 bool wm_xr_brush_mode(const wmXrSessionState *state);
+/** The mode is one of the grease pencil modes with brushes. */
+bool wm_xr_brush_mode_is_grease_pencil(int ctx_mode);
+/** Update which kind of brush is in the hand (\a brush of the active tool may be null). */
+void wm_xr_brush_type_update(const bContext *C, wmXrSessionState *state, const Brush *brush);
+/**
+ * Place a brush that works in space at the tip of the controller, seen by the tool view from
+ * behind the hand.
+ * \param r_depth: Distance of the tip from the aim pose.
+ */
+void wm_xr_brush_space_target(wmXrSessionState *state,
+                              const wmXrController &controller,
+                              float *r_depth,
+                              float r_location[3],
+                              float r_normal[3],
+                              float r_view_mat[4][4]);
 /** Controller whose ray moves the cursor, null if the active tool is not a brush. */
 const char *wm_xr_brush_pointer_path(const wmXrSessionState *state);
 /**

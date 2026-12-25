@@ -1535,6 +1535,10 @@ enum eXrUiRadialMenu {
   XR_UI_RADIAL_MENU_BARS = 50,
   /** Seams and unwrapping. */
   XR_UI_RADIAL_MENU_UV = 40,
+
+  /* Fixed ranges for every group of features, like the commands (#XR_UI_COMMAND_DIRECT_FIRST). */
+  /** Submenus of "Add": the group (#eXrAddGroup) is added to this. */
+  XR_UI_RADIAL_MENU_ADD_GROUP = 20,
 };
 
 /** Button IDs of the radial and wrist menus that are not an #eXrUiCommand. */
@@ -1589,6 +1593,8 @@ enum eXrUiMenuItem {
   XR_UI_MENU_ITEM_SUBMENU_PHYSICS,
   XR_UI_MENU_ITEM_SUBMENU_BARS = 160,
   XR_UI_MENU_ITEM_SUBMENU_UV = 150,
+  /** Submenus of "Add": the group (#eXrAddGroup) is added to this. */
+  XR_UI_MENU_ITEM_SUBMENU_ADD_GROUP = 130,
   /** Hand tool (#eXrHandTool) for the other hand: the tool is added to this. */
   XR_UI_MENU_ITEM_HAND_TOOL = 180,
   /** Constraint axes: the bit mask is added to this. */
@@ -1687,22 +1693,8 @@ static constexpr int radial_shortcuts_pages = int(ARRAY_SIZE(radial_shortcuts)) 
 static constexpr int radial_tools_per_page = 6;
 /** Brushes per page of the "Brushes" radial menu. */
 static constexpr int radial_brushes_per_page = 6;
-
-/** Modes of the "Mode" radial menu. */
-static const struct {
-  int command;
-  int ctx_mode;
-  const char *label;
-} radial_modes[] = {
-    {XR_UI_COMMAND_MODE_OBJECT, CTX_MODE_OBJECT, "Object"},
-    {XR_UI_COMMAND_MODE_EDIT, CTX_MODE_EDIT_MESH, "Edit"},
-    {XR_UI_COMMAND_MODE_SCULPT, CTX_MODE_SCULPT, "Sculpt"},
-    {XR_UI_COMMAND_MODE_VERTEX_PAINT, CTX_MODE_PAINT_VERTEX, "Vertex Paint"},
-    {XR_UI_COMMAND_MODE_WEIGHT_PAINT, CTX_MODE_PAINT_WEIGHT, "Weight Paint"},
-    {XR_UI_COMMAND_MODE_TEXTURE_PAINT, CTX_MODE_PAINT_TEXTURE, "Texture Paint"},
-    /* Only for armatures. */
-    {XR_UI_COMMAND_MODE_POSE, CTX_MODE_POSE, "Pose"},
-};
+/** The menu has more entries for grease pencil. */
+static constexpr int radial_brushes_per_page_grease_pencil = 5;
 
 static int wm_xr_ui_radial_tools_pages(const wmXrSessionState *state)
 {
@@ -1767,10 +1759,18 @@ static const char *wm_xr_ui_radial_modify_name(const wmXrToolsState &tools)
   }
 }
 
+static int wm_xr_ui_radial_brushes_per_page(const wmXrSessionState *state)
+{
+  return wm_xr_brush_mode_is_grease_pencil(state->tools.ctx_mode) ?
+             radial_brushes_per_page_grease_pencil :
+             radial_brushes_per_page;
+}
+
 static int wm_xr_ui_radial_brushes_pages(const wmXrSessionState *state)
 {
   const int count = wm_xr_brush_list_count(state->tools.ctx_mode);
-  return max_ii(1, (count + radial_brushes_per_page - 1) / radial_brushes_per_page);
+  const int per_page = wm_xr_ui_radial_brushes_per_page(state);
+  return max_ii(1, (count + per_page - 1) / per_page);
 }
 
 /** Whether the active tool of the toolbar is in use, and not the tools in the hands. */
@@ -1867,6 +1867,16 @@ void wm_xr_ui_mat_facing(const float location[3],
   copy_v3_v3(r_mat[3], location);
 }
 
+/** The submenu of "Add" that this menu (#eXrUiRadialMenu) is, if it is one. */
+static std::optional<eXrAddGroup> wm_xr_ui_radial_add_group(const int radial_menu)
+{
+  const int group = radial_menu - XR_UI_RADIAL_MENU_ADD_GROUP;
+  if (group > XR_ADD_GROUP_NONE && group < XR_ADD_GROUP_COUNT) {
+    return eXrAddGroup(group);
+  }
+  return std::nullopt;
+}
+
 static void wm_xr_ui_radial_build(wmXrSessionState *state)
 {
   wmXrUiPanelState &ui = state->ui_panel;
@@ -1895,6 +1905,27 @@ static void wm_xr_ui_radial_build(wmXrSessionState *state)
         !wm_xr_ui_blender_tool_in_use(tools) &&
             tools.hand_tool[wm_xr_ui_radial_tools_hand(ui)] == tool);
   };
+
+  auto add_objects = [&](const eXrAddGroup group) {
+    const char *label;
+    for (int i = 0, index; (index = wm_xr_add_item_get(group, ui.radial_page, i, &label)) != -1;
+         i++)
+    {
+      add(XR_UI_COMMAND_ADD_FIRST + index, label);
+    }
+  };
+
+  if (const std::optional<eXrAddGroup> group = wm_xr_ui_radial_add_group(ui.radial_menu)) {
+    const int pages = wm_xr_add_pages(*group);
+    STRNCPY(radial.title, wm_xr_add_group_label(*group));
+    add_objects(*group);
+    if (pages > 1) {
+      add(XR_UI_MENU_ITEM_MORE, "More...");
+    }
+    add(XR_UI_MENU_ITEM_BACK, "Back");
+    wm_xr_ui_surface_radial_layout(radial);
+    return;
+  }
 
   switch (eXrUiRadialMenu(ui.radial_menu)) {
     case XR_UI_RADIAL_MENU_ROOT: {
@@ -2079,26 +2110,19 @@ static void wm_xr_ui_radial_build(wmXrSessionState *state)
       add(XR_UI_MENU_ITEM_TELEPORT, wm_xr_ui_teleport_label(tools), tools.teleport_next);
       add(XR_UI_MENU_ITEM_BACK, "Back");
       break;
-    case XR_UI_RADIAL_MENU_ADD:
+    case XR_UI_RADIAL_MENU_ADD: {
       STRNCPY(radial.title, "Add");
-      if (ui.radial_page == 0) {
-        add(XR_UI_COMMAND_ADD_CUBE, "Cube");
-        add(XR_UI_COMMAND_ADD_SPHERE, "Sphere");
-        add(XR_UI_COMMAND_ADD_CYLINDER, "Cylinder");
-        add(XR_UI_COMMAND_ADD_PLANE, "Plane");
-        add(XR_UI_COMMAND_ADD_CONE, "Cone");
-        add(XR_UI_COMMAND_ADD_TORUS, "Torus");
+      for (int i = XR_ADD_GROUP_NONE + 1; i < XR_ADD_GROUP_COUNT; i++) {
+        char label[32];
+        SNPRINTF(label, "%s...", wm_xr_add_group_label(eXrAddGroup(i)));
+        add(XR_UI_MENU_ITEM_SUBMENU_ADD_GROUP + i, label);
       }
-      else {
-        add(XR_UI_COMMAND_ADD_MONKEY, "Monkey");
-        add(XR_UI_COMMAND_ADD_LIGHT_POINT, "Point Light");
-        add(XR_UI_COMMAND_ADD_LIGHT_AREA, "Area Light");
-        add(XR_UI_COMMAND_ADD_LIGHT_SUN, "Sun");
-        add(XR_UI_COMMAND_ADD_CAMERA, "Camera");
-        add(XR_UI_COMMAND_ADD_EMPTY, "Empty");
-      }
-      add(XR_UI_MENU_ITEM_MORE, "More...");
+      add_objects(XR_ADD_GROUP_NONE);
       add(XR_UI_MENU_ITEM_BACK, "Back");
+      break;
+    }
+    case XR_UI_RADIAL_MENU_ADD_GROUP:
+      /* Handled above. */
       break;
     case XR_UI_RADIAL_MENU_ANIMATION: {
       const wmXrAnimationState &animation = state->animation;
@@ -2209,16 +2233,18 @@ static void wm_xr_ui_radial_build(wmXrSessionState *state)
       add(XR_UI_MENU_ITEM_BACK, "Back");
       break;
     }
-    case XR_UI_RADIAL_MENU_MODES:
+    case XR_UI_RADIAL_MENU_MODES: {
       STRNCPY(radial.title, "Mode");
-      for (const auto &mode : radial_modes) {
-        if (mode.command == XR_UI_COMMAND_MODE_POSE && !tools.active_is_armature) {
-          continue;
-        }
-        add(mode.command, mode.label, tools.ctx_mode == mode.ctx_mode);
+      const char *label;
+      for (int i = 0, mode, index;
+           (index = wm_xr_mode_item_get(menu.object_modes, i, &mode, &label)) != -1;
+           i++)
+      {
+        add(XR_UI_COMMAND_MODE_SET_FIRST + index, label, menu.object_mode == mode);
       }
       add(XR_UI_MENU_ITEM_BACK, "Back");
       break;
+    }
     case XR_UI_RADIAL_MENU_HAND_TOOLS: {
       const int hand = wm_xr_ui_radial_tools_hand(ui);
       STRNCPY(radial.title, hand == 1 ? "Right Hand" : "Left Hand");
@@ -2303,8 +2329,9 @@ static void wm_xr_ui_radial_build(wmXrSessionState *state)
       else {
         STRNCPY(radial.title, "Brushes");
       }
-      for (int i = 0; i < radial_brushes_per_page; i++) {
-        const int index = page * radial_brushes_per_page + i;
+      const int per_page = wm_xr_ui_radial_brushes_per_page(state);
+      for (int i = 0; i < per_page; i++) {
+        const int index = page * per_page + i;
         const char *name;
         if (wm_xr_brush_list_get(tools.ctx_mode, index, &name) == -1) {
           break;
@@ -2315,7 +2342,19 @@ static void wm_xr_ui_radial_build(wmXrSessionState *state)
         add(XR_UI_MENU_ITEM_MORE, "More...");
       }
       add(XR_UI_MENU_ITEM_BRUSH_SETTINGS, "Settings");
-      if (tools.ctx_mode != CTX_MODE_SCULPT) {
+      if (wm_xr_brush_mode_is_grease_pencil(tools.ctx_mode)) {
+        add(XR_UI_COMMAND_LAYER_MENU, "Layer...");
+      }
+      if (tools.ctx_mode == CTX_MODE_PAINT_GREASE_PENCIL) {
+        add(XR_UI_COMMAND_STROKE_ON_SURFACE, "On Surface", menu.stroke_on_surface);
+      }
+      if (ELEM(tools.ctx_mode,
+               CTX_MODE_PAINT_VERTEX,
+               CTX_MODE_PAINT_WEIGHT,
+               CTX_MODE_PAINT_TEXTURE,
+               CTX_MODE_PAINT_GREASE_PENCIL,
+               CTX_MODE_VERTEX_GREASE_PENCIL))
+      {
         add(XR_UI_MENU_ITEM_BRUSH_SAMPLE,
             (tools.ctx_mode == CTX_MODE_PAINT_WEIGHT) ? "Pick Weight" : "Pick Color");
       }
@@ -2426,6 +2465,9 @@ static void wm_xr_ui_radial_open(wmXrSessionState *state, const wmXrController &
 /** The menu that "Back" returns to. */
 static int wm_xr_ui_radial_menu_parent_get(const wmXrSessionState *state, const int menu)
 {
+  if (wm_xr_ui_radial_add_group(menu)) {
+    return XR_UI_RADIAL_MENU_ADD;
+  }
   switch (menu) {
     case XR_UI_RADIAL_MENU_MODES:
       return wm_xr_ui_radial_menu_tools_get(state);
@@ -2482,7 +2524,7 @@ static bool wm_xr_ui_menu_item_exec(wmXrSessionState *state,
       mul_v3_m4v3(location, nav_mat, location_base);
     }
     wm_xr_tools_command_add(state, id, location_base ? location : nullptr);
-    return wm_xr_motion_command_keeps_menu(id);
+    return wm_xr_motion_command_keeps_menu(id) || wm_xr_menu_command_keeps_menu(id);
   }
   if (id >= XR_UI_MENU_ITEM_OPERATOR) {
     const int command = XR_UI_COMMAND_OPERATOR_FIRST + (id - XR_UI_MENU_ITEM_OPERATOR);
@@ -2546,6 +2588,13 @@ static bool wm_xr_ui_menu_item_exec(wmXrSessionState *state,
     }
     return false;
   }
+  if (id > XR_UI_MENU_ITEM_SUBMENU_ADD_GROUP &&
+      id < XR_UI_MENU_ITEM_SUBMENU_ADD_GROUP + XR_ADD_GROUP_COUNT)
+  {
+    ui.radial_menu = XR_UI_RADIAL_MENU_ADD_GROUP + (id - XR_UI_MENU_ITEM_SUBMENU_ADD_GROUP);
+    ui.radial_page = 0;
+    return true;
+  }
   switch (eXrUiMenuItem(id)) {
     case XR_UI_MENU_ITEM_SUBMENU_ADD:
       ui.radial_menu = XR_UI_RADIAL_MENU_ADD;
@@ -2570,6 +2619,8 @@ static bool wm_xr_ui_menu_item_exec(wmXrSessionState *state,
                             wm_xr_ui_radial_windows_pages() :
                         (ui.radial_menu == XR_UI_RADIAL_MENU_MODIFY) ?
                             int(wm_xr_ui_radial_modify_pages(tools).size()) :
+                        wm_xr_ui_radial_add_group(ui.radial_menu) ?
+                            wm_xr_add_pages(*wm_xr_ui_radial_add_group(ui.radial_menu)) :
                             2);
       return true;
     case XR_UI_MENU_ITEM_SUBMENU_TOOLS:
@@ -2722,6 +2773,7 @@ static bool wm_xr_ui_menu_item_exec(wmXrSessionState *state,
     case XR_UI_MENU_ITEM_BRUSH:
     case XR_UI_MENU_ITEM_EDITOR:
     case XR_UI_MENU_ITEM_OPERATOR:
+    case XR_UI_MENU_ITEM_SUBMENU_ADD_GROUP:
       /* Handled above. */
       break;
   }

@@ -110,7 +110,7 @@ struct SelectionPaintOperationExecutor {
 
     transforms_ = CurvesSurfaceTransforms(*object_, curves_id_->surface);
 
-    const eBrushFalloffShape falloff_shape = eBrushFalloffShape(brush_->falloff_shape);
+    const eBrushFalloffShape falloff_shape = brush_falloff_shape(*brush_, *ctx_.region);
 
     selection_goal_ = self_->use_select_ ? 1.0f : 0.0f;
 

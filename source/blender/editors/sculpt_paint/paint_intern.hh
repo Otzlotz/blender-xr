@@ -339,6 +339,11 @@ bool paint_supports_dynamic_size(const Brush &br, PaintMode mode);
  * Return true if the brush size can change during paint (normally used for pressure).
  */
 bool paint_supports_dynamic_tex_coords(const Brush &br, PaintMode mode);
+/**
+ * The hand paints in space in VR, not in the plane of the view: the stroke also has a depth, see
+ * #WM_xr_brush_point_get. Only for grease pencil strokes.
+ */
+bool paint_stroke_is_in_space(const bContext *C, PaintMode mode);
 bool paint_supports_smooth_stroke(const Brush &brush,
                                   PaintMode mode,
                                   BrushSwitchMode brush_switch_mode);

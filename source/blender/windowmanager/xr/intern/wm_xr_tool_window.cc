@@ -67,7 +67,9 @@
 #include "ED_space_api.hh"
 #include "ED_view3d.hh"
 
+#include "GPU_batch_presets.hh"
 #include "GPU_immediate.hh"
+#include "GPU_matrix.hh"
 #include "GPU_state.hh"
 #include "GPU_viewport.hh"
 
@@ -93,10 +95,17 @@ static constexpr float tool_window_lens = 18.0f;
 static constexpr float tool_window_default_depth = 1.0f;
 /** Distance (real meters) at which a brush has its size in pixels when it is picked up. */
 static constexpr float tool_window_brush_distance = 0.3f;
+/** Size of the bundled grease pencil brushes in the hand, relative to their size on the desktop.
+ */
+static constexpr float tool_window_pen_size_factor = 0.15f;
+/** Smallest radius (real meters) of the circle around the tip of a pen. */
+static constexpr float tool_window_dot_circle_radius = 0.004f;
 /** Updates the view stays frozen after a click or key, until the started operator is running. */
 static constexpr int tool_window_hold_updates = 4;
 /** Updates the panel stays after the menu it was shown for closed. */
 static constexpr int tool_window_popup_hide_updates = 20;
+/** Largest coordinate (pixels) of the cursor outside of the window. */
+static constexpr float tool_window_cursor_max = 16000.0f;
 /** Trigger value at which the press starts (action threshold), mapped to the lowest pressure. */
 static constexpr float tool_window_trigger_threshold = 0.3f;
 /** B/Y held longer than this doesn't open the context menu any more. */
@@ -470,6 +479,18 @@ static void wm_xr_tool_window_brush_update(const bContext *C_tool,
                                           1.0f;
   if (BKE_brush_use_locked_size(paint, brush)) {
     wm_xr_tool_window_brush_restore(C_tool, tw);
+    if (adjust_size && state->tools.ctx_mode == CTX_MODE_PAINT_GREASE_PENCIL &&
+        brush->gpencil_brush_type == GPAINT_BRUSH_TYPE_DRAW && ID_IS_LINKED(brush) &&
+        !brush->has_unsaved_changes && !BKE_brush_use_unified_size(paint, brush))
+    {
+      /* The bundled brushes draw lines that are 6 cm thick or more, which fits a drawing that is
+       * seen from some meters away. Start with a pen for the hand, until the size is changed. */
+      BKE_brush_unprojected_size_set(paint,
+                                     brush,
+                                     brush->unprojected_size * tool_window_pen_size_factor *
+                                         max_ff(state->viewer_scale, 1e-4f));
+      WM_main_add_notifier(NC_BRUSH | NA_EDITED, brush);
+    }
     if (size_factor != 1.0f) {
       BKE_brush_unprojected_size_set(
           paint, brush, BKE_brush_unprojected_size_get(paint, brush) * size_factor);
@@ -767,20 +788,20 @@ static void wm_xr_tool_window_pending_set(wmXrToolWindowState &tw,
 static void wm_xr_tool_window_brush_type_update(
     bContext *C, wmXrSessionState *state, wmWindow *win, ScrArea *area, ARegion *region)
 {
-  wmXrBrushState &brush_state = state->tool_window.brush;
   const XrToolWindowContextPrev prev = wm_xr_tool_window_context_set(C, win, area, region);
   Paint *paint = nullptr;
-  const Brush *brush = wm_xr_brush_mode(state) ? wm_xr_tool_window_brush_get(C, &paint) : nullptr;
-  brush_state.tool_is_brush = brush != nullptr;
-  if (brush) {
-    brush_state.can_continue_stroke = wm_xr_brush_can_continue_stroke(*brush,
-                                                                      state->tools.ctx_mode);
-    STRNCPY(brush_state.name, brush->id.name + 2);
-  }
-  else {
-    brush_state.press_path[0] = '\0';
-  }
+  wm_xr_brush_type_update(
+      C, state, wm_xr_brush_mode(state) ? wm_xr_tool_window_brush_get(C, &paint) : nullptr);
   wm_xr_tool_window_context_restore(C, prev);
+}
+
+/**
+ * The brush needs #WM_xr_brush_point_get from the first to the last event of a stroke: grease
+ * pencil draws there, and hair brushes move the hair by the distance to where the stroke started.
+ */
+static bool wm_xr_tool_window_brush_starts_at_point(const wmXrSessionState *state)
+{
+  return state->tool_window.brush.is_in_space || state->tools.ctx_mode == CTX_MODE_SCULPT_CURVES;
 }
 
 /** Press a mouse button at the cursor and freeze the view. */
@@ -797,6 +818,10 @@ static void wm_xr_tool_window_press_send(wmXrSessionState *state,
   tw.is_frozen = true;
   if (type == LEFTMOUSE) {
     wm_xr_tool_window_pressure_set(tw.win, pressure);
+    if (wm_xr_tool_window_brush_starts_at_point(state)) {
+      copy_v3_v3(tw.brush.point, tw.overlay_location);
+      tw.brush.has_point = true;
+    }
   }
   wm_event_add_xr_ui(tw.win,
                      wmEventType(type),
@@ -956,7 +981,9 @@ void wm_xr_tool_window_update(bContext *C, wmXrSessionState *state)
   wmXrToolWindowState &tw = state->tool_window;
   wmWindow *win = wm_xr_tool_window_get(wm, state);
 
-  tw.brush.has_point = false;
+  /* A stroke in space also ends there: the window may handle the press and release later. */
+  tw.brush.has_point = tw.brush.has_point && wm_xr_tool_window_brush_starts_at_point(state) &&
+                       tw.hold_updates > 0;
   for (wmXrController &controller : state->controllers) {
     if (controller.aim_active && controller.ui_ray_target == XR_UI_RAY_TARGET_NONE) {
       copy_m4_m4(controller.aim_mat_scene, controller.aim_mat);
@@ -1086,7 +1113,10 @@ void wm_xr_tool_window_update(bContext *C, wmXrSessionState *state)
 
   /* While working in the scene, only the working hand counts: the other one often rests pointing
    * at the panel. */
-  const bool panel_blocks = frozen ?
+  const bool panel_blocks = (is_pressed && tw.brush.is_in_space) ?
+                                /* The ray doesn't matter for a stroke in space. */
+                                false :
+                                frozen ?
                                 wm_xr_tool_window_panel_in_use(state, pointer->subaction_path) :
                                 (panel_in_use && tw.brush.press_path[0] == '\0');
   if (!is_pending && !is_panel_sync && !is_drag && (tw.has_popup || panel_blocks)) {
@@ -1113,7 +1143,12 @@ void wm_xr_tool_window_update(bContext *C, wmXrSessionState *state)
     copy_m4_m4(view_mat, aim_mat);
     float clip_start = 0.0f;
     std::optional<bool> brush_hit;
-    if (tw.brush.tool_is_brush) {
+    if (tw.brush.is_in_space) {
+      wm_xr_brush_space_target(
+          state, *pointer, &tw.depth, tw.overlay_location, tw.overlay_normal, view_mat);
+      brush_hit = true;
+    }
+    else if (tw.brush.tool_is_brush) {
       brush_hit = wm_xr_brush_ray_cast(C,
                                        state,
                                        aim_mat,
@@ -1155,6 +1190,7 @@ void wm_xr_tool_window_update(bContext *C, wmXrSessionState *state)
                                clip_start);
     copy_m4_m4(tw.view_mat, aim_mat);
     copy_v3_v3(tw.brush.view_dir, dir);
+    copy_v3_v3(tw.brush.view_location, view_mat[3]);
     tw.is_frozen = false;
     if (is_panel_sync) {
       /* The cursor belongs to the panel. */
@@ -1213,10 +1249,20 @@ void wm_xr_tool_window_update(bContext *C, wmXrSessionState *state)
   wm_xr_tool_window_overlay_update(C, state, *pointer, win, area, region, false);
 
   float co[2];
-  if (ED_view3d_project_float_global(region, point, co, V3D_PROJ_TEST_NOP) != V3D_PROJ_RET_OK) {
+  int xy[2];
+  if (ED_view3d_project_float_global(region, point, co, V3D_PROJ_TEST_NOP) == V3D_PROJ_RET_OK) {
+    xy[0] = region->winrct.xmin +
+            int(clamp_f(co[0], -tool_window_cursor_max, tool_window_cursor_max));
+    xy[1] = region->winrct.ymin +
+            int(clamp_f(co[1], -tool_window_cursor_max, tool_window_cursor_max));
+  }
+  else if (is_pressed && tw.brush.is_in_space) {
+    /* The hand was pulled back behind the view: only its position in space counts. */
+    copy_v2_v2_int(xy, tw.cursor_xy);
+  }
+  else {
     return;
   }
-  const int xy[2] = {region->winrct.xmin + int(co[0]), region->winrct.ymin + int(co[1])};
   if (!is_pressed) {
     wm_xr_tool_window_cursor_move(state, xy, false);
     return;
@@ -1236,7 +1282,9 @@ void wm_xr_tool_window_update(bContext *C, wmXrSessionState *state)
                            len_squared_v3v3(tw.brush.point, point) >
                                square_f(1e-4f * max_ff(state->viewer_scale, 1e-4f));
   copy_v3_v3(tw.brush.point, point);
-  tw.brush.has_point = true;
+  /* Drawing on a surface in grease pencil modes works like on the desktop. */
+  tw.brush.has_point = tw.brush.is_in_space ||
+                       !wm_xr_brush_mode_is_grease_pencil(state->tools.ctx_mode);
   wm_xr_tool_window_cursor_move(state, xy, depth_moved);
 }
 
@@ -1585,8 +1633,23 @@ static void wm_xr_tool_window_gestures_draw(const wmXrToolWindowState &tw,
   }
 }
 
+/** Point at the tip of a pen, with the size and color of its stroke. */
+static void wm_xr_tool_window_dot_draw(const float location[3],
+                                       const float radius,
+                                       const float color[4])
+{
+  GPU_matrix_push();
+  GPU_matrix_translate_3fv(location);
+  GPU_matrix_scale_1f(radius);
+  gpu::Batch *sphere = GPU_batch_preset_sphere(1);
+  GPU_batch_program_set_builtin(sphere, GPU_SHADER_3D_UNIFORM_COLOR);
+  GPU_batch_uniform_4fv(sphere, "color", color);
+  GPU_batch_draw(sphere);
+  GPU_matrix_pop();
+}
+
 /** Circle of the paint brush on the surface the ray points at, at the size the brush acts with. */
-static void wm_xr_tool_window_brush_draw(const wmXrToolWindowState &tw)
+static void wm_xr_tool_window_brush_draw(const wmXrToolWindowState &tw, const float viewer_scale)
 {
   if (!tw.has_brush || !(tw.brush_radius_draw > 0.0f)) {
     return;
@@ -1604,6 +1667,17 @@ static void wm_xr_tool_window_brush_draw(const wmXrToolWindowState &tw)
     negate_v3_v3(normal, tw.view_mat[2]);
   }
   Vector<float3> points;
+  if (tw.brush.has_dot) {
+    /* A pen: what it would draw, and a circle that is always large enough to be seen. */
+    wm_xr_tool_window_dot_draw(tw.overlay_location, tw.brush_radius_draw, tw.brush.dot_color);
+    const float radius_min = tool_window_dot_circle_radius * viewer_scale;
+    if (tw.brush_radius_draw < radius_min) {
+      const float color[4] = {1.0f, 1.0f, 1.0f, 0.5f};
+      wm_xr_tool_window_circle_points(tw.overlay_location, normal, radius_min, points);
+      wm_xr_tool_window_lines_draw(points, true, color);
+      points.clear();
+    }
+  }
   wm_xr_tool_window_circle_points(tw.overlay_location, normal, tw.brush_radius_draw, points);
   const float color[4] = {1.0f, 1.0f, 1.0f, 0.8f};
   wm_xr_tool_window_lines_draw(points, true, color);
@@ -1702,7 +1776,7 @@ void wm_xr_tool_window_draw(const bContext *C, const wmXrSessionState *state)
   GPU_depth_test(GPU_DEPTH_NONE);
   GPU_blend(GPU_BLEND_ALPHA);
   wm_xr_tool_window_gestures_draw(tw, tw.win, v3d, region);
-  wm_xr_tool_window_brush_draw(tw);
+  wm_xr_tool_window_brush_draw(tw, max_ff(state->viewer_scale, 1e-4f));
   wm_xr_tool_window_drag_draw(tw, max_ff(state->viewer_scale, 1e-4f));
   GPU_blend(GPU_BLEND_NONE);
   GPU_depth_test(depth_test_prev);
