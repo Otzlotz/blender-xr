@@ -11,15 +11,21 @@
  * Testing all objects or all elements of the mesh in edit mode each time takes longer than a VR
  * frame in large scenes. So the bounding boxes of the objects are kept in BVH trees until the
  * evaluated scene changes, and the elements of meshes in edit mode until their geometry changes.
+ *
+ * Building the trees of a large mesh takes several frames. What is only shown (hovering) doesn't
+ * wait for it, they are built in the background then, see #eXrLookup.
  */
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
+#include <functional>
 #include <memory>
 
 #include "BLI_array.hh"
 #include "BLI_bounds.hh"
+#include "BLI_cache_mutex.hh"
 #include "BLI_function_ref.hh"
 #include "BLI_kdopbvh.hh"
 #include "BLI_listbase.hh"
@@ -29,6 +35,8 @@
 #include "BLI_math_vector.hh"
 #include "BLI_math_vector_c.hh"
 #include "BLI_task.hh"
+#include "BLI_task_c.hh"
+#include "BLI_time.hh"
 #include "BLI_vector.hh"
 
 #include "BKE_attribute.hh"
@@ -41,6 +49,8 @@
 #include "BKE_geometry_set.hh"
 #include "BKE_geometry_set_instances.hh"
 #include "BKE_layer.hh"
+#include "BKE_lib_id.hh"
+#include "BKE_mesh.hh"
 #include "BKE_mesh_types.hh"
 #include "BKE_mesh_wrapper.hh"
 #include "BKE_object.hh"
@@ -107,6 +117,26 @@ struct XrHelperItem {
 static constexpr int helper_lines_max = 512;
 
 /**
+ * Tree of the vertices, edges or triangles of a mesh in edit mode. It is built from copies of the
+ * locations, so that can be done in the background while the mesh is used and changed.
+ */
+struct XrElemTree {
+  /** World space, by vertex index. */
+  std::shared_ptr<const Array<float3>> positions;
+  /** Vertices of the edges or triangles, the first one is -1 if left out. Not used for vertices.
+   */
+  Array<int3> elem_verts;
+  int elem_verts_num = 1;
+
+  CacheMutex mutex;
+  /** Null if there are no elements. */
+  std::unique_ptr<BVHTree, BVHTreeDeleter> tree;
+
+  /** Build the tree, or wait until another thread did. */
+  void ensure();
+};
+
+/**
  * Elements of a mesh in edit mode, in world space. The trees only refer to elements by index and
  * the locations are read from the mesh, so nothing freed is accessed if a change was missed.
  */
@@ -121,10 +151,31 @@ struct XrEditMeshTrees {
 
   /** Bounds of all vertices. */
   Bounds<float3> bounds;
-  std::unique_ptr<BVHTree, BVHTreeDeleter> tris;
-  /** Only created when touching vertices or edges. */
-  std::unique_ptr<BVHTree, BVHTreeDeleter> verts;
-  std::unique_ptr<BVHTree, BVHTreeDeleter> edges;
+  std::shared_ptr<const Array<float3>> positions;
+  /** By #wm_xr_elem_tree_index, only created when needed. */
+  std::array<std::shared_ptr<XrElemTree>, 3> elem_trees;
+};
+
+struct XrEditMeshLookup {
+  std::unique_ptr<XrEditMeshTrees> current;
+  /** The state before the last change, used until the trees of #current are ready. */
+  std::unique_ptr<XrEditMeshTrees> previous;
+};
+
+/** The trees of a mesh in object mode are built, as part of the caches of the mesh. */
+struct XrMeshTreeJob {
+  /**
+   * A copy that shares the data and the caches with the mesh in the scene, which may be freed at
+   * any time. Being a user of the data also makes sure that its address stays unique.
+   */
+  Mesh *mesh = nullptr;
+  eXrMeshTree type;
+  std::atomic<bool> is_done = false;
+
+  ~XrMeshTreeJob()
+  {
+    BKE_id_free(nullptr, mesh);
+  }
 };
 
 /**
@@ -132,6 +183,16 @@ struct XrEditMeshTrees {
  * by the other hand: building the trees again each time would slow down the gesture.
  */
 static constexpr int64_t edit_mesh_live_tris_max = 20000;
+/** The same for scenes with more objects. */
+static constexpr int64_t objects_live_max = 2000;
+
+/** The trees of smaller meshes are built right away, that takes a few milliseconds at most. */
+static constexpr int64_t background_elems_min = 20000;
+/**
+ * A mesh has to stay the same for this long (seconds) before trees are built in the background.
+ * Otherwise they would be built all the time while an animation deforms it, and never be used.
+ */
+static constexpr double background_delay = 0.05;
 
 struct wmXrSceneCache {
   /** The evaluated scene this was built for. Update counts are unique among depsgraphs. */
@@ -150,7 +211,15 @@ struct wmXrSceneCache {
 
   /** Meshes in edit mode, by the session UID of the original object. */
   Vector<Object *> edit_objects;
-  Map<uint, std::unique_ptr<XrEditMeshTrees>> edit_meshes;
+  Map<uint, XrEditMeshLookup> edit_meshes;
+
+  /** Builds trees in the background, null until it is needed. */
+  TaskPool *task_pool = nullptr;
+  /** What didn't start yet is not needed anymore. */
+  std::atomic<bool> is_background_canceled = false;
+  Vector<std::shared_ptr<XrMeshTreeJob>> mesh_jobs;
+  /** When the trees of a mesh were first missing, by the address of its positions. */
+  Map<const void *, double> mesh_requests;
 
   /** Objects without a surface. */
   Vector<XrHelperItem> helpers;
@@ -168,6 +237,14 @@ struct wmXrSceneCache {
   };
   /** By the session UID of the original object. */
   Map<uint, Selection> selections;
+
+  ~wmXrSceneCache()
+  {
+    if (task_pool) {
+      is_background_canceled = true;
+      BLI_task_pool_free(task_pool);
+    }
+  }
 };
 
 /** Pointing at an object without surface: how far beside the ray it can be, relative to the
@@ -233,30 +310,136 @@ static std::unique_ptr<BVHTree, BVHTreeDeleter> wm_xr_scene_tree_create(
   return tree;
 }
 
-static void wm_xr_scene_item_add(wmXrSceneCache &cache,
-                                 Vector<Bounds<float3>> &boxes,
-                                 const Object *ob_eval,
-                                 const ID *data,
-                                 const float4x4 &object_to_world,
-                                 const bool is_selectable,
-                                 Object *ob_sculpt,
-                                 Object *instancer)
+/** Run \a fn in the background, one after the other. */
+static void wm_xr_scene_background_push(wmXrSceneCache &cache, std::function<void()> fn)
+{
+  if (!cache.task_pool) {
+    /* With its own thread. The main thread could run the tasks of other pools itself, while it
+     * waits for something else. */
+    cache.task_pool = BLI_task_pool_create_background_serial(&cache, TASK_PRIORITY_HIGH);
+  }
+  BLI_task_pool_push(
+      cache.task_pool,
+      [](TaskPool *pool, void *taskdata) {
+        if (!static_cast<wmXrSceneCache *>(BLI_task_pool_user_data(pool))->is_background_canceled)
+        {
+          (*static_cast<std::function<void()> *>(taskdata))();
+        }
+      },
+      MEM_new<std::function<void()>>(__func__, std::move(fn)),
+      true,
+      [](TaskPool * /*pool*/, void *taskdata) {
+        MEM_delete(static_cast<std::function<void()> *>(taskdata));
+      });
+}
+
+static bool wm_xr_mesh_tree_is_cached(const Mesh &mesh, const eXrMeshTree type)
+{
+  const bke::MeshRuntime &runtime = *mesh.runtime;
+  switch (type) {
+    case XR_MESH_TREE_RAY:
+      return runtime.bvh_cache_corner_tris.is_cached();
+    case XR_MESH_TREE_VERTS:
+      return runtime.bvh_embree_verts_cache.is_cached();
+    case XR_MESH_TREE_EDGES:
+      return runtime.bvh_embree_edges_cache.is_cached();
+    case XR_MESH_TREE_TRIS:
+      return runtime.bvh_embree_tris_cache.is_cached();
+  }
+  BLI_assert_unreachable();
+  return true;
+}
+
+/** Build the tree, and the normals that snapping needs next. */
+static void wm_xr_mesh_tree_build(const Mesh &mesh, const eXrMeshTree type)
+{
+  switch (type) {
+    case XR_MESH_TREE_RAY:
+      mesh.bvh_corner_tris();
+      break;
+    case XR_MESH_TREE_VERTS:
+      mesh.vert_normals();
+      mesh.bvh_verts();
+      break;
+    case XR_MESH_TREE_EDGES:
+      mesh.vert_normals();
+      mesh.bvh_edges();
+      break;
+    case XR_MESH_TREE_TRIS:
+      mesh.face_normals();
+      mesh.corner_tri_faces();
+      mesh.bvh_tris();
+      break;
+  }
+}
+
+static bool wm_xr_mesh_tree_ready(wmXrSceneCache &cache, const Mesh &mesh, const eXrMeshTree type)
+{
+  if (std::max(mesh.verts_num, mesh.corners_num) < background_elems_min ||
+      wm_xr_mesh_tree_is_cached(mesh, type))
+  {
+    return true;
+  }
+  const void *key = mesh.vert_positions().data();
+  bool is_building = false;
+  for (const int64_t i : cache.mesh_jobs.index_range()) {
+    const XrMeshTreeJob &job = *cache.mesh_jobs[i];
+    if (job.type == type && job.mesh->vert_positions().data() == key &&
+        job.mesh->corner_verts().data() == mesh.corner_verts().data())
+    {
+      if (!job.is_done) {
+        return false;
+      }
+      /* The mesh doesn't share the cache that was built (not expected): build its own one. */
+      cache.mesh_jobs.remove_and_reorder(i);
+      return true;
+    }
+    is_building |= !job.is_done;
+  }
+
+  const double now = BLI_time_now_seconds();
+  if (now - cache.mesh_requests.lookup_or_add(key, now) < background_delay || is_building) {
+    return false;
+  }
+  cache.mesh_requests.clear();
+  cache.mesh_jobs.clear();
+  std::shared_ptr<XrMeshTreeJob> job = std::make_shared<XrMeshTreeJob>();
+  job->mesh = BKE_mesh_copy_for_eval(mesh);
+  job->type = type;
+  cache.mesh_jobs.append(job);
+  wm_xr_scene_background_push(cache, [job]() {
+    wm_xr_mesh_tree_build(*job->mesh, job->type);
+    job->is_done = true;
+  });
+  return false;
+}
+
+/** No value if there is no surface. */
+static std::optional<XrRayCastItem> wm_xr_scene_item_create(const Object *ob_eval,
+                                                            const ID *data,
+                                                            const float4x4 &object_to_world,
+                                                            const bool is_selectable,
+                                                            Object *ob_sculpt,
+                                                            Object *instancer)
 {
   if (!data || GS(data->name) != ID_ME || (ob_eval->visibility_flag & OB_HIDE_SURFACE_PICK)) {
-    return;
+    return std::nullopt;
   }
   const Mesh *mesh = id_cast<const Mesh *>(data);
   if (mesh->faces_num == 0 || mesh->runtime->wrapper_type == ME_WRAPPER_TYPE_BMESH) {
-    return;
+    return std::nullopt;
   }
   const std::optional<Bounds<float3>> bounds = mesh->bounds_min_max();
   if (!bounds) {
-    return;
+    return std::nullopt;
   }
-  const Bounds<float3> bounds_world = bounds::transform_bounds(object_to_world, *bounds);
-  cache.items.append(
-      {ob_eval, mesh, object_to_world, is_selectable, ob_sculpt, instancer, bounds_world});
-  boxes.append(bounds_world);
+  return XrRayCastItem{ob_eval,
+                       mesh,
+                       object_to_world,
+                       is_selectable,
+                       ob_sculpt,
+                       instancer,
+                       bounds::transform_bounds(object_to_world, *bounds)};
 }
 
 /** Add the lines of an object that has no surface. */
@@ -401,6 +584,9 @@ static wmXrSceneCache *wm_xr_scene_cache_ensure(bContext *C, wmXrSessionState *s
   cache.update_count = update_count;
   cache.has_objects = false;
   cache.selections.clear();
+  /* Don't stay a user of the mesh data, it would have to be copied to be changed. */
+  cache.mesh_jobs.remove_if(
+      [](const std::shared_ptr<XrMeshTreeJob> &job) { return job->is_done.load(); });
 
   cache.edit_objects.clear();
   BKE_view_layer_synced_ensure(*bmain, scene, view_layer);
@@ -437,67 +623,128 @@ static void wm_xr_scene_objects_ensure(bContext *C, wmXrSceneCache &cache)
   cache.helpers.clear();
   cache.helper_lines.clear();
 
-  Vector<Bounds<float3>> item_boxes;
-  Vector<Bounds<float3>> object_boxes;
-  DupliList duplilist;
-
   Scene *scene = CTX_data_scene(C);
   ViewLayer *view_layer = CTX_data_view_layer(C);
   Depsgraph *depsgraph = CTX_data_depsgraph_pointer(C);
   BKE_view_layer_synced_ensure(*CTX_data_main(C), scene, view_layer);
   const View3D *v3d_none = nullptr;
+  Vector<Base *> bases;
   for (Base &base : *BKE_view_layer_object_bases_get(view_layer)) {
-    if (!BASE_VISIBLE(v3d_none, &base)) {
-      continue;
+    if (BASE_VISIBLE(v3d_none, &base)) {
+      bases.append(&base);
     }
-    Object *ob = base.object;
-    const bool is_selectable = (base.flag & BASE_SELECTABLE) != 0;
+  }
 
-    if (const std::optional<Bounds<float3>> bounds = BKE_object_boundbox_eval_cached_get(ob)) {
+  /* What can be looked up independently for every object, there may be many. */
+  struct ObjectData {
+    Object *ob_eval = nullptr;
+    /** World space bounding box. */
+    std::optional<Bounds<float3>> box;
+    /** The surface of the object itself. */
+    std::optional<XrRayCastItem> item;
+  };
+  Array<ObjectData> objects_data(bases.size());
+  threading::parallel_for(bases.index_range(), 256, [&](const IndexRange range) {
+    for (const int64_t i : range) {
+      const Base &base = *bases[i];
+      Object *ob = base.object;
+      ObjectData &data = objects_data[i];
+      if (const std::optional<Bounds<float3>> bounds = BKE_object_boundbox_eval_cached_get(ob)) {
+        data.box = bounds::transform_bounds(ob->object_to_world(), *bounds);
+      }
+      data.ob_eval = DEG_get_evaluated(depsgraph, ob);
+      if (!data.ob_eval || (ELEM(data.ob_eval->type, OB_MESH, OB_CURVES_LEGACY, OB_SURF) &&
+                            BKE_object_is_in_editmode(data.ob_eval)))
+      {
+        /* Meshes in edit mode are in #wmXrSceneCache.edit_meshes. */
+        continue;
+      }
+      const Mesh *mesh = BKE_object_get_evaluated_mesh(data.ob_eval);
+      data.item = wm_xr_scene_item_create(data.ob_eval,
+                                          mesh ? &mesh->id :
+                                                 static_cast<const ID *>(data.ob_eval->data),
+                                          data.ob_eval->object_to_world(),
+                                          (base.flag & BASE_SELECTABLE) != 0,
+                                          (ob->mode & OB_MODE_SCULPT) ? ob : nullptr,
+                                          nullptr);
+    }
+  });
+
+  Vector<Bounds<float3>> item_boxes;
+  Vector<Bounds<float3>> object_boxes;
+  DupliList duplilist;
+  auto item_add = [&](const XrRayCastItem &item) {
+    cache.items.append(item);
+    item_boxes.append(item.bounds);
+  };
+  for (const int64_t i : bases.index_range()) {
+    Object *ob = bases[i]->object;
+    const bool is_selectable = (bases[i]->flag & BASE_SELECTABLE) != 0;
+    const ObjectData &data = objects_data[i];
+    if (data.box) {
       cache.objects.append(ob);
-      object_boxes.append(bounds::transform_bounds(ob->object_to_world(), *bounds));
+      object_boxes.append(*data.box);
     }
 
-    Object *ob_eval = DEG_get_evaluated(depsgraph, ob);
+    Object *ob_eval = data.ob_eval;
     if (!ob_eval) {
       continue;
     }
     if ((ob_eval->transflag & OB_DUPLI) || bke::object_has_geometry_set_instances(*ob_eval)) {
       object_duplilist(depsgraph, ob_eval, nullptr, duplilist);
       for (const DupliObject &dupli : duplilist) {
-        const ID *data = dupli.ob_data;
-        if (data && GS(data->name) == ID_ME) {
-          data = &BKE_mesh_wrapper_ensure_subdivision(id_cast<Mesh *>(dupli.ob_data))->id;
+        const ID *dupli_data = dupli.ob_data;
+        if (dupli_data && GS(dupli_data->name) == ID_ME) {
+          dupli_data = &BKE_mesh_wrapper_ensure_subdivision(id_cast<Mesh *>(dupli.ob_data))->id;
         }
-        wm_xr_scene_item_add(
-            cache, item_boxes, dupli.ob, data, float4x4(dupli.mat), is_selectable, nullptr, ob);
+        if (const std::optional<XrRayCastItem> item = wm_xr_scene_item_create(
+                dupli.ob, dupli_data, float4x4(dupli.mat), is_selectable, nullptr, ob))
+        {
+          item_add(*item);
+        }
       }
       duplilist.clear();
     }
 
-    if (ELEM(ob_eval->type, OB_MESH, OB_CURVES_LEGACY, OB_SURF) &&
-        BKE_object_is_in_editmode(ob_eval))
-    {
-      /* Meshes in edit mode are in #wmXrSceneCache.edit_meshes. */
-      continue;
+    if (data.item) {
+      item_add(*data.item);
     }
-    const Mesh *mesh = BKE_object_get_evaluated_mesh(ob_eval);
-    const int64_t items_num = cache.items.size();
-    wm_xr_scene_item_add(cache,
-                         item_boxes,
-                         ob_eval,
-                         mesh ? &mesh->id : static_cast<const ID *>(ob_eval->data),
-                         ob_eval->object_to_world(),
-                         is_selectable,
-                         (ob->mode & OB_MODE_SCULPT) ? ob : nullptr,
-                         nullptr);
-    if (cache.items.size() == items_num && !BKE_object_is_in_editmode(ob_eval)) {
+    else if (!BKE_object_is_in_editmode(ob_eval)) {
       wm_xr_scene_helper_add(cache, scene, ob, ob_eval, is_selectable);
     }
   }
 
-  cache.items_tree = wm_xr_scene_tree_create(item_boxes);
-  cache.objects_tree = wm_xr_scene_tree_create(object_boxes);
+  threading::parallel_invoke(
+      item_boxes.size() > 512,
+      [&]() { cache.items_tree = wm_xr_scene_tree_create(item_boxes); },
+      [&]() { cache.objects_tree = wm_xr_scene_tree_create(object_boxes); });
+}
+
+bool wm_xr_scene_objects_ready(bContext *C, wmXrSessionState *state)
+{
+  const wmXrSceneCache *cache = wm_xr_scene_cache_ensure(C, state);
+  /* Until they are updated, the lists are the ones of the last state. */
+  return cache &&
+         (cache->has_objects || cache->items.size() + cache->helpers.size() <= objects_live_max);
+}
+
+bool wm_xr_scene_mesh_tree_ready(bContext *C,
+                                 wmXrSessionState *state,
+                                 const Mesh &mesh,
+                                 const eXrMeshTree type)
+{
+  wmXrSceneCache *cache = wm_xr_scene_cache_ensure(C, state);
+  return !cache || wm_xr_mesh_tree_ready(*cache, mesh, type);
+}
+
+void wm_xr_scene_background_run(bContext *C, wmXrSessionState *state, std::function<void()> fn)
+{
+  if (wmXrSceneCache *cache = wm_xr_scene_cache_ensure(C, state)) {
+    wm_xr_scene_background_push(*cache, std::move(fn));
+  }
+  else {
+    fn();
+  }
 }
 
 void wm_xr_scene_cache_free(wmXrSessionState *state)
@@ -516,14 +763,101 @@ static float3 wm_xr_edit_vert_world(const XrEditMeshTrees &trees, const BMVert *
   return math::transform_point(trees.object_to_world, float3(v->co));
 }
 
+void XrElemTree::ensure()
+{
+  mutex.ensure([&]() {
+    const bool is_verts = elem_verts.is_empty();
+    const int64_t elems_num = is_verts ? positions->size() : elem_verts.size();
+    tree.reset(BLI_bvhtree_new(int(elems_num), 0.0f, 2, 6));
+    bool is_empty = true;
+    for (const int64_t i : IndexRange(elems_num)) {
+      const int3 verts = is_verts ? int3(int(i)) : elem_verts[i];
+      if (verts[0] == -1) {
+        continue;
+      }
+      float3 co[3];
+      for (const int j : IndexRange(elem_verts_num)) {
+        co[j] = (*positions)[verts[j]];
+      }
+      BLI_bvhtree_insert(tree.get(), int(i), co[0], elem_verts_num);
+      is_empty = false;
+    }
+    if (is_empty) {
+      tree.reset();
+    }
+    else {
+      BLI_bvhtree_balance(tree.get());
+    }
+    /* Only needed for building. */
+    elem_verts = {};
+    positions.reset();
+  });
+}
+
+static int wm_xr_elem_tree_index(const char elem_type)
+{
+  return (elem_type == BM_VERT) ? 0 : (elem_type == BM_EDGE) ? 1 : 2;
+}
+
+/** Copy what is needed to build the tree of the elements in \a elem_type. */
+static std::shared_ptr<XrElemTree> wm_xr_elem_tree_create(const XrEditMeshTrees &trees,
+                                                          const EditMesh &em,
+                                                          const char elem_type)
+{
+  BMesh *bm = em.bm;
+  std::shared_ptr<XrElemTree> elem_tree = std::make_shared<XrElemTree>();
+  elem_tree->positions = trees.positions;
+  if (elem_type == BM_VERT) {
+    /* Hidden vertices are skipped in the lookup. */
+    return elem_tree;
+  }
+  BM_mesh_elem_index_ensure(bm, BM_VERT);
+  if (elem_type == BM_EDGE) {
+    elem_tree->elem_verts_num = 2;
+    elem_tree->elem_verts.reinitialize(bm->totedge);
+    threading::parallel_for(IndexRange(bm->totedge), 4096, [&](const IndexRange range) {
+      for (const int i : range) {
+        const BMEdge *e = BM_edge_at_index(bm, i);
+        elem_tree->elem_verts[i] = int3(
+            BM_elem_index_get(e->v1), BM_elem_index_get(e->v2), BM_elem_index_get(e->v2));
+      }
+    });
+    return elem_tree;
+  }
+  elem_tree->elem_verts_num = 3;
+  elem_tree->elem_verts.reinitialize(em.looptris.size());
+  threading::parallel_for(em.looptris.index_range(), 4096, [&](const IndexRange range) {
+    for (const int64_t i : range) {
+      const std::array<BMLoop *, 3> &tri = em.looptris[i];
+      elem_tree->elem_verts[i] = BM_elem_flag_test(tri[0]->f, BM_ELEM_HIDDEN) ?
+                                     int3(-1) :
+                                     int3(BM_elem_index_get(tri[0]->v),
+                                          BM_elem_index_get(tri[1]->v),
+                                          BM_elem_index_get(tri[2]->v));
+    }
+  });
+  return elem_tree;
+}
+
+/** Whether the elements of \a trees are still the ones of the mesh, they may have moved. */
+static bool wm_xr_edit_mesh_trees_match(const XrEditMeshTrees &trees,
+                                        const EditMesh &em,
+                                        const Object &obedit)
+{
+  return trees.bm == em.bm && trees.verts_num == em.bm->totvert &&
+         trees.edges_num == em.bm->totedge && trees.tris_num == em.looptris.size() &&
+         trees.object_to_world == obedit.object_to_world();
+}
+
 /**
- * The trees of an object in edit mode, updated if its geometry changed.
+ * The lookup data of an object in edit mode, updated if its geometry changed. The trees are only
+ * created by #wm_xr_edit_mesh_tree_ensure.
  * \return Null if there is nothing to look up (see #edit_mesh_live_tris_max).
  */
-static XrEditMeshTrees *wm_xr_edit_mesh_ensure(bContext *C,
-                                               wmXrSceneCache &cache,
-                                               Object *obedit,
-                                               const bool allow_rebuild)
+static XrEditMeshLookup *wm_xr_edit_mesh_ensure(bContext *C,
+                                                wmXrSceneCache &cache,
+                                                Object *obedit,
+                                                const eXrLookup lookup_type)
 {
   EditMesh *em = BKE_editmesh_from_object(obedit);
   const Object *ob_eval = DEG_get_evaluated(CTX_data_depsgraph_pointer(C), obedit);
@@ -532,21 +866,30 @@ static XrEditMeshTrees *wm_xr_edit_mesh_ensure(bContext *C,
   }
   BMesh *bm = em->bm;
   const uint64_t last_update_geometry = ob_eval->runtime->last_update_geometry;
-  std::unique_ptr<XrEditMeshTrees> &trees_ptr = cache.edit_meshes.lookup_or_add_default(
-      obedit->id.session_uid);
-  if (trees_ptr && trees_ptr->last_update_geometry == last_update_geometry &&
-      trees_ptr->bm == bm && trees_ptr->verts_num == bm->totvert &&
-      trees_ptr->edges_num == bm->totedge && trees_ptr->tris_num == em->looptris.size() &&
-      trees_ptr->object_to_world == obedit->object_to_world())
+  XrEditMeshLookup &lookup = cache.edit_meshes.lookup_or_add_default(obedit->id.session_uid);
+  if (lookup.current && lookup.current->last_update_geometry == last_update_geometry &&
+      wm_xr_edit_mesh_trees_match(*lookup.current, *em, *obedit))
   {
-    return trees_ptr.get();
+    return &lookup;
   }
-  if (!allow_rebuild && em->looptris.size() > edit_mesh_live_tris_max) {
+  if (lookup_type == XR_LOOKUP_LIVE && em->looptris.size() > edit_mesh_live_tris_max) {
     return nullptr;
   }
 
-  trees_ptr = std::make_unique<XrEditMeshTrees>();
-  XrEditMeshTrees &trees = *trees_ptr;
+  if (lookup.current && std::any_of(lookup.current->elem_trees.begin(),
+                                    lookup.current->elem_trees.end(),
+                                    [](const std::shared_ptr<XrElemTree> &elem_tree) {
+                                      return elem_tree && elem_tree->mutex.is_cached();
+                                    }))
+  {
+    lookup.previous = std::move(lookup.current);
+  }
+  if (lookup.previous && !wm_xr_edit_mesh_trees_match(*lookup.previous, *em, *obedit)) {
+    lookup.previous.reset();
+  }
+
+  lookup.current = std::make_unique<XrEditMeshTrees>();
+  XrEditMeshTrees &trees = *lookup.current;
   trees.last_update_geometry = last_update_geometry;
   trees.bm = bm;
   trees.verts_num = bm->totvert;
@@ -554,72 +897,90 @@ static XrEditMeshTrees *wm_xr_edit_mesh_ensure(bContext *C,
   trees.tris_num = em->looptris.size();
   trees.object_to_world = obedit->object_to_world();
   if (bm->totvert == 0) {
-    return &trees;
+    return &lookup;
   }
 
-  BM_mesh_elem_index_ensure(bm, BM_VERT);
   BM_mesh_elem_table_ensure(bm, BM_VERT);
-  Array<float3> positions(bm->totvert);
-  threading::parallel_for(positions.index_range(), 4096, [&](const IndexRange range) {
+  std::shared_ptr<Array<float3>> positions = std::make_shared<Array<float3>>(bm->totvert);
+  threading::parallel_for(positions->index_range(), 4096, [&](const IndexRange range) {
     for (const int i : range) {
-      positions[i] = wm_xr_edit_vert_world(trees, BM_vert_at_index(bm, i));
+      BMVert *v = BM_vert_at_index(bm, i);
+      (*positions)[i] = wm_xr_edit_vert_world(trees, v);
+      BM_elem_index_set(v, i); /* set_ok */
     }
   });
-  trees.bounds = *bounds::min_max(positions.as_span());
+  /* The same as #BM_mesh_elem_index_ensure, which is slower because it isn't multi-threaded. */
+  bm->elem_index_dirty &= ~BM_VERT;
+  trees.bounds = *bounds::min_max(positions->as_span());
+  trees.positions = std::move(positions);
+  return &lookup;
+}
 
-  if (!em->looptris.is_empty()) {
-    trees.tris.reset(BLI_bvhtree_new(em->looptris.size(), 0.0f, 2, 6));
-    bool is_empty = true;
-    for (const int i : em->looptris.index_range()) {
-      const std::array<BMLoop *, 3> &tri = em->looptris[i];
-      if (BM_elem_flag_test(tri[0]->f, BM_ELEM_HIDDEN)) {
-        continue;
-      }
-      const float3 co[3] = {positions[BM_elem_index_get(tri[0]->v)],
-                            positions[BM_elem_index_get(tri[1]->v)],
-                            positions[BM_elem_index_get(tri[2]->v)]};
-      BLI_bvhtree_insert(trees.tris.get(), i, co[0], 3);
-      is_empty = false;
-    }
-    if (is_empty) {
-      trees.tris.reset();
+/** A tree and the state of the mesh it belongs to. */
+struct XrEditMeshTree {
+  const XrEditMeshTrees *trees = nullptr;
+  /** Null if there are no elements, or if \a is_pending. */
+  const BVHTree *tree = nullptr;
+  /** The tree is still built in the background. */
+  bool is_pending = false;
+};
+
+/** The tree of the elements in \a elem_type. */
+static XrEditMeshTree wm_xr_edit_mesh_tree_ensure(wmXrSceneCache &cache,
+                                                  XrEditMeshLookup &lookup,
+                                                  const EditMesh &em,
+                                                  const char elem_type,
+                                                  const eXrLookup lookup_type)
+{
+  XrEditMeshTrees &trees = *lookup.current;
+  if (trees.verts_num == 0) {
+    return {&trees};
+  }
+  const int64_t elems_num = (elem_type == BM_VERT) ? trees.verts_num :
+                            (elem_type == BM_EDGE) ? trees.edges_num :
+                                                     trees.tris_num;
+  if (elems_num == 0) {
+    return {&trees};
+  }
+  /* The elements are read from the mesh by index. */
+  if (elem_type != BM_FACE) {
+    BM_mesh_elem_table_ensure(em.bm, elem_type);
+  }
+
+  const int index = wm_xr_elem_tree_index(elem_type);
+  std::shared_ptr<XrElemTree> &elem_tree = trees.elem_trees[index];
+  if (!elem_tree) {
+    elem_tree = wm_xr_elem_tree_create(trees, em, elem_type);
+    if (lookup_type != XR_LOOKUP_EXACT && elems_num >= background_elems_min) {
+      wm_xr_scene_background_push(cache, [elem_tree]() {
+        /* Not needed anymore if the mesh changed again in the meantime. */
+        if (elem_tree.use_count() > 1) {
+          elem_tree->ensure();
+        }
+      });
     }
     else {
-      BLI_bvhtree_balance(trees.tris.get());
+      elem_tree->ensure();
     }
   }
-  return &trees;
-}
 
-static const BVHTree *wm_xr_edit_mesh_verts_ensure(XrEditMeshTrees &trees, BMesh *bm)
-{
-  BM_mesh_elem_table_ensure(bm, BM_VERT);
-  if (!trees.verts && bm->totvert > 0) {
-    trees.verts.reset(BLI_bvhtree_new(bm->totvert, 0.0f, 2, 6));
-    /* Hidden vertices are skipped in the lookup, there may be no others. */
-    for (const int i : IndexRange(bm->totvert)) {
-      BLI_bvhtree_insert(
-          trees.verts.get(), i, wm_xr_edit_vert_world(trees, BM_vert_at_index(bm, i)), 1);
-    }
-    BLI_bvhtree_balance(trees.verts.get());
+  if (lookup_type == XR_LOOKUP_EXACT) {
+    elem_tree->ensure();
   }
-  return trees.verts.get();
-}
-
-static const BVHTree *wm_xr_edit_mesh_edges_ensure(XrEditMeshTrees &trees, BMesh *bm)
-{
-  BM_mesh_elem_table_ensure(bm, BM_EDGE);
-  if (!trees.edges && bm->totedge > 0) {
-    trees.edges.reset(BLI_bvhtree_new(bm->totedge, 0.0f, 2, 6));
-    for (const int i : IndexRange(bm->totedge)) {
-      const BMEdge *e = BM_edge_at_index(bm, i);
-      const float3 co[2] = {wm_xr_edit_vert_world(trees, e->v1),
-                            wm_xr_edit_vert_world(trees, e->v2)};
-      BLI_bvhtree_insert(trees.edges.get(), i, co[0], 2);
+  if (elem_tree->mutex.is_cached()) {
+    if (lookup.previous) {
+      lookup.previous->elem_trees[index].reset();
     }
-    BLI_bvhtree_balance(trees.edges.get());
+    return {&trees, elem_tree->tree.get()};
   }
-  return trees.edges.get();
+  /* Elements that moved out of their old bounds are missed, that is better than nothing. */
+  if (lookup.previous) {
+    const std::shared_ptr<XrElemTree> &previous = lookup.previous->elem_trees[index];
+    if (previous && previous->mutex.is_cached()) {
+      return {lookup.previous.get(), previous->tree.get()};
+    }
+  }
+  return {&trees, nullptr, true};
 }
 
 BMElem *wm_xr_scene_edit_mesh_nearest(bContext *C,
@@ -628,18 +989,19 @@ BMElem *wm_xr_scene_edit_mesh_nearest(bContext *C,
                                       const char elem_type,
                                       const float co[3],
                                       const float radius,
-                                      const bool allow_rebuild,
+                                      const eXrLookup lookup_type,
                                       float r_location[3])
 {
   wmXrSceneCache *cache = wm_xr_scene_cache_ensure(C, state);
-  XrEditMeshTrees *trees = cache ? wm_xr_edit_mesh_ensure(C, *cache, obedit, allow_rebuild) :
-                                   nullptr;
-  if (!trees || trees->verts_num == 0) {
+  XrEditMeshLookup *lookup = cache ? wm_xr_edit_mesh_ensure(C, *cache, obedit, lookup_type) :
+                                     nullptr;
+  if (!lookup || lookup->current->verts_num == 0) {
     return nullptr;
   }
   /* Mostly the hand is not near the mesh, then the other trees are not needed. */
   const float3 center(co);
-  if (math::distance_squared(math::clamp(center, trees->bounds.min, trees->bounds.max), center) >
+  const Bounds<float3> &bounds = lookup->current->bounds;
+  if (math::distance_squared(math::clamp(center, bounds.min, bounds.max), center) >
       radius * radius)
   {
     return nullptr;
@@ -647,10 +1009,10 @@ BMElem *wm_xr_scene_edit_mesh_nearest(bContext *C,
 
   EditMesh *em = BKE_editmesh_from_object(obedit);
   BMesh *bm = em->bm;
-  const BVHTree *tree = (elem_type == BM_VERT) ? wm_xr_edit_mesh_verts_ensure(*trees, bm) :
-                        (elem_type == BM_EDGE) ? wm_xr_edit_mesh_edges_ensure(*trees, bm) :
-                                                 trees->tris.get();
-  if (!tree) {
+  const XrEditMeshTree edit_tree = wm_xr_edit_mesh_tree_ensure(
+      *cache, *lookup, *em, elem_type, lookup_type);
+  const XrEditMeshTrees *trees = edit_tree.trees;
+  if (!edit_tree.tree) {
     return nullptr;
   }
 
@@ -682,7 +1044,7 @@ BMElem *wm_xr_scene_edit_mesh_nearest(bContext *C,
   nearest.index = -1;
   nearest.dist_sq = radius * radius;
   BLI_bvhtree_find_nearest(
-      tree,
+      edit_tree.tree,
       co,
       &nearest,
       [](void *userdata, const int index, const float co[3], BVHTreeNearest *nearest) {
@@ -715,7 +1077,7 @@ BMElem *wm_xr_scene_edit_mesh_nearest(bContext *C,
 }
 
 /** \param r_dist: Only faces closer than its value are hit. */
-static BMFace *wm_xr_edit_mesh_ray_cast(const XrEditMeshTrees &trees,
+static BMFace *wm_xr_edit_mesh_ray_cast(const XrEditMeshTree &edit_tree,
                                         const EditMesh &em,
                                         const float3 &origin,
                                         const float3 &dir,
@@ -723,12 +1085,13 @@ static BMFace *wm_xr_edit_mesh_ray_cast(const XrEditMeshTrees &trees,
                                         float r_location[3],
                                         float r_normal[3])
 {
-  if (!trees.tris) {
+  if (!edit_tree.tree) {
     return nullptr;
   }
+  const XrEditMeshTrees &trees = *edit_tree.trees;
   int tri_index = -1;
   wm_xr_bvhtree_ray_cast(
-      *trees.tris,
+      *edit_tree.tree,
       origin,
       dir,
       r_dist,
@@ -770,20 +1133,26 @@ BMFace *wm_xr_scene_edit_mesh_ray_cast(bContext *C,
                                        Object *obedit,
                                        const float origin[3],
                                        const float dir[3],
-                                       const bool allow_rebuild,
+                                       const eXrLookup lookup_type,
                                        float r_location[3])
 {
   wmXrSceneCache *cache = wm_xr_scene_cache_ensure(C, state);
-  const XrEditMeshTrees *trees = cache ?
-                                     wm_xr_edit_mesh_ensure(C, *cache, obedit, allow_rebuild) :
+  XrEditMeshLookup *lookup = cache ? wm_xr_edit_mesh_ensure(C, *cache, obedit, lookup_type) :
                                      nullptr;
-  if (!trees) {
+  if (!lookup) {
     return nullptr;
   }
+  const EditMesh &em = *BKE_editmesh_from_object(obedit);
   float dist = BVH_RAYCAST_DIST_MAX;
   float normal[3];
   return wm_xr_edit_mesh_ray_cast(
-      *trees, *BKE_editmesh_from_object(obedit), origin, dir, dist, r_location, normal);
+      wm_xr_edit_mesh_tree_ensure(*cache, *lookup, em, BM_FACE, lookup_type),
+      em,
+      origin,
+      dir,
+      dist,
+      r_location,
+      normal);
 }
 
 int wm_xr_scene_edit_mesh_selection_center(bContext *C,
@@ -913,11 +1282,16 @@ static std::optional<bool> wm_xr_ray_cast_sculpt(Object &ob,
 /**
  * Cast a ray on one mesh, like the ray cast of the snapping code.
  * \param r_dist: World space distance, only hits closer than its value are used.
+ * \param r_pending_dist: Set to the distance of the bounding box, if the tree of the mesh is still
+ * built and the box is hit closer than its value.
  */
-static bool wm_xr_ray_cast_mesh(const XrRayCastItem &item,
+static bool wm_xr_ray_cast_mesh(wmXrSceneCache &cache,
+                                const XrRayCastItem &item,
+                                const eXrLookup lookup_type,
                                 const float3 &origin,
                                 const float3 &dir,
                                 float &r_dist,
+                                float &r_pending_dist,
                                 float3 &r_location,
                                 float3 &r_normal)
 {
@@ -937,6 +1311,7 @@ static bool wm_xr_ray_cast_mesh(const XrRayCastItem &item,
   {
     return false;
   }
+  const float box_dist = max_ff(offset, 0.0f) / local_scale;
   /* Start close to the mesh when it is far away, for precision. */
   if (offset > 400.0f) {
     offset -= local_scale;
@@ -964,6 +1339,12 @@ static bool wm_xr_ray_cast_mesh(const XrRayCastItem &item,
     }
   }
 
+  if (lookup_type != XR_LOOKUP_EXACT &&
+      !wm_xr_mesh_tree_ready(cache, *item.mesh, XR_MESH_TREE_RAY))
+  {
+    r_pending_dist = min_ff(r_pending_dist, box_dist);
+    return false;
+  }
   bke::BVHTreeFromMesh data = item.mesh->bvh_corner_tris();
   if (!data.tree) {
     return false;
@@ -993,16 +1374,21 @@ const Object *wm_xr_scene_ray_cast(bContext *C,
                                    const float origin[3],
                                    const float dir[3],
                                    const bool only_selectable,
+                                   const eXrLookup lookup_type,
+                                   bool *r_is_pending,
                                    float *r_dist,
                                    float r_location[3],
                                    float r_normal[3])
 {
+  *r_is_pending = false;
   wmXrSceneCache *cache = wm_xr_scene_cache_ensure(C, state);
   if (!cache) {
     return nullptr;
   }
   wm_xr_scene_objects_ensure(C, *cache);
   float dist = BVH_RAYCAST_DIST_MAX;
+  /* Something that can't be looked up yet may be hit there. */
+  float pending_dist = FLT_MAX;
   const Object *ob_hit = nullptr;
 
   if (cache->items_tree) {
@@ -1017,7 +1403,9 @@ const Object *wm_xr_scene_ray_cast(bContext *C,
             return;
           }
           float3 location, normal;
-          if (wm_xr_ray_cast_mesh(item, origin, dir, dist, location, normal)) {
+          if (wm_xr_ray_cast_mesh(
+                  *cache, item, lookup_type, origin, dir, dist, pending_dist, location, normal))
+          {
             copy_v3_v3(r_location, location);
             copy_v3_v3(r_normal, normal);
             ob_hit = item.instancer ? item.instancer : DEG_get_original(item.ob_eval);
@@ -1032,20 +1420,28 @@ const Object *wm_xr_scene_ray_cast(bContext *C,
     if (only_selectable && (ob->visibility_flag & OB_HIDE_SELECT)) {
       continue;
     }
-    if (const XrEditMeshTrees *trees = wm_xr_edit_mesh_ensure(C, *cache, ob, true)) {
-      if (wm_xr_edit_mesh_ray_cast(*trees,
-                                   *BKE_editmesh_from_object(ob),
-                                   origin,
-                                   dir,
-                                   dist,
-                                   r_location,
-                                   r_normal))
-      {
+    if (XrEditMeshLookup *lookup = wm_xr_edit_mesh_ensure(C, *cache, ob, lookup_type)) {
+      const EditMesh &em = *BKE_editmesh_from_object(ob);
+      const XrEditMeshTree edit_tree = wm_xr_edit_mesh_tree_ensure(
+          *cache, *lookup, em, BM_FACE, lookup_type);
+      if (edit_tree.is_pending) {
+        const Bounds<float3> &bounds = edit_tree.trees->bounds;
+        float box_dist;
+        if (isect_ray_aabb_v3_simple(origin, dir, bounds.min, bounds.max, &box_dist, nullptr)) {
+          pending_dist = min_ff(pending_dist, max_ff(box_dist, 0.0f));
+        }
+        continue;
+      }
+      if (wm_xr_edit_mesh_ray_cast(edit_tree, em, origin, dir, dist, r_location, r_normal)) {
         ob_hit = ob;
       }
     }
   }
 
+  if (pending_dist < dist) {
+    *r_is_pending = true;
+    return nullptr;
+  }
   if (!ob_hit) {
     return nullptr;
   }
@@ -1225,7 +1621,16 @@ void wm_xr_scene_instances_foreach(bContext *C,
   }
   wm_xr_scene_objects_ensure(C, *cache);
   for (const XrRayCastItem &item : cache->items) {
-    if (item.instancer && bounds::intersect(item.bounds, bounds)) {
+    if (!item.instancer) {
+      continue;
+    }
+    /* Not #bounds::intersect, that is never true for flat meshes. */
+    bool is_overlapping = true;
+    for (const int axis : IndexRange(3)) {
+      is_overlapping &= item.bounds.min[axis] <= bounds.max[axis] &&
+                        item.bounds.max[axis] >= bounds.min[axis];
+    }
+    if (is_overlapping) {
       fn(item.instancer, DEG_get_original(item.ob_eval), *item.mesh, item.object_to_world);
     }
   }

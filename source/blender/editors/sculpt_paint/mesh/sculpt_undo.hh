@@ -78,6 +78,8 @@ void push_enter_sculpt_mode(const Scene &scene, Object &ob, const wmOperator *op
 void push_begin_ex(const Scene &scene, Object &ob, const char *name);
 void push_end(Object &ob);
 void push_end_ex(Object &ob, bool use_nested_undo);
+/** Instead of #push_end, when nothing was changed in the end. */
+void push_cancel();
 
 void restore_from_bmesh_enter_geometry(const StepData &step_data, Mesh &mesh);
 bool has_bmesh_log_entry();

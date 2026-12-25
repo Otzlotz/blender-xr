@@ -1061,6 +1061,11 @@ static void wm_draw_area_offscreen(bContext *C, wmWindow *win, ScrArea *area, bo
     if (!region.runtime->visible || !region.runtime->do_draw) {
       continue;
     }
+#ifdef WITH_XR_OPENXR
+    if (wm_xr_view3d_redraw_waits(wm, &region)) {
+      continue;
+    }
+#endif
 
     /* Call space-level pre-draw callback if it wasn't called yet, which can happen when none of
      * the regions had a layout callback. */
@@ -1178,7 +1183,8 @@ static void wm_draw_window_offscreen(bContext *C, wmWindow *win, bool stereo)
   }
 }
 
-static void wm_draw_window_onscreen(bContext *C, wmWindow *win, int view, const bool mask_alpha)
+static void wm_draw_window_onscreen(
+    bContext *C, wmWindow *win, int view, const bool mask_alpha, const bool draw_popups = true)
 {
   wmWindowManager *wm = CTX_wm_manager(C);
   bScreen *screen = WM_window_get_active_screen(win);
@@ -1279,7 +1285,7 @@ static void wm_draw_window_onscreen(bContext *C, wmWindow *win, int view, const 
 
   /* Blend in floating regions (menus). */
   for (ARegion &region : screen->regionbase) {
-    if (!region.runtime->visible) {
+    if (!region.runtime->visible || !draw_popups) {
       continue;
     }
     wm_draw_region_blend(&region, 0, true);
@@ -1520,42 +1526,85 @@ void WM_window_pixels_read_sample_from_frontbuffer(const wmWindowManager *wm,
 }
 
 #ifdef WITH_XR_OPENXR
+/** Create or resize an off-screen buffer that stays alive, so it can be used as texture. */
+static bool wm_draw_offscreen_ensure(GPUOffScreen **offscreen_p, const int2 size)
+{
+  GPUOffScreen *offscreen = *offscreen_p;
+  if (offscreen &&
+      (GPU_offscreen_width(offscreen) != size[0] || GPU_offscreen_height(offscreen) != size[1]))
+  {
+    GPU_offscreen_free(offscreen);
+    offscreen = nullptr;
+  }
+  if (offscreen == nullptr) {
+    offscreen = GPU_offscreen_create(size[0],
+                                     size[1],
+                                     false,
+                                     gpu::TextureFormat::UNORM_8_8_8_8,
+                                     GPU_TEXTURE_USAGE_SHADER_READ,
+                                     true,
+                                     nullptr);
+  }
+  *offscreen_p = offscreen;
+  return offscreen != nullptr;
+}
+
 void wm_draw_window_to_offscreen(bContext *C, wmWindow *win, GPUOffScreen **offscreen_p)
 {
   /* Composite the (already drawn) region buffers of the window into an off-screen buffer that
    * stays alive, so the result can be used as texture elsewhere (e.g. shown inside VR). Unlike
    * #WM_window_pixels_read_from_offscreen nothing is read back to the CPU. */
   const int2 win_size = WM_window_native_pixel_size(win);
-  if (win_size[0] < 1 || win_size[1] < 1) {
+  if (win_size[0] < 1 || win_size[1] < 1 || !wm_draw_offscreen_ensure(offscreen_p, win_size)) {
     return;
   }
 
-  GPUOffScreen *offscreen = *offscreen_p;
-  if (offscreen && (GPU_offscreen_width(offscreen) != win_size[0] ||
-                    GPU_offscreen_height(offscreen) != win_size[1]))
-  {
-    GPU_offscreen_free(offscreen);
-    offscreen = nullptr;
-  }
-  if (offscreen == nullptr) {
-    offscreen = GPU_offscreen_create(win_size[0],
-                                     win_size[1],
-                                     false,
-                                     gpu::TextureFormat::UNORM_8_8_8_8,
-                                     GPU_TEXTURE_USAGE_SHADER_READ,
-                                     true,
-                                     nullptr);
-    if (offscreen == nullptr) [[unlikely]] {
-      *offscreen_p = nullptr;
-      return;
+  GPU_offscreen_bind(*offscreen_p, false);
+  wm_draw_window_onscreen(C, win, -1, false, false);
+  GPU_offscreen_unbind(*offscreen_p, false);
+}
+
+void wm_draw_window_popups_to_offscreen(wmWindow *win, GPUOffScreen **offscreen_p, rcti *r_rect)
+{
+  BLI_rcti_init_minmax(r_rect);
+  const bScreen *screen = WM_window_get_active_screen(win);
+  for (const ARegion &region : screen->regionbase) {
+    if (region.runtime->visible && region.runtime->draw_buffer) {
+      BLI_rcti_union(r_rect, &region.winrct);
     }
   }
+  const rcti bounds = WM_window_popup_bounds_get(win);
+  if (BLI_rcti_is_empty(r_rect) || !BLI_rcti_isect(r_rect, &bounds, r_rect)) {
+    *r_rect = {0, 0, 0, 0};
+    return;
+  }
+  /* The rectangles of regions include their last pixel. */
+  r_rect->xmax++;
+  r_rect->ymax++;
+  const int2 size = {BLI_rcti_size_x(r_rect), BLI_rcti_size_y(r_rect)};
+  if (!wm_draw_offscreen_ensure(offscreen_p, size)) {
+    *r_rect = {0, 0, 0, 0};
+    return;
+  }
 
-  GPU_offscreen_bind(offscreen, false);
-  wm_draw_window_onscreen(C, win, -1, false);
-  GPU_offscreen_unbind(offscreen, false);
-
-  *offscreen_p = offscreen;
+  GPU_offscreen_bind(*offscreen_p, false);
+  GPU_viewport(0, 0, size[0], size[1]);
+  GPU_scissor(0, 0, size[0], size[1]);
+  GPU_clear_color(0.0f, 0.0f, 0.0f, 0.0f);
+  /* Same offset as #wmWindowViewport. */
+  const float ofs = -GLA_PIXEL_OFS;
+  wmOrtho2(float(r_rect->xmin) + ofs,
+           float(r_rect->xmax) + ofs,
+           float(r_rect->ymin) + ofs,
+           float(r_rect->ymax) + ofs);
+  GPU_matrix_identity_set();
+  for (ARegion &region : screen->regionbase) {
+    if (region.runtime->visible) {
+      wm_draw_region_blend(&region, 0, true);
+    }
+  }
+  GPU_offscreen_unbind(*offscreen_p, false);
+  wmWindowViewport(win);
 }
 #endif
 
@@ -1686,7 +1735,7 @@ bool WM_desktop_cursor_sample_read(float r_col[3])
 /* Quick test to prevent changing window drawable. */
 static bool wm_draw_update_test_window(Main *bmain, bContext *C, wmWindow *win)
 {
-  const wmWindowManager *wm = CTX_wm_manager(C);
+  wmWindowManager *wm = CTX_wm_manager(C);
   Scene *scene = WM_window_get_active_scene(win);
   ViewLayer *view_layer = WM_window_get_active_view_layer(win);
   Depsgraph *depsgraph = BKE_scene_ensure_depsgraph(bmain, scene, view_layer);
@@ -1709,6 +1758,11 @@ static bool wm_draw_update_test_window(Main *bmain, bContext *C, wmWindow *win)
       wm_region_test_render_do_draw(scene, depsgraph, area, &region);
 #ifdef WITH_XR_OPENXR
       wm_region_test_xr_do_draw(wm, area, &region);
+      if (region.runtime->visible && region.runtime->do_draw &&
+          !wm_xr_view3d_redraw_test(wm, win, area, &region))
+      {
+        continue;
+      }
 #endif
 
       if (region.runtime->visible && region.runtime->do_draw) {
@@ -1817,6 +1871,10 @@ void wm_draw_update(bContext *C)
   wm_window_clear_drawable(wm);
 #endif
 
+#ifdef WITH_XR_OPENXR
+  wm_xr_window_redraws_begin(wm);
+#endif
+
   for (wmWindow &win : wm->windows) {
 #ifdef WIN32
     const GHOST_IWindow *ghost_window = static_cast<GHOST_IWindow *>(win.runtime->ghostwin);
@@ -1825,6 +1883,12 @@ void wm_draw_update(bContext *C)
     if (state == GHOST_kWindowStateMinimized) {
       /* Do not update minimized windows, gives issues on Intel (see #33223)
        * and AMD (see #50856). it seems logical to skip update for invisible window anyway. */
+      continue;
+    }
+#endif
+
+#ifdef WITH_XR_OPENXR
+    if (!wm_xr_window_redraw_test(wm, &win)) {
       continue;
     }
 #endif
@@ -1840,6 +1904,9 @@ void wm_draw_update(bContext *C)
       PRF_frame_mark_start("Window Drawing"_ustr);
       /* Sets context window+screen. */
       wm_window_make_drawable(wm, &win);
+#ifdef WITH_XR_OPENXR
+      wm_xr_window_draw_begin(wm, &win);
+#endif
       wm_window_swap_buffer_acquire(&win);
 
       /* Notifiers for screen redraw. */

@@ -13,6 +13,7 @@
 
 #include "MEM_guardedalloc.h"
 
+#include "BLI_listbase.hh"
 #include "BLI_math_matrix.hh"
 #include "BLI_math_matrix_c.hh"
 #include "BLI_math_vector_c.hh"
@@ -34,6 +35,8 @@
 #include "BKE_curve.hh"
 #include "BKE_global.hh"
 #include "BKE_image.hh"
+#include "BKE_main.hh"
+#include "BKE_object_types.hh"
 #include "BKE_paint.hh"
 #include "BKE_paint_types.hh"
 #include "BKE_view3d_runtime.hh"
@@ -941,9 +944,34 @@ PaintStroke::PaintStroke(bContext *C,
   paint_runtime->start_pixel_radius = BKE_brush_radius_get(this->paint, this->brush);
 }
 
+bool PaintStroke::is_context_unchanged() const
+{
+  if (CTX_data_active_object(this->evil_C) != this->object ||
+      BKE_paintmode_get_active_from_context(this->evil_C) != this->paint_mode)
+  {
+    return false;
+  }
+  if (!ELEM(this->paint_mode, PaintMode::Sculpt, PaintMode::Vertex, PaintMode::Weight)) {
+    return true;
+  }
+  /* Leaving and entering the mode again creates a new session, without the data of the stroke. */
+  const SculptSession *ss = this->sculpt_session_get();
+  return ss && ss->cache;
+}
+
+SculptSession *PaintStroke::sculpt_session_get() const
+{
+  const Main *bmain = CTX_data_main(this->evil_C);
+  if (BLI_findindex(&bmain->objects, this->object) == -1) {
+    return nullptr;
+  }
+  return this->object->runtime->sculpt_session;
+}
+
 void PaintStroke::done(bContext *C, const bool is_cancel)
 {
   PRF_scope(ProfileCategory::Editor);
+  this->evil_C = C;
   if (print_pressure_status_enabled()) {
     ED_workspace_status_text(C, nullptr);
   }
@@ -1377,7 +1405,7 @@ wmOperatorStatus PaintStroke::modal(bContext *C, wmOperator *op, const wmEvent *
 
   Paint *paint = BKE_paint_get_active_from_context(C);
   const Brush *br = this->brush = BKE_paint_brush(paint);
-  if (paint == nullptr || br == nullptr) {
+  if (paint == nullptr || br == nullptr || !this->is_context_unchanged()) {
     /* In some circumstances, the context may change during modal execution. In this case,
      * we need to cancel the operator. See #147544 and related issues for further information. */
     this->done(C, true);

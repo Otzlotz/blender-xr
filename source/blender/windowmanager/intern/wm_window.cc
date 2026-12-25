@@ -2990,6 +2990,13 @@ wmWindow *WM_window_find_under_cursor(wmWindow *win,
                                       const int event_xy[2],
                                       int r_event_xy_other[2])
 {
+#ifdef WITH_XR_OPENXR
+  if (wmWindow *win_target = wm_xr_ui_panel_eyedropper_window_find(
+          win, event_xy, r_event_xy_other))
+  {
+    return win_target;
+  }
+#endif
   if ((WM_capabilities_flag() & WM_CAPABILITY_WINDOW_POSITION) == 0) {
     /* Window positions are unsupported, so this function can't work as intended.
      * Perform the bare minimum, return the active window if the event is within it. */
@@ -3171,6 +3178,13 @@ int2 WM_window_native_pixel_size(const wmWindow *win)
   const float fac = ghost_window ? ghost_window->getNativePixelSize() : 1.0f;
 
   return int2(int(fac * float(win->sizex)), int(fac * float(win->sizey)));
+}
+
+rcti WM_window_popup_bounds_get(const wmWindow *win)
+{
+  const int2 size = WM_window_native_pixel_size(win);
+  const int margin = win->runtime->xr_popup_margin;
+  return {-margin, size[0] + margin, -margin, size[1] + margin};
 }
 
 void WM_window_native_pixel_coords(const wmWindow *win, int *x, int *y)

@@ -8,6 +8,7 @@
 
 #pragma once
 
+#include <functional>
 #include <optional>
 
 #include "CLG_log.h"
@@ -117,6 +118,10 @@ enum eXrUiButtonFlag {
   XR_UI_BUTTON_LOCKED = (1 << 1),
   /** Text only, can't be pressed. */
   XR_UI_BUTTON_LABEL = (1 << 2),
+  /** Text only: marked with the color of a report. */
+  XR_UI_BUTTON_INFO = (1 << 3),
+  XR_UI_BUTTON_WARNING = (1 << 4),
+  XR_UI_BUTTON_ERROR = (1 << 5),
 };
 
 struct wmXrUiButton {
@@ -124,7 +129,7 @@ struct wmXrUiButton {
   int id;
   /** Location in surface pixels, origin at the bottom left. */
   rcti rect;
-  char label[32];
+  char label[128];
   /** #eXrUiButtonFlag. */
   int flag;
 };
@@ -179,6 +184,12 @@ struct wmXrUiPanel {
   GPUOffScreen *offscreen;
   /** Size of #offscreen (window size in pixels) when it was last updated. */
   int win_size[2];
+  /**
+   * Menus and other pop-ups of the window, drawn slightly in front of it. They can extend past its
+   * borders: #popup_rect is the covered part of the window coordinates, empty if there are none.
+   */
+  GPUOffScreen *popup_offscreen;
+  rcti popup_rect;
 
   /** Whether #mat_base is set, the panel is placed lazily once the viewer pose is known. */
   bool is_placed;
@@ -249,6 +260,49 @@ struct wmXrUiPanel {
   wmXrUiSurface toolbar;
 };
 
+/** Lists of operators in the radial menu, see `wm_xr_menu_commands.cc`. */
+enum eXrMenuOperators {
+  /** Change the selected part of a mesh. */
+  XR_MENU_OPERATORS_MESH = 0,
+  /** Change what is selected in a mesh. */
+  XR_MENU_OPERATORS_SELECT,
+  /** Selected objects. */
+  XR_MENU_OPERATORS_OBJECT,
+};
+
+/**
+ * Copies of settings that the radial menu shows, updated by #wm_xr_menu_state_update(). Only
+ * integers, so that two states can be compared as memory.
+ */
+struct wmXrMenuState {
+  /** The active object has an edit mode. */
+  int has_edit_mode;
+  /** The active object is a mesh. */
+  int is_mesh;
+  /** The active object can have modifiers / materials. */
+  int has_modifiers;
+  int has_materials;
+  /** #ToolSettings::selectmode. */
+  int select_mode;
+  /** Level of the first subdivision surface modifier, 0 if there is none or it is hidden. */
+  int subdivision;
+  /** There is such a modifier and it is shown. */
+  int use_mirror;
+  int use_bevel;
+  int use_solidify;
+  /** The mesh is shaded smooth. */
+  int is_smooth;
+  /** Proportional editing in the current mode. */
+  int proportional;
+  int proportional_connected;
+  int mesh_mirror_x;
+  /** #eDrawType of the VR view. */
+  int shading;
+  int xray;
+  int object_extras;
+  int floor;
+};
+
 /** State of all VR UI panels. */
 struct wmXrUiPanelState {
   wmXrUiPanel panels[XR_UI_PANELS_MAX];
@@ -258,6 +312,14 @@ struct wmXrUiPanelState {
   /** Virtual modifier keys (#wmEventModifierFlag) that stay active until turned off. */
   int modifier_locked;
 
+  /**
+   * Controller that holds B/Y while the trigger uses the tools in the hands, empty if none. It
+   * counts as Shift for them. Without using a tool it was a tap, which opens the context menu.
+   */
+  char context_hold_path[64];
+  double context_hold_time;
+  bool context_hold_used;
+
   /** Virtual keyboard, shown below the panel that edits text (or where it was opened). */
   wmXrUiSurface keyboard;
   /** Index of the panel the keyboard belongs to, -1 if hidden. */
@@ -265,6 +327,8 @@ struct wmXrUiPanelState {
   /** The keyboard was opened with the toolbar button (and is not only shown for text editing). */
   bool keyboard_forced;
   bool keyboard_shift;
+  /** The keyboard was hidden while editing a text object, it stays hidden until that ends. */
+  bool keyboard_text_hidden;
 
   /** All panels are hidden (toggled with the wrist menu), widgets of the hands stay. */
   bool panels_hidden;
@@ -286,12 +350,36 @@ struct wmXrUiPanelState {
   /** Panel that gets the events of the drag, -1 for the scene (VR Tool View). */
   int drag_panel;
 
+  /**
+   * Window in which an eyedropper runs, null if none. It gets all events of the controller
+   * #eyedropper_path, also while that points at the scene or another window: then the location to
+   * pick from is #eyedropper_xy in #eyedropper_target.
+   */
+  wmWindow *eyedropper_win;
+  char eyedropper_path[64];
+  wmWindow *eyedropper_target;
+  int eyedropper_xy[2];
+  /** The trigger is held to pick. */
+  bool eyedropper_is_pressed;
+  /** The view of the VR Tool View follows the controller for the eyedropper. */
+  bool eyedropper_in_scene;
+
+  /** Reports, hints and values of running operators, see `wm_xr_message.cc`. */
+  wmXrUiSurface message;
+  /** Controller that was used last, the message is shown at that hand. */
+  char message_path[64];
+
   /** Radial menu (#eXrUiRadialMenu), opened at the controller #radial_path. */
   wmXrUiSurface radial;
   int radial_menu;
   int radial_page;
   /** Controller that opened the radial menu, its ray selects while the button is held. */
   char radial_path[64];
+  /**
+   * Tools chosen in the radial menu go to the hand that opened it, not to the other one: when the
+   * main menu of the working hand leads to them.
+   */
+  bool radial_tools_own_hand;
   /** The menu was opened by holding the radial button: releasing it selects the hovered item. */
   bool radial_held;
   /** The radial button is down (modal actions repeat the press every update). */
@@ -306,6 +394,16 @@ struct wmXrUiPanelState {
 
   /** Wrist menu on the left hand (undo, redo, save, hide windows). */
   wmXrUiSurface wrist;
+
+  /** What was shown in the radial menu, to update it when a setting changes. */
+  wmXrMenuState radial_menu_state;
+
+  /** What the buttons of the left and right controller do, shown while looking at it. */
+  wmXrUiSurface hints[2];
+  /** Time (seconds) since when the viewer looks at the controller, 0 if not. */
+  double hints_look_time[2];
+  /** Turned off in the "View" menu. */
+  bool hints_disabled;
 
   /** Diagnostics (runtime and controller types), shown above the panel #info_panel. */
   wmXrUiSurface info;
@@ -382,12 +480,41 @@ enum eXrUiCommand {
   XR_UI_COMMAND_PREFERENCES,
   /** Render an image and show it. */
   XR_UI_COMMAND_RENDER,
+  /** Enter edit mode, or leave any other mode to object mode. */
+  XR_UI_COMMAND_MODE_TOGGLE,
+  /* Modifiers, material and view settings of the menus, see `wm_xr_menu_commands.cc`. */
+  /** The next subdivision surface level: 1, 2, 3, off. */
+  XR_UI_COMMAND_SUBDIVISION,
+  /** Add the modifier, or show and hide it if there is one already. */
+  XR_UI_COMMAND_MIRROR,
+  XR_UI_COMMAND_BEVEL,
+  XR_UI_COMMAND_SOLIDIFY,
+  /** Switch between smooth and flat shading. */
+  XR_UI_COMMAND_SHADE_SMOOTH,
+  /** Open the Properties editor with the modifiers or the material of the active object. */
+  XR_UI_COMMAND_MODIFIERS_EDIT,
+  XR_UI_COMMAND_MATERIAL_EDIT,
+  /** Proportional editing of the current mode. */
+  XR_UI_COMMAND_PROPORTIONAL,
+  XR_UI_COMMAND_PROPORTIONAL_CONNECTED,
+  /** Mirror option of the edited mesh. */
+  XR_UI_COMMAND_MESH_MIRROR_X,
+  /** How the scene is drawn in VR. */
+  XR_UI_COMMAND_VIEW_WIREFRAME,
+  XR_UI_COMMAND_VIEW_SOLID,
+  XR_UI_COMMAND_VIEW_MATERIAL,
+  XR_UI_COMMAND_VIEW_RENDERED,
+  XR_UI_COMMAND_VIEW_XRAY,
+  XR_UI_COMMAND_VIEW_OBJECT_EXTRAS,
+  XR_UI_COMMAND_VIEW_FLOOR,
   /** Activate a tool of the toolbar: the index into the VR tool list is added to this. */
   XR_UI_COMMAND_TOOL_SET_FIRST = 1000,
   /** Activate a brush: the index into the VR brush list is added to this. */
   XR_UI_COMMAND_BRUSH_SET_FIRST = 2000,
   /** Open or close an editor: the #wm_xr_editor_count() index is added to this. */
   XR_UI_COMMAND_EDITOR_FIRST = 3000,
+  /** Run an operator of the menus: the #wm_xr_menu_operator_get() index is added to this. */
+  XR_UI_COMMAND_OPERATOR_FIRST = 4000,
   /**
    * Change the snap settings of the scene: the snap element (#eSnapMode) is added to this,
    * #SCE_SNAP_TO_NONE turns snapping off.
@@ -556,6 +683,8 @@ struct wmXrToolsState {
   /** Object mode of the context (#eContextObjectMode) at the last update, for the tool menu. */
   int ctx_mode;
 
+  wmXrMenuState menu;
+
   /** Tool held by the left and right hand (#eXrHandTool). */
   int hand_tool[2];
   /**
@@ -640,6 +769,10 @@ struct wmXrToolWindowState {
   bool panel_requested;
   /** The panel was shown once for using the toolbar tools (it may be closed since). */
   bool panel_offered;
+  /** A text object is in edit mode. */
+  bool is_text_edit;
+  /** The panel is only shown for typing into a text object. */
+  bool panel_for_text;
   /** The panel is only shown for a menu that is open in the window. */
   bool panel_for_popup;
   /** Updates since the menu closed, the next one may open right away (sub-menus, dialogs). */
@@ -671,6 +804,10 @@ struct wmXrToolWindowState {
   char drag_path[64];
   /** The view and cursor followed the drag, so it can be dropped. */
   bool drag_is_ready;
+  /** Bounding box of a dragged object where it would be dropped (world space). */
+  bool drag_has_box;
+  float drag_box_mat[4][4];
+  float drag_box_dimensions[3];
   /** Controller that holds a mouse button, empty if none. */
   char press_path[64];
   /** #LEFTMOUSE or #RIGHTMOUSE. */
@@ -724,8 +861,6 @@ struct wmXrToolWindowState {
 
   /** The view moved since the window was last redrawn. */
   bool redraw_pending;
-  /** Time of the last redraw requested for a moved view. */
-  double redraw_time;
 };
 
 /**
@@ -804,6 +939,8 @@ struct wmXrSessionState {
   wmXrGesturesState gestures;
   /** Created when needed, see `wm_xr_ray_cast.cc`. */
   struct wmXrSceneCache *scene_cache;
+  /** Created when needed, see `wm_xr_draw.cc`. */
+  struct wmXrWindowRedraws *window_redraws;
 
   /** Last known viewer pose (centroid of eyes, in world space) stored for queries. */
   GHOST_XrPose viewer_pose;
@@ -1116,6 +1253,9 @@ void wm_xr_disable_passthrough(void *customdata);
 /* `wm_xr_ui_surface.cc` */
 
 /** Remove all buttons and set the size (pixels) and scale (base space units per pixel). */
+/** Text height of button labels, in surface pixels. */
+static constexpr float wm_xr_ui_surface_text_size = 20.0f;
+
 void wm_xr_ui_surface_reset(wmXrUiSurface &surface, int width, int height, float px_size);
 /** \return Index of the new button, -1 if the surface is full. */
 int wm_xr_ui_surface_button_add(
@@ -1246,7 +1386,9 @@ bool wm_xr_snap_mode_is_geometry(eSnapMode mode);
  * out: \a exclude (moved objects, their children and instances move along) and the elements with
  * selected vertices of the meshes in edit mode (they move).
  */
-wmXrSnapTargets *wm_xr_snap_targets_create(bContext *C, Span<const Object *> exclude);
+wmXrSnapTargets *wm_xr_snap_targets_create(bContext *C,
+                                           wmXrSessionState *state,
+                                           Span<const Object *> exclude);
 void wm_xr_snap_targets_free(wmXrSnapTargets *targets);
 /**
  * The pair of a moved point (\a sources, world space) and a point on the elements in \a mode that
@@ -1290,6 +1432,12 @@ void wm_xr_tools_command_event_ensure(const wmWindowManager *wm,
                                       wmXrSessionState *state,
                                       wmWindow *win);
 
+/* `wm_xr_draw.cc` */
+
+/** When the windows and their 3D views were drawn. */
+struct wmXrWindowRedraws;
+void wm_xr_window_redraws_free(wmXrSessionState *state);
+
 /* `wm_xr_ray_cast.cc` */
 
 struct BMElem;
@@ -1297,10 +1445,48 @@ struct BMFace;
 /** Lookup data of the scene for rays and touching, kept until the scene changes. */
 struct wmXrSceneCache;
 void wm_xr_scene_cache_free(wmXrSessionState *state);
+
+/** What to do if the lookup data of a large mesh has to be built first, that takes a while. */
+enum eXrLookup {
+  /** Wait for it: something is picked. */
+  XR_LOOKUP_EXACT,
+  /** Build it in the background, until then the result may be out of date or nothing is found. */
+  XR_LOOKUP_HOVER,
+  /** Like #XR_LOOKUP_HOVER, but large meshes and scenes that changed are not looked up: they
+   * change on every update, by a gesture of the other hand or an animation. */
+  XR_LOOKUP_LIVE,
+};
+
+/** The trees that are cached on a mesh in object mode. */
+enum eXrMeshTree {
+  /** #Mesh::bvh_corner_tris(). */
+  XR_MESH_TREE_RAY,
+  /** #Mesh::bvh_verts(). */
+  XR_MESH_TREE_VERTS,
+  /** #Mesh::bvh_edges(). */
+  XR_MESH_TREE_EDGES,
+  /** #Mesh::bvh_tris(). */
+  XR_MESH_TREE_TRIS,
+};
+/**
+ * Whether a tree of an evaluated mesh can be used without a noticeable delay. If not, it is built
+ * in the background and available a few updates later.
+ */
+bool wm_xr_scene_mesh_tree_ready(bContext *C,
+                                 wmXrSessionState *state,
+                                 const Mesh &mesh,
+                                 eXrMeshTree type);
+/** False if the scene has many objects and changed, it takes a while to look them up then. */
+bool wm_xr_scene_objects_ready(bContext *C, wmXrSessionState *state);
+/** Run \a fn in the background, after what was added before. It must own all data it uses. */
+void wm_xr_scene_background_run(bContext *C, wmXrSessionState *state, std::function<void()> fn);
+
 /**
  * Cast a ray (\a dir is normalized) on the visible objects and instances of the scene, including
  * the meshes in edit mode as they are drawn.
- * \param r_dist, r_location, r_normal: The surface hit (world space), only set if something was hit.
+ * \param r_is_pending: It is not known yet what is hit (never for #XR_LOOKUP_EXACT).
+ * \param r_dist, r_location, r_normal: The surface hit (world space), only valid if something was
+ * hit.
  * \return The original object that was hit or null. For instances the object that creates them.
  */
 const Object *wm_xr_scene_ray_cast(bContext *C,
@@ -1308,14 +1494,14 @@ const Object *wm_xr_scene_ray_cast(bContext *C,
                                    const float origin[3],
                                    const float dir[3],
                                    bool only_selectable,
+                                   eXrLookup lookup_type,
+                                   bool *r_is_pending,
                                    float *r_dist,
                                    float r_location[3],
                                    float r_normal[3]);
 /**
  * The vertex, edge or face (\a elem_type) of a mesh in edit mode closest to \a co, within
  * \a radius (world space). \return Null if there is none.
- * \param allow_rebuild: False while the geometry changes on every update: large meshes that
- * changed are not looked up then.
  */
 BMElem *wm_xr_scene_edit_mesh_nearest(bContext *C,
                                       wmXrSessionState *state,
@@ -1323,7 +1509,7 @@ BMElem *wm_xr_scene_edit_mesh_nearest(bContext *C,
                                       char elem_type,
                                       const float co[3],
                                       float radius,
-                                      bool allow_rebuild,
+                                      eXrLookup lookup_type,
                                       float r_location[3]);
 /** The first face of a mesh in edit mode along a ray (\a dir is normalized), null if none. */
 BMFace *wm_xr_scene_edit_mesh_ray_cast(bContext *C,
@@ -1331,7 +1517,7 @@ BMFace *wm_xr_scene_edit_mesh_ray_cast(bContext *C,
                                        Object *obedit,
                                        const float origin[3],
                                        const float dir[3],
-                                       bool allow_rebuild,
+                                       eXrLookup lookup_type,
                                        float r_location[3]);
 /**
  * Median of the selected vertices of a mesh in edit mode (world space) and their extent along
@@ -1416,12 +1602,26 @@ bool wm_xr_ui_panel_controller_is_captured(const wmXrSessionState *state,
 void wm_xr_ui_panel_draw(const wmXrSessionState *state);
 /** One-shot modifier keys are used up, e.g. by a click, key press or grab. */
 void wm_xr_ui_panel_modifier_once_clear(wmXrUiPanelState &ui);
+/**
+ * Modifier keys (#wmEventModifierFlag) for the tools in the hands: the virtual ones, and Shift
+ * while B/Y is held.
+ */
+int wm_xr_ui_panel_modifier_for_hands(const wmXrUiPanelState &ui);
+/** A modal operator (moving nodes, box select, ...) runs in the window. */
+bool wm_xr_ui_panel_window_modal_running(const wmWindow *win);
+/** Size of a pixel of the VR-only widgets of a panel, in base space units. */
+float wm_xr_ui_panel_px_size_get(const wmXrUiPanel &panel);
 /** Stop showing a window as VR panel. */
 void wm_xr_ui_panel_window_hide(const wmWindowManager *wm, wmXrSessionState *state, wmWindow *win);
 /** Show the temporary window that opens next, e.g. the file browser of an operator. */
 void wm_xr_ui_panel_next_window_show(const wmWindowManager *wm, wmXrSessionState *state);
 /** Show a window as VR panel if not shown already. \return The panel index, -1 if all are used. */
 int wm_xr_ui_panel_window_show(wmXrSessionState *state, wmWindow *win, float ui_scale);
+/** Orientation that faces \a target from \a location (Z towards the target, Y up). */
+void wm_xr_ui_mat_facing(const float location[3],
+                         const float target[3],
+                         const float fallback_z[3],
+                         float r_mat[4][4]);
 /** Whether \a win (may be null) is shown as a panel. */
 bool wm_xr_ui_panel_window_is_shown(const wmXrSessionState *state, const wmWindow *win);
 
@@ -1435,6 +1635,11 @@ int wm_xr_tools_toolbar_count(int ctx_mode);
  * #XR_UI_COMMAND_TOOL_SET_FIRST command), -1 if out of range.
  */
 int wm_xr_tools_toolbar_get(int ctx_mode, int index, const char **r_idname, const char **r_label);
+
+/* `wm_xr_message.cc` */
+
+/** Update the message: reports, and the hints and values of running operators. */
+void wm_xr_message_update(const wmWindowManager *wm, wmXrSessionState *state);
 
 /* `wm_xr_editors.cc` */
 
@@ -1456,10 +1661,32 @@ void wm_xr_editors_validate(const wmWindowManager *wm, wmXrUiPanelState &ui);
 wmWindow *wm_xr_editor_window_ensure(bContext *C, wmXrSessionState *state, int index);
 /** Show the editor in VR, or close it if it is shown already. */
 void wm_xr_editor_toggle(bContext *C, wmXrSessionState *state, int index);
+/** Show the editor in VR if it isn't already. \return Its window, null if it failed. */
+wmWindow *wm_xr_editor_show(bContext *C, wmXrSessionState *state, int index);
 /** A window that shows a node, image or animation editor should frame its content once. */
 bool wm_xr_editor_use_view_all(int index);
 /** Physical size factor of the panel. */
 float wm_xr_editor_panel_scale(int index);
+
+/* `wm_xr_menu_commands.cc` */
+
+/** Update #wmXrToolsState::menu. */
+void wm_xr_menu_state_update(const bContext *C, wmXrSessionState *state);
+/**
+ * Operator \a index of the list \a type for the radial menu.
+ * \return Index into the list of all operators (for #XR_UI_COMMAND_OPERATOR_FIRST), -1 if out of
+ * range.
+ */
+int wm_xr_menu_operator_get(eXrMenuOperators type, int index, const char **r_label);
+/** Run a command (#eXrUiCommand) of these menus. \return False if it is not one of them. */
+bool wm_xr_menu_command_exec(bContext *C, wmOperator *op, wmXrSessionState *state, int command);
+/** The radial menu stays open for the next change after this command. */
+bool wm_xr_menu_command_keeps_menu(int command);
+
+/* `wm_xr_hints.cc` */
+
+/** Labels, visibility and location of the button hints at the controllers. */
+void wm_xr_hints_update(const wmWindowManager *wm, wmXrSessionState *state);
 
 /* `wm_xr_tool_window.cc` */
 
@@ -1473,6 +1700,8 @@ bool wm_xr_tool_window_operator_running(const wmWindowManager *wm);
 void wm_xr_tool_window_drag_set(wmXrSessionState *state, const char *subaction_path);
 /** Drop it where the ray points. \return False if the window was not ready yet. */
 bool wm_xr_tool_window_drag_drop(wmXrSessionState *state);
+/** Location in the window of what is dragged, false if its view doesn't follow the drag yet. */
+bool wm_xr_tool_window_drag_cursor_get(const wmXrSessionState *state, int r_xy[2]);
 void wm_xr_tool_window_open(bContext *C, wmXrSessionState *state);
 /** Per actions update: view and cursor of the tool window follow the pointing controller. */
 void wm_xr_tool_window_update(bContext *C, wmXrSessionState *state);

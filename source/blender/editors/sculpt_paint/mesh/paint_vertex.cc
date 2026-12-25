@@ -1777,10 +1777,13 @@ void VertexPaintStroke::update_step(wmOperator * /*op*/, const StrokeStep &strok
 
 void VertexPaintStroke::done(bool /*is_cancel*/, bool /*stroke_started*/)
 {
-  VPaintData *vpd = static_cast<VPaintData *>(mode_data_.get());
-  Object &ob = *vpd->vc.obact;
-
-  SculptSession &ss = *ob.runtime->sculpt_session;
+  /* Null when the mode was left during the stroke. */
+  SculptSession *session = this->sculpt_session_get();
+  if (!session) {
+    return;
+  }
+  Object &ob = *this->object;
+  SculptSession &ss = *session;
 
   if (ss.cache && ss.cache->toggle_settings.alt_smooth) {
     vwpaint::smooth_brush_toggle_off(this->paint, ss.cache);
@@ -1809,6 +1812,9 @@ static wmOperatorStatus vpaint_invoke(bContext *C, wmOperator *op, const wmEvent
       MEM_delete(stroke);
     }
     return OPERATOR_FINISHED;
+  }
+  if (retval == OPERATOR_CANCELLED) {
+    return OPERATOR_CANCELLED;
   }
 
   WM_event_add_modal_handler(C, op);

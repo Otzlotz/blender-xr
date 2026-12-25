@@ -304,7 +304,7 @@ static void set_prop_dist(TransInfo *t, const bool with_dist)
  * \{ */
 
 /** Adjust pose-channel's auto-ik chainlen. */
-static bool pchan_autoik_adjust(bPoseChannel *pchan, short chainlen)
+bool pchan_autoik_adjust(bPoseChannel *pchan, short chainlen)
 {
   bool changed = false;
 

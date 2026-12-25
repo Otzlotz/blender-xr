@@ -30,8 +30,10 @@
  * - Thumbstick: fly and turn, a click opens the menus.
  */
 
+#include <algorithm>
 #include <memory>
 #include <optional>
+#include <string>
 
 #include "BLI_array.hh"
 #include "BLI_bounds.hh"
@@ -49,15 +51,20 @@
 #include "BLI_rand.hh"
 #include "BLI_string.hh"
 #include "BLI_task.hh"
+#include "BLI_time.hh"
 #include "BLI_vector.hh"
 
+#include "ANIM_action.hh"
+#include "ANIM_animdata.hh"
 #include "ANIM_armature.hh"
 #include "ANIM_keyframing.hh"
 #include "ANIM_rna.hh"
 
+#include "BKE_anim_data.hh"
 #include "BKE_armature.hh"
 #include "BKE_context.hh"
 #include "BKE_editmesh.hh"
+#include "BKE_fcurve.hh"
 #include "BKE_global.hh"
 #include "BKE_layer.hh"
 #include "BKE_lib_id.hh"
@@ -69,9 +76,11 @@
 #include "BKE_wm_runtime.hh"
 
 #include "DEG_depsgraph.hh"
+#include "DEG_depsgraph_build.hh"
 #include "DEG_depsgraph_query.hh"
 
 #include "DNA_action_types.h"
+#include "DNA_anim_types.h"
 #include "DNA_armature_types.h"
 #include "DNA_mesh_types.h"
 #include "DNA_object_types.h"
@@ -82,6 +91,7 @@
 #include "DNA_view3d_types.h"
 #include "DNA_workspace_types.h"
 
+#include "ED_image.hh"
 #include "ED_mesh.hh"
 #include "ED_object.hh"
 #include "ED_screen.hh"
@@ -105,6 +115,7 @@
 #include "wm_xr_intern.hh"
 #include "wm_xr_model.hh"
 #include "wm_xr_points.hh"
+#include "wm_xr_test_input.hh"
 
 namespace blender {
 
@@ -121,6 +132,8 @@ static constexpr float tools_drag_distance = 0.015f;
 static constexpr float tools_drag_angle = DEG2RADF(6.0f);
 /** Steps of the falloff for which the partial transform of proportional editing is computed. */
 static constexpr int tools_falloff_steps = 32;
+/** Pressing a handle for a shorter time (seconds) without moving selects what is behind it. */
+static constexpr double tools_handle_tap_time = 0.35;
 
 /* -------------------------------------------------------------------- */
 /** \name Utilities
@@ -150,7 +163,7 @@ static wmXrSessionState *wm_xr_tools_state_get(bContext *C)
 /** Virtual modifier keys of the VR UI (see `wm_xr_ui_panel.cc`). */
 static int wm_xr_tools_modifier_get(const wmXrSessionState *state)
 {
-  return state->ui_panel.modifier_once | state->ui_panel.modifier_locked;
+  return wm_xr_ui_panel_modifier_for_hands(state->ui_panel);
 }
 
 static void wm_xr_tools_pose_to_mat(const float loc[3], const float rot[4], float r_mat[4][4])
@@ -208,6 +221,8 @@ void wm_xr_tools_update(bContext *C, wmXrSessionState *state)
   }
   STRNCPY(tools.active_tool, active_tool);
   tools.active_tool_workspace = workspace;
+
+  wm_xr_menu_state_update(C, state);
 
   /* Teleporting is done once the trigger is released. */
   bool teleport_running = false;
@@ -314,6 +329,7 @@ void wm_xr_tools_haptic(wmXrData *xr,
   if (!state->active_action_set || !WM_xr_session_is_ready(xr)) {
     return;
   }
+  wm_xr_test_haptic(type);
   /* Duration in nanoseconds. Hovering happens all the time, so it is the weakest. */
   int64_t duration = 0;
   float amplitude = 0.0f;
@@ -356,6 +372,19 @@ struct XrPoseChannelStart {
   float3 loc, scale, eul, rot_axis;
   float4 quat;
   float rot_angle;
+};
+
+/** The bone on the other side of a moved one, it follows with X-axis mirror. */
+struct XrPoseMirror {
+  Object *ob;
+  const bPoseChannel *pchan_from;
+  bPoseChannel *pchan;
+  bool is_connected;
+  /** Moves its chain with Auto IK. */
+  bool use_ik;
+  XrPoseChannelStart start;
+  /** Keeps the difference between both sides ("Relative Mirror"). */
+  float4x4 offset;
 };
 
 /** What moves of one object in edit mode. */
@@ -411,6 +440,19 @@ struct XrTransformNeighbor {
   float factor = 0.0f;
 };
 
+/** The keyframes of an object before the movement was recorded. */
+struct XrRecordBackup {
+  Object *ob;
+  /** It had an action. */
+  bool has_action;
+  struct Curve {
+    std::string rna_path;
+    int array_index;
+    Vector<BezTriple> keys;
+  };
+  Vector<Curve> curves;
+};
+
 struct XrTransformData {
   char user_path[64];
   /** Moving, false as long as it can still be a tap. */
@@ -419,8 +461,12 @@ struct XrTransformData {
   bool is_cancelled = false;
   /** What the hand pointed at was selected before the press. */
   bool was_selected = false;
+  /** Time of the press on a handle, zero otherwise or once the hand moved: it can be a tap. */
+  double handle_tap_time = 0.0;
   /** Frame that was keyed last while recording the movement during playback. */
   std::optional<int> recorded_frame;
+  /** To take the recorded keyframes back, empty if nothing was recorded. */
+  Vector<XrRecordBackup> record_backup;
   /** Undo step at the start, to notice when something else changed the scene. */
   const void *undo_step = nullptr;
   /** Controller pose of the press. */
@@ -457,6 +503,7 @@ struct XrTransformData {
   float3 selected_normal;
   /** The puller extruded the selection for this grab. */
   bool is_extruded = false;
+  XrPointsExtrude extrude;
 
   /** Proportional editing (edit and object mode). */
   bool use_proportional = false;
@@ -472,6 +519,15 @@ struct XrTransformData {
   /** Connected to the parent: the head stays, the bone turns towards the hand. */
   Vector<bool> pchan_connected;
   Vector<XrPoseChannelStart> pchan_channels;
+  Vector<XrPoseMirror> pchan_mirrors;
+  /** Auto IK: the bone pulls its chain, its tail follows the hand. */
+  Vector<bool> pchan_use_ik;
+  /** Tail of the bone at the start (world space). */
+  Vector<float3> pchan_ik_start;
+  /** Armatures with temporary IK constraints, until the grab ends. */
+  Vector<Object *> ik_objects;
+  /** The bones of the chains, once they have the result. */
+  Vector<std::pair<Object *, bPoseChannel *>> ik_changed;
 
   /** Grabbed a handle: `type * 3 + axis` (#eXrHandleType), -1 if none. */
   int handle = -1;
@@ -561,6 +617,11 @@ static void wm_xr_transform_start_store(XrTransformData *data, const float frame
   for (int i = 0; i < data->pchans.size(); i++) {
     data->pchan_start[i] = data->pchan_objects[i]->object_to_world() *
                            float4x4(data->pchans[i]->pose_mat);
+    if (data->pchan_use_ik[i]) {
+      data->pchan_ik_start[i] = math::transform_point(
+          data->pchan_objects[i]->object_to_world(),
+          float3(ed::transform::pose_auto_ik_target_get(*data->pchans[i])));
+    }
   }
   data->edit_delta_start = data->edit_delta;
 }
@@ -675,6 +736,94 @@ static bool wm_xr_tools_pose_mode(const bContext *C)
   return obact && (obact->mode & OB_MODE_POSE) && obact->type == OB_ARMATURE && obact->pose;
 }
 
+static XrPoseChannelStart wm_xr_pose_channel_start_get(const bPoseChannel &pchan)
+{
+  return {float3(pchan.loc),
+          float3(pchan.scale),
+          float3(pchan.eul),
+          float3(pchan.rotAxis),
+          float4(pchan.quat),
+          pchan.rotAngle};
+}
+
+static void wm_xr_pose_channel_start_restore(const XrPoseChannelStart &start, bPoseChannel &pchan)
+{
+  copy_v3_v3(pchan.loc, start.loc);
+  copy_v3_v3(pchan.scale, start.scale);
+  copy_v3_v3(pchan.eul, start.eul);
+  copy_v3_v3(pchan.rotAxis, start.rot_axis);
+  copy_qt_qt(pchan.quat, start.quat);
+  pchan.rotAngle = start.rot_angle;
+}
+
+/** The channels of a bone as matrix, mirrored to the other side. */
+static float4x4 wm_xr_pose_mirror_matrix(Object &ob, const bPoseChannel &pchan)
+{
+  float4x4 flip = float4x4::identity();
+  flip[0][0] = -1.0f;
+  float4x4 mat;
+  BKE_pchan_to_mat4(bke::PChanBoneConst(&pchan, pchan.bone_get(ob)), mat.ptr());
+  return flip * mat * flip;
+}
+
+/** With "X-Axis Mirror" of the pose, the bones on the other side follow, like the transform. */
+static void wm_xr_pose_mirror_init(XrTransformData *data)
+{
+  for (const int i : data->pchans.index_range()) {
+    Object *ob = data->pchan_objects[i];
+    if (!(ob->pose->flag & POSE_MIRROR_EDIT)) {
+      continue;
+    }
+    const bPoseChannel *pchan_from = data->pchans[i];
+    /* Both sides are selected: the first one leads. */
+    if (std::any_of(data->pchan_mirrors.begin(),
+                    data->pchan_mirrors.end(),
+                    [&](const XrPoseMirror &mirror) { return mirror.pchan == pchan_from; }))
+    {
+      continue;
+    }
+    bPoseChannel *pchan = BKE_pose_channel_get_mirrored(ob->pose, pchan_from->name);
+    if (!pchan) {
+      continue;
+    }
+    const Bone *bone = pchan->bone_get(*ob);
+    XrPoseMirror mirror{};
+    mirror.use_ik = data->pchan_use_ik[i] && ed::transform::pose_auto_ik_target_get(*pchan);
+    mirror.ob = ob;
+    mirror.pchan_from = pchan_from;
+    mirror.pchan = pchan;
+    mirror.is_connected = pchan->parent && bone && (bone->flag & BONE_CONNECTED);
+    mirror.start = wm_xr_pose_channel_start_get(*pchan);
+    mirror.offset = float4x4::identity();
+    if (ob->pose->flag & POSE_MIRROR_RELATIVE) {
+      float4x4 mat;
+      BKE_pchan_to_mat4(bke::PChanBoneConst(pchan, bone), mat.ptr());
+      mirror.offset = mat * math::invert(wm_xr_pose_mirror_matrix(*ob, *pchan_from));
+    }
+    data->pchan_mirrors.append(mirror);
+  }
+}
+
+static void wm_xr_pose_mirror_apply(const XrTransformData *data)
+{
+  for (const XrPoseMirror &mirror : data->pchan_mirrors) {
+    if (mirror.use_ik) {
+      float *target = ed::transform::pose_auto_ik_target_get(*mirror.pchan);
+      copy_v3_v3(
+          target,
+          ed::transform::pose_auto_ik_target_get(*const_cast<bPoseChannel *>(mirror.pchan_from)));
+      target[0] = -target[0];
+      continue;
+    }
+    const float4x4 mat = mirror.offset * wm_xr_pose_mirror_matrix(*mirror.ob, *mirror.pchan_from);
+    float loc[3], rot[3][3], scale[3];
+    mat4_to_loc_rot_size(loc, rot, scale, mat.ptr());
+    BKE_pchan_protected_location_set(mirror.pchan, loc);
+    BKE_pchan_protected_rotation_set(mirror.pchan, rot);
+    BKE_pchan_protected_scale_set(mirror.pchan, scale);
+  }
+}
+
 /** Pose mode: the selected bones whose parents are not selected (those move along). */
 static bool wm_xr_transform_data_init_pose(bContext *C, XrTransformData *data)
 {
@@ -709,13 +858,31 @@ static bool wm_xr_transform_data_init_pose(bContext *C, XrTransformData *data)
   }
   data->pchan_start.resize(data->pchans.size());
   for (const bPoseChannel *pchan : data->pchans) {
-    data->pchan_channels.append({float3(pchan->loc),
-                                 float3(pchan->scale),
-                                 float3(pchan->eul),
-                                 float3(pchan->rotAxis),
-                                 float4(pchan->quat),
-                                 pchan->rotAngle});
+    data->pchan_channels.append(wm_xr_pose_channel_start_get(*pchan));
   }
+
+  /* Auto IK is for moving, like the transform. */
+  data->pchan_use_ik.append_n_times(false, data->pchans.size());
+  data->pchan_ik_start.append_n_times(float3(0.0f), data->pchans.size());
+  if (data->handle == -1 || data->handle / 3 == XR_HANDLE_MOVE) {
+    for (const int i : data->pchans.index_range()) {
+      Object *ob = data->pchan_objects[i];
+      if (!data->ik_objects.contains(ob) &&
+          ed::transform::pose_auto_ik_begin(
+              *CTX_data_main(C), *ob, CTX_data_scene(C)->toolsettings->autoik_chainlen))
+      {
+        data->ik_objects.append(ob);
+      }
+    }
+    for (const int i : data->pchans.index_range()) {
+      if (ed::transform::pose_auto_ik_target_get(*data->pchans[i])) {
+        data->pchan_use_ik[i] = true;
+        /* The chain follows, it is not held by its parent. */
+        data->pchan_connected[i] = false;
+      }
+    }
+  }
+  wm_xr_pose_mirror_init(data);
   return !data->pchans.is_empty();
 }
 
@@ -1304,6 +1471,13 @@ static void wm_xr_transform_write(bContext *C, XrTransformData *data, Span<float
       if (!bone) {
         continue;
       }
+      if (data->pchan_use_ik[i]) {
+        const float3 target = math::transform_point(ob->world_to_object() * ends[i] *
+                                                        math::invert(data->pchan_start[i]),
+                                                    data->pchan_ik_start[i]);
+        copy_v3_v3(ed::transform::pose_auto_ik_target_get(*pchan), target);
+        continue;
+      }
       /* World to pose space, then to the bone's own channels, respecting its locks. */
       const float4x4 pose_mat = ob->world_to_object() * ends[i];
       float local[4][4];
@@ -1316,6 +1490,7 @@ static void wm_xr_transform_write(bContext *C, XrTransformData *data, Span<float
       BKE_pchan_protected_rotation_set(pchan, rot);
       BKE_pchan_protected_scale_set(pchan, size);
     }
+    wm_xr_pose_mirror_apply(data);
     Object *ob_prev = nullptr;
     for (Object *ob : data->pchan_objects) {
       if (ob != ob_prev) {
@@ -1360,25 +1535,125 @@ static void wm_xr_transform_restore_object_neighbors(bContext *C, const XrTransf
   }
 }
 
+/** Remember the keyframes of everything that moves, before they are changed by recording. */
+static void wm_xr_transform_record_backup_create(XrTransformData *data)
+{
+  auto add = [&](Object *ob) {
+    for (const XrRecordBackup &backup : data->record_backup) {
+      if (backup.ob == ob) {
+        return;
+      }
+    }
+    const AnimData *adt = BKE_animdata_from_id(&ob->id);
+    XrRecordBackup backup{ob, adt && adt->action};
+    for (const FCurve *fcu : animrig::fcurves_for_assigned_action(adt)) {
+      if (fcu->fpt) {
+        /* Baked samples, they can't be keyed. */
+        continue;
+      }
+      backup.curves.append({fcu->rna_path(),
+                            fcu->array_index,
+                            Vector<BezTriple>(Span<BezTriple>(fcu->bezt, fcu->totvert))});
+    }
+    data->record_backup.append(std::move(backup));
+  };
+  for (Object *ob : data->objects) {
+    add(ob);
+  }
+  for (Object *ob : data->pchan_objects) {
+    add(ob);
+  }
+  for (const XrTransformNeighbor &neighbor : data->object_neighbors) {
+    add(neighbor.ob);
+  }
+}
+
+/** Take the keyframes back that were recorded during the grab. */
+static void wm_xr_transform_record_restore(bContext *C, XrTransformData *data)
+{
+  if (data->record_backup.is_empty()) {
+    return;
+  }
+  for (const XrRecordBackup &backup : data->record_backup) {
+    AnimData *adt = BKE_animdata_from_id(&backup.ob->id);
+    if (!adt || !adt->action) {
+      continue;
+    }
+    animrig::Action &action = adt->action->wrap();
+    /* A copy, removing changes the original. */
+    const Vector<FCurve *> fcurves(animrig::fcurves_for_assigned_action(adt));
+    for (FCurve *fcu : fcurves) {
+      if (fcu->fpt) {
+        continue;
+      }
+      const XrRecordBackup::Curve *curve = nullptr;
+      for (const XrRecordBackup::Curve &iter : backup.curves) {
+        if (iter.array_index == fcu->array_index && fcu->rna_path() == iter.rna_path) {
+          curve = &iter;
+          break;
+        }
+      }
+      if (!curve) {
+        animrig::action_fcurve_remove(action, *fcu);
+        continue;
+      }
+      BKE_fcurve_bezt_resize(*fcu, curve->keys.size());
+      std::copy(curve->keys.begin(), curve->keys.end(), fcu->bezt);
+      fcu->active_keyframe_index = FCURVE_ACTIVE_KEYFRAME_NONE;
+    }
+    DEG_id_tag_update(&action.id, ID_RECALC_ANIMATION_NO_FLUSH);
+    if (!backup.has_action && !animrig::unassign_action(backup.ob->id)) {
+      BKE_report(CTX_wm_reports(C), RPT_WARNING, "Could not remove the recorded action");
+    }
+    DEG_id_tag_update(&backup.ob->id, ID_RECALC_ANIMATION);
+  }
+  data->record_backup.clear();
+  DEG_relations_tag_update(CTX_data_main(C));
+  WM_event_add_notifier(C, NC_ANIMATION | ND_KEYFRAME | NA_EDITED, nullptr);
+}
+
+/** Remove the temporary IK constraints. \param apply: Give the bones the pose of the chains. */
+static void wm_xr_transform_ik_end(bContext *C, XrTransformData *data, const bool apply)
+{
+  if (data->ik_objects.is_empty()) {
+    return;
+  }
+  Main *bmain = CTX_data_main(C);
+  if (apply) {
+    /* The solved chains with the last location of the hand. */
+    CTX_data_ensure_evaluated_depsgraph(C);
+  }
+  for (Object *ob : data->ik_objects) {
+    /* Undo or loading a file may have removed the armature. */
+    if (BLI_findindex(&bmain->objects, ob) == -1 || ob->type != OB_ARMATURE || !ob->pose) {
+      continue;
+    }
+    for (bPoseChannel *pchan : ed::transform::pose_auto_ik_end(*bmain, *ob, apply)) {
+      data->ik_changed.append({ob, pchan});
+    }
+    WM_event_add_notifier(C, NC_OBJECT | ND_POSE, ob);
+  }
+  data->ik_objects.clear();
+}
+
 /** Go back to the state before the grab. */
 static void wm_xr_transform_restore(bContext *C, XrTransformData *data)
 {
+  wm_xr_transform_ik_end(C, data, false);
+  wm_xr_transform_record_restore(C, data);
+  for (const XrPoseMirror &mirror : data->pchan_mirrors) {
+    wm_xr_pose_channel_start_restore(mirror.start, *mirror.pchan);
+  }
   if (data->is_edit) {
     wm_xr_transform_restore_edit(C, data);
     if (data->is_extruded) {
-      wm_xr_points_extrude_cancel(C);
+      data->extrude.cancel(C);
     }
     return;
   }
   for (const int i : data->pchans.index_range()) {
     bPoseChannel *pchan = data->pchans[i];
-    const XrPoseChannelStart &start = data->pchan_channels[i];
-    copy_v3_v3(pchan->loc, start.loc);
-    copy_v3_v3(pchan->scale, start.scale);
-    copy_v3_v3(pchan->eul, start.eul);
-    copy_v3_v3(pchan->rotAxis, start.rot_axis);
-    copy_qt_qt(pchan->quat, start.quat);
-    pchan->rotAngle = start.rot_angle;
+    wm_xr_pose_channel_start_restore(data->pchan_channels[i], *pchan);
     Object *ob = data->pchan_objects[i];
     DEG_id_tag_update(&ob->id, ID_RECALC_GEOMETRY);
     WM_event_add_notifier(C, NC_OBJECT | ND_POSE, ob);
@@ -1519,7 +1794,7 @@ static void wm_xr_transform_handle_delta(const XrTransformData *data,
 static constexpr int tools_snap_sources_max = 4096;
 
 /** Collect the moved points and the objects to snap to, at the first use in a grab. */
-static void wm_xr_transform_snap_init(bContext *C, XrTransformData *data)
+static void wm_xr_transform_snap_init(bContext *C, wmXrSessionState *state, XrTransformData *data)
 {
   data->snap_init = true;
   Vector<const Object *> exclude;
@@ -1542,7 +1817,11 @@ static void wm_xr_transform_snap_init(bContext *C, XrTransformData *data)
      * are left out: they move or deform with the bones. */
     for (int i = 0; i < data->pchans.size(); i++) {
       if (!data->pchan_connected[i]) {
-        data->snap_sources.append(float3(0.0f));
+        /* Auto IK moves the tail. */
+        data->snap_sources.append(data->pchan_use_ik[i] ?
+                                      math::transform_point(math::invert(data->pchan_start[i]),
+                                                            data->pchan_ik_start[i]) :
+                                      float3(0.0f));
         data->snap_source_items.append(i);
       }
       exclude.append_non_duplicates(data->pchan_objects[i]);
@@ -1579,7 +1858,7 @@ static void wm_xr_transform_snap_init(bContext *C, XrTransformData *data)
       }
     }
   }
-  data->snap_targets = wm_xr_snap_targets_create(C, exclude);
+  data->snap_targets = wm_xr_snap_targets_create(C, state, exclude);
 }
 
 static void wm_xr_transform_snap_uninit(XrTransformData *data)
@@ -1627,7 +1906,10 @@ static Vector<float3> wm_xr_transform_snap_points(bContext *C,
       if (!data->pchans.is_empty() && data->pchan_connected[i]) {
         continue;
       }
-      const float3 co = ends[i].location();
+      const float3 co = (!data->pchans.is_empty() && data->pchan_use_ik[i]) ?
+                            math::transform_point(ends[i] * math::invert(data->pchan_start[i]),
+                                                  data->pchan_ik_start[i]) :
+                            ends[i].location();
       if (source == SCE_SNAP_SOURCE_ACTIVE &&
           (data->pchans.is_empty() ? data->objects[i] == obact : data->pchans[i] == pchan_active))
       {
@@ -1666,7 +1948,7 @@ static bool wm_xr_transform_snap_geometry(bContext *C,
                                           float3 &r_normal)
 {
   if (!data->snap_init) {
-    wm_xr_transform_snap_init(C, data);
+    wm_xr_transform_snap_init(C, state, data);
   }
   const eSnapSourceOP source_type = CTX_data_scene(C)->toolsettings->snap_target;
   const Vector<float3> points = wm_xr_transform_snap_points(C, data, source_type, ends);
@@ -2018,12 +2300,31 @@ static void wm_xr_transform_autokey(bContext *C, XrTransformData *data)
   }
   for (int i = 0; i < data->pchans.size(); i++) {
     bPoseChannel *pchan = data->pchans[i];
+    if (data->pchan_use_ik[i]) {
+      continue;
+    }
     animrig::autokeyframe_pose_channel(
         C,
         scene,
         data->pchan_objects[i],
         pchan,
         wm_xr_transform_key_paths(pchan->rotmode, !data->pchan_connected[i]),
+        0);
+  }
+  for (const auto &[ob, pchan] : data->ik_changed) {
+    animrig::autokeyframe_pose_channel(
+        C, scene, ob, pchan, wm_xr_transform_key_paths(pchan->rotmode, false), 0);
+  }
+  for (const XrPoseMirror &mirror : data->pchan_mirrors) {
+    if (mirror.use_ik) {
+      continue;
+    }
+    animrig::autokeyframe_pose_channel(
+        C,
+        scene,
+        mirror.ob,
+        mirror.pchan,
+        wm_xr_transform_key_paths(mirror.pchan->rotmode, !mirror.is_connected),
         0);
   }
   for (Object *ob : data->objects) {
@@ -2038,10 +2339,46 @@ static void wm_xr_transform_autokey(bContext *C, XrTransformData *data)
   WM_event_add_notifier(C, NC_ANIMATION | ND_KEYFRAME | NA_EDITED, nullptr);
 }
 
+/** "Auto Merge" of the tool settings: merge the moved vertices with others, like the transform. */
+static void wm_xr_transform_automerge(bContext *C, XrTransformData *data)
+{
+  const ToolSettings &ts = *CTX_data_scene(C)->toolsettings;
+  if (!data->is_edit || !(ts.automerge & AUTO_MERGE)) {
+    return;
+  }
+  for (const std::unique_ptr<XrTransformEdit> &edit : data->edits) {
+    if (edit->ob->type != OB_MESH) {
+      continue;
+    }
+    EditMesh *em = BKE_editmesh_from_object(edit->ob);
+    BMesh *bm = em->bm;
+    const bool has_face_select = bm->totfacesel != 0;
+    BM_mesh_elem_hflag_disable_all(bm, BM_VERT, BM_ELEM_TAG, false);
+    for (const XrMirrorVert &mirror : edit->verts_mirror) {
+      BM_elem_flag_enable(mirror.vert, BM_ELEM_TAG);
+    }
+    const char hflag = BM_ELEM_SELECT | BM_ELEM_TAG;
+    /* Merged vertices are freed. */
+    edit->deform.clear();
+    edit->verts.clear();
+    edit->verts_mirror.clear();
+    if (ts.automerge & AUTO_MERGE_AND_SPLIT) {
+      EDBM_automerge_and_split(edit->ob, true, true, true, hflag, ts.doublimit);
+    }
+    else {
+      EDBM_automerge(edit->ob, true, hflag, ts.doublimit, false);
+    }
+    if (has_face_select && em->selectmode == SCE_SELECT_FACE) {
+      EDBM_selectmode_flush_ex(bm, SCE_SELECT_EDGE);
+    }
+  }
+}
+
 static void wm_xr_transform_uninit(bContext *C, wmOperator *op)
 {
   XrTransformData *data = static_cast<XrTransformData *>(op->customdata);
   if (data) {
+    wm_xr_transform_ik_end(C, data, false);
     wm_xr_transform_snap_uninit(data);
   }
   if (wmXrSessionState *state = wm_xr_tools_state_get(C)) {
@@ -2148,6 +2485,7 @@ static wmOperatorStatus wm_xr_transform_grab_invoke(bContext *C,
 
   XrTransformData *data = MEM_new<XrTransformData>(__func__);
   op->customdata = data;
+  state->ui_panel.context_hold_used = true;
   STRNCPY(data->user_path, actiondata->user_path);
   copy_v3_v3(data->press_loc, actiondata->controller_loc);
   copy_qt_qt(data->press_rot, actiondata->controller_rot);
@@ -2172,6 +2510,7 @@ static wmOperatorStatus wm_xr_transform_grab_invoke(bContext *C,
           &state->controllers, data->user_path, offsetof(wmXrController, subaction_path)));
       data->is_cancelled = !wm_xr_transform_start(
           C, state, data, actiondata, controller->hover.handle);
+      data->handle_tap_time = BLI_time_now_seconds();
     }
   }
   tools.grab_continue_path[0] = '\0';
@@ -2202,17 +2541,20 @@ static void wm_xr_transform_grab_update(bContext *C,
                                         XrTransformData *data,
                                         const wmXrActionData *actiondata)
 {
+  if (data->handle_tap_time != 0.0 && wm_xr_transform_is_drag(C, state, data, actiondata)) {
+    data->handle_tap_time = 0.0;
+  }
   if (!data->is_started) {
     if (!wm_xr_transform_is_drag(C, state, data, actiondata)) {
       return;
     }
     /* The puller extrudes curves and bones, then the new points follow the hand. */
     data->is_extruded = wm_xr_direct_drag_extrudes(C, state, data->user_path) &&
-                        wm_xr_points_extrude(C);
+                        data->extrude.run(C);
     /* From here, so that nothing jumps. */
     if (!wm_xr_transform_start(C, state, data, actiondata, -1)) {
       if (data->is_extruded) {
-        wm_xr_points_extrude_cancel(C);
+        data->extrude.cancel(C);
       }
       data->is_cancelled = true;
       return;
@@ -2232,6 +2574,9 @@ static void wm_xr_transform_grab_update(bContext *C,
   if (!data->is_edit && data->recorded_frame != scene->r.cfra &&
       ED_screen_animation_no_scrub(CTX_wm_manager(C)))
   {
+    if (data->record_backup.is_empty() && animrig::is_autokey_on(scene)) {
+      wm_xr_transform_record_backup_create(data);
+    }
     data->recorded_frame = scene->r.cfra;
     wm_xr_transform_autokey(C, data);
   }
@@ -2247,10 +2592,19 @@ static bool wm_xr_transform_grab_finish(bContext *C,
   if (data->is_cancelled) {
     return false;
   }
-  if (!data->is_started) {
+  const bool is_handle_tap = data->handle_tap_time != 0.0 &&
+                             BLI_time_now_seconds() - data->handle_tap_time <
+                                 tools_handle_tap_time;
+  if (is_handle_tap) {
+    /* The handle was only in the way of what is behind it. */
+    wm_xr_transform_restore(C, data);
+  }
+  if (!data->is_started || is_handle_tap) {
     /* A tap: what was not selected is since the press. */
     const bool toggle = (wm_xr_tools_modifier_get(state) & KM_SHIFT) != 0;
-    if (data->was_selected && !wm_xr_direct_tap_select(C, state, data->user_path, toggle)) {
+    if ((data->was_selected || is_handle_tap) &&
+        !wm_xr_direct_tap_select(C, state, data->user_path, toggle))
+    {
       return false;
     }
     ED_undo_push(C, "XR Select");
@@ -2260,7 +2614,9 @@ static bool wm_xr_transform_grab_finish(bContext *C,
     /* Catch up if the last input was skipped. */
     wm_xr_transform_apply(C, op, data, actiondata);
   }
+  wm_xr_transform_ik_end(C, data, true);
   wm_xr_transform_autokey(C, data);
+  wm_xr_transform_automerge(C, data);
   ED_undo_push(C,
                data->is_edit            ? "XR Transform Mesh" :
                !data->pchans.is_empty() ? "XR Transform Pose" :
@@ -2651,9 +3007,11 @@ static void wm_xr_tools_tool_window_call(bContext *C, FunctionRef<void()> fn)
  * window in VR.
  * \param use_fullscreen: The operator opens it in the window it is called from instead.
  */
-static void wm_xr_tools_window_operator_call(bContext *C,
-                                             const char *idname,
-                                             const bool use_fullscreen = false)
+static void wm_xr_tools_window_operator_call(
+    bContext *C,
+    const char *idname,
+    const bool use_fullscreen = false,
+    const FunctionRef<void(PointerRNA &ptr)> set_props = nullptr)
 {
   wmXrSessionState *state = wm_xr_tools_state_get(C);
   wmWindow *win = CTX_wm_window(C);
@@ -2677,6 +3035,9 @@ static void wm_xr_tools_window_operator_call(bContext *C,
   CTX_wm_area_set(C, WM_window_get_active_screen(win)->areabase.first());
   CTX_wm_region_set(C, nullptr);
   PointerRNA ptr = WM_operator_properties_create_ptr(ot);
+  if (set_props) {
+    set_props(ptr);
+  }
   WM_operator_name_call_ptr(C, ot, wm::OpCallContext::InvokeDefault, &ptr, nullptr);
   WM_operator_properties_free(&ptr);
   CTX_wm_window_set(C, win);
@@ -2684,13 +3045,61 @@ static void wm_xr_tools_window_operator_call(bContext *C,
   CTX_wm_region_set(C, region_prev);
 }
 
+/** Images with changes that are not saved together with the file (e.g. painted textures). */
+static bool wm_xr_tools_save_asks_images(const Main *bmain)
+{
+  return U.save_modified_images == USER_SAVE_MODIFIED_IMAGES_ASK &&
+         ED_image_save_all_modified_info(bmain, nullptr) > 0;
+}
+
 /** Open Blender's file browser to save a new file and show its window in VR. */
 static void wm_xr_tools_save_as(bContext *C)
 {
-  wm_xr_tools_window_operator_call(C,
-                                   "WM_OT_save_as_mainfile",
-                                   U.filebrowser_display_type ==
-                                       USER_TEMP_SPACE_DISPLAY_FULLSCREEN);
+  const bool ask_images = wm_xr_tools_save_asks_images(CTX_data_main(C));
+  const bool is_fullscreen = U.filebrowser_display_type == USER_TEMP_SPACE_DISPLAY_FULLSCREEN;
+  if (ask_images && !is_fullscreen) {
+    /* The dialog comes first, in the window itself. The file browser follows from there. */
+    if (wmXrSessionState *state = wm_xr_tools_state_get(C)) {
+      wm_xr_ui_panel_next_window_show(CTX_wm_manager(C), state);
+    }
+  }
+  wm_xr_tools_window_operator_call(
+      C, "WM_OT_save_as_mainfile", ask_images || is_fullscreen, [&](PointerRNA &ptr) {
+        RNA_boolean_set(&ptr, "show_save_modified_images_dialog", ask_images);
+      });
+}
+
+/**
+ * Save the file at its location. When the desktop would ask first, that dialog is shown in VR:
+ * painted images that are not saved with the file, or overwriting a file that would lose data
+ * (e.g. saved with a newer version of Blender).
+ */
+static void wm_xr_tools_save(bContext *C)
+{
+  const Main *bmain = CTX_data_main(C);
+  const bool ask_images = wm_xr_tools_save_asks_images(bmain);
+  if (!ask_images && !BKE_main_needs_overwrite_confirm(bmain)) {
+    wm_xr_tools_operator_call(C, "WM_OT_save_mainfile", nullptr);
+    return;
+  }
+  wm_xr_tools_window_operator_call(C, "WM_OT_save_mainfile", true, [&](PointerRNA &ptr) {
+    RNA_boolean_set(&ptr, "show_save_modified_images_dialog", ask_images);
+  });
+}
+
+/**
+ * Size of new objects: comfortable to hold with both hands, also when the user is scaled. A round
+ * number (1, 2 or 5 times a power of ten).
+ */
+static float wm_xr_tools_add_size(const bContext *C)
+{
+  const wmWindowManager *wm = CTX_wm_manager(C);
+  const float size = 0.25f * (wm->xr.runtime ?
+                                  wm_xr_direct_scale(wm, &wm->xr.runtime->session_state) :
+                                  1.0f);
+  const float power = powf(10.0f, floorf(log10f(size)));
+  const float factor = size / power;
+  return power * ((factor < 2.0f) ? 1.0f : (factor < 5.0f) ? 2.0f : 5.0f);
 }
 
 static void wm_xr_tools_command_exec(bContext *C,
@@ -2698,11 +3107,14 @@ static void wm_xr_tools_command_exec(bContext *C,
                                      const int command,
                                      const float location[3])
 {
-  /* Sizes of new objects, suited to building a room at real scale. */
-  const float size = 0.5f;
+  const float size = wm_xr_tools_add_size(C);
   Object *obedit = CTX_data_edit_object(C);
 
   if (wm_xr_animation_command_exec(C, op, command)) {
+    return;
+  }
+  wmXrSessionState *xr_state = wm_xr_tools_state_get(C);
+  if (xr_state && wm_xr_menu_command_exec(C, op, xr_state, command)) {
     return;
   }
 
@@ -2726,7 +3138,7 @@ static void wm_xr_tools_command_exec(bContext *C,
         wm_xr_tools_save_as(C);
         break;
       }
-      wm_xr_tools_operator_call(C, "WM_OT_save_mainfile", nullptr);
+      wm_xr_tools_save(C);
       break;
     }
     case XR_UI_COMMAND_DESKTOP:
@@ -2789,7 +3201,7 @@ static void wm_xr_tools_command_exec(bContext *C,
       break;
     case XR_UI_COMMAND_ADD_PLANE:
       wm_xr_tools_add_object(C, "MESH_OT_primitive_plane_add", location, [&](PointerRNA &ptr) {
-        RNA_float_set(&ptr, "size", size * 2.0f);
+        RNA_float_set(&ptr, "size", size);
       });
       break;
     case XR_UI_COMMAND_ADD_CONE:

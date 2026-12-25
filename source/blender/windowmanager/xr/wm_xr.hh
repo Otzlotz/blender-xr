@@ -25,6 +25,29 @@ void wm_xr_exit(wmWindowManager *wm);
 void wm_xr_session_toggle(wmWindowManager *wm, wmXrSessionExitFn session_exit_fn);
 bool wm_xr_events_handle(wmWindowManager *wm);
 
+/* `wm_xr_draw.cc` */
+
+/* While a session runs, the windows on the desktop are drawn less often. Every redraw delays the
+ * next image for the headset, and mostly nobody looks at them. */
+
+/** Before the windows are drawn. */
+void wm_xr_window_redraws_begin(wmWindowManager *wm);
+/** \return False if \a win has to wait, what is tagged for redraw stays tagged. */
+bool wm_xr_window_redraw_test(const wmWindowManager *wm, const wmWindow *win);
+/** Before \a win is drawn, its GPU context is active. Also after the session. */
+void wm_xr_window_draw_begin(wmWindowManager *wm, wmWindow *win);
+/**
+ * Drawing a 3D view of a window costs about as much as drawing the scene for one eye. While a
+ * session runs, only one is drawn per update, and each of them only some times a second.
+ * \return False if \a region (tagged for redraw) has to wait. It stays tagged.
+ */
+bool wm_xr_view3d_redraw_test(wmWindowManager *wm,
+                              const wmWindow *win,
+                              const ScrArea *area,
+                              const ARegion *region);
+/** The last result of #wm_xr_view3d_redraw_test in this update. */
+bool wm_xr_view3d_redraw_waits(const wmWindowManager *wm, const ARegion *region);
+
 /* `wm_xr_operators.cc` */
 
 void wm_xr_operatortypes_register();
@@ -41,6 +64,15 @@ void wm_xr_ui_panel_window_draw_post(bContext *C, wmWindowManager *wm, wmWindow 
  * after the windows are drawn, with a window's GPU context active.
  */
 void wm_xr_ui_panel_surfaces_render(wmWindowManager *wm);
+/**
+ * While an eyedropper of \a win is used in VR, it can pick from the scene and from other windows.
+ * \param event_xy: Cursor location of an event of the eyedropper.
+ * \return The window the controller points at (the VR Tool View for the scene) and the location in
+ * it, or null if the event didn't come from a controller that points somewhere else.
+ */
+wmWindow *wm_xr_ui_panel_eyedropper_window_find(const wmWindow *win,
+                                                const int event_xy[2],
+                                                int r_event_xy[2]);
 
 /** Close all windows that were opened for the session (tool view, editors, ...) when it ends. */
 void wm_xr_session_windows_close(bContext *C, wmWindowManager *wm);

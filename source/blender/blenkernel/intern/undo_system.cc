@@ -522,6 +522,16 @@ UndoStep *BKE_undosys_step_push_init_with_type(UndoStack *ustack,
   return nullptr;
 }
 
+void BKE_undosys_step_init_cancel(UndoStack *ustack, const UndoType *ut)
+{
+  UNDO_NESTED_ASSERT(false);
+  UndoStep *us = ustack->step_init;
+  if (us && us->type == ut) {
+    undosys_step_free_and_unlink(ustack, us);
+    ustack->step_init = nullptr;
+  }
+}
+
 UndoStep *BKE_undosys_step_push_init(UndoStack *ustack, bContext *C, const char *name)
 {
   UNDO_NESTED_ASSERT(false);

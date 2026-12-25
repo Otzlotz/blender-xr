@@ -604,7 +604,7 @@ static void block_bounds_calc_popup(
   block_bounds_calc(block);
 
   /* Clamp to the window size. */
-  const int2 win_size = WM_window_native_pixel_size(window);
+  const rcti win_bounds = WM_window_popup_bounds_get(window);
 
   int oldwidth = BLI_rctf_size_x(&block->rect);
   int oldheight = BLI_rctf_size_y(&block->rect);
@@ -641,10 +641,10 @@ static void block_bounds_calc_popup(
 
   rcti rect_bounds;
   const int margin = UI_SCREEN_MARGIN;
-  rect_bounds.xmin = margin;
-  rect_bounds.ymin = margin;
-  rect_bounds.xmax = win_size[0] - margin;
-  rect_bounds.ymax = win_size[1] - UI_POPUP_MENU_TOP;
+  rect_bounds.xmin = win_bounds.xmin + margin;
+  rect_bounds.ymin = win_bounds.ymin + margin;
+  rect_bounds.xmax = win_bounds.xmax - margin;
+  rect_bounds.ymax = win_bounds.ymax - UI_POPUP_MENU_TOP;
 
   int ofs_dummy[2];
   BLI_rcti_clamp(&rect, &rect_bounds, ofs_dummy);

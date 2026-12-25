@@ -117,6 +117,7 @@ static void datadropper_exit(bContext *C, wmOperator *op)
   wmWindow *win = CTX_wm_window(C);
 
   WM_cursor_modal_restore(win);
+  ED_workspace_status_text(C, nullptr);
 
   if (op->customdata) {
     DataDropper *ddr = static_cast<DataDropper *>(op->customdata);
@@ -289,7 +290,9 @@ static wmOperatorStatus datadropper_modal(bContext *C, wmOperator *op, const wmE
     /* Set the region for eyedropper cursor text drawing */
     datadropper_set_draw_callback_region(area, ddr);
 
+    ddr->name[0] = '\0';
     datadropper_id_sample_pt(C, win, area, ddr, event_xy_win, &id);
+    ED_workspace_status_text(C, ddr->name[0] ? ddr->name : nullptr);
   }
 
   return OPERATOR_RUNNING_MODAL;

@@ -1854,11 +1854,15 @@ void WeightPaintStroke::update_step(wmOperator * /*op*/, const StrokeStep &strok
 
 void WeightPaintStroke::done(bool /*is_cancel*/, bool /*stroke_started*/)
 {
+  /* Null when the mode was left during the stroke. */
+  SculptSession *session = this->sculpt_session_get();
+  if (!session) {
+    return;
+  }
   Object &ob = *this->object;
+  SculptSession &ss = *session;
 
-  SculptSession &ss = *ob.runtime->sculpt_session;
-
-  if (ss.cache->toggle_settings.alt_smooth) {
+  if (ss.cache && ss.cache->toggle_settings.alt_smooth) {
     vwpaint::smooth_brush_toggle_off(this->paint, ss.cache);
   }
 
@@ -1901,6 +1905,9 @@ static wmOperatorStatus wpaint_invoke(bContext *C, wmOperator *op, const wmEvent
       MEM_delete(stroke);
     }
     return OPERATOR_FINISHED;
+  }
+  if (retval == OPERATOR_CANCELLED) {
+    return OPERATOR_CANCELLED;
   }
   WM_event_add_modal_handler(C, op);
 

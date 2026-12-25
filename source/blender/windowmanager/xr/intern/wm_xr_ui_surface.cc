@@ -26,6 +26,7 @@
 #include "BLI_math_vector_c.hh"
 #include "BLI_rect.hh"
 #include "BLI_string.hh"
+#include "BLI_string_utf8.hh"
 
 #include "BLF_api.hh"
 
@@ -46,8 +47,8 @@
 
 namespace blender {
 
-/** Text height of button labels, in surface pixels. */
-static constexpr float ui_surface_text_size = 20.0f;
+/** Long labels of radial menus are drawn smaller to stay in their sector, down to this height. */
+static constexpr float ui_radial_text_size_min = 13.0f;
 
 /** Radial menus: radii as factor of half the surface size. */
 static constexpr float ui_radial_inner_factor = 0.34f;
@@ -82,7 +83,7 @@ int wm_xr_ui_surface_button_add(
   wmXrUiButton &button = surface.buttons[surface.buttons_len];
   button.id = id;
   button.rect = rect;
-  STRNCPY(button.label, label ? label : "");
+  STRNCPY_UTF8(button.label, label ? label : "");
   button.flag = flag;
   surface.is_dirty = true;
   return surface.buttons_len++;
@@ -209,7 +210,7 @@ void wm_xr_ui_surface_radial_layout(wmXrUiSurface &surface)
   wm_xr_ui_surface_radial_geometry(surface, center, &inner, &outer);
   const float label_radius = (inner + outer) * 0.5f;
   const int half_w = int(outer - inner) / 2 + 10;
-  const int half_h = int(ui_surface_text_size);
+  const int half_h = int(wm_xr_ui_surface_text_size);
   for (int i = 0; i < surface.buttons_len; i++) {
     const float angle = DEG2RADF(wm_xr_ui_surface_radial_item_angle(surface, i));
     const int x = int(center[0] + sinf(angle) * label_radius);
@@ -322,16 +323,30 @@ static void wm_xr_ui_surface_draw_radial(const wmXrUiSurface &surface)
   /* Title in the center. */
   if (surface.title[0]) {
     BLFStyle style = BLF_default_style();
-    style.size = ui_surface_text_size;
+    style.size = wm_xr_ui_surface_text_size;
     const float width = BLF_width(style, surface.title);
     BLFDrawParams params;
     params.position = float3(
-        center[0] - width * 0.5f, center[1] - ui_surface_text_size * 0.35f, 0.0f);
+        center[0] - width * 0.5f, center[1] - wm_xr_ui_surface_text_size * 0.35f, 0.0f);
     params.color = float4(wmXrUiPanelState::hover_color);
     BLF_batch_draw_begin();
     BLF_draw(style, params, surface.title);
     BLF_batch_draw_end();
   }
+}
+
+/** Width (pixels) for the label of a radial item, inside of its sector. */
+static float wm_xr_ui_surface_radial_label_width(const wmXrUiSurface &surface, const int index)
+{
+  float center[2], inner, outer;
+  wm_xr_ui_surface_radial_geometry(surface, center, &inner, &outer);
+  const float angle = DEG2RADF(wm_xr_ui_surface_radial_item_angle(surface, index));
+  const float sector = 2.0f * float(M_PI) / float(std::max(surface.buttons_len, 3));
+  /* At the sides text runs along the ring width, at the top and bottom along the arc. */
+  const float width_side = outer - inner;
+  const float width_top = 2.0f * (inner + outer) * 0.5f * tanf(min_ff(sector * 0.5f, 1.0f));
+  const float fac = fabsf(sinf(angle));
+  return (width_top * (1.0f - fac) + width_side * fac) * 0.94f;
 }
 
 static void wm_xr_ui_surface_draw_buttons(const wmXrUiSurface &surface)
@@ -353,6 +368,21 @@ static void wm_xr_ui_surface_draw_buttons(const wmXrUiSurface &surface)
   for (int i = 0; !surface.is_radial && i < surface.buttons_len; i++) {
     const wmXrUiButton &button = surface.buttons[i];
     if (button.flag & XR_UI_BUTTON_LABEL) {
+      const float info_color[4] = {0.3f, 0.6f, 1.0f, 1.0f};
+      const float warning_color[4] = {1.0f, 0.75f, 0.1f, 1.0f};
+      const float error_color[4] = {0.95f, 0.2f, 0.15f, 1.0f};
+      const float *mark_color = (button.flag & XR_UI_BUTTON_ERROR)   ? error_color :
+                                (button.flag & XR_UI_BUTTON_WARNING) ? warning_color :
+                                (button.flag & XR_UI_BUTTON_INFO)    ? info_color :
+                                                                       nullptr;
+      if (mark_color) {
+        immUniformColor4fv(mark_color);
+        immRectf(pos,
+                 float(button.rect.xmin),
+                 float(button.rect.ymin),
+                 float(button.rect.xmin) + 6.0f,
+                 float(button.rect.ymax));
+      }
       continue;
     }
     const bool is_on = (button.flag & (XR_UI_BUTTON_ACTIVE | XR_UI_BUTTON_LOCKED)) != 0;
@@ -389,7 +419,6 @@ static void wm_xr_ui_surface_draw_buttons(const wmXrUiSurface &surface)
 
   /* Labels. */
   BLFStyle style = BLF_default_style();
-  style.size = ui_surface_text_size;
   BLF_batch_draw_begin();
   for (int i = 0; i < surface.buttons_len; i++) {
     const wmXrUiButton &button = surface.buttons[i];
@@ -402,17 +431,27 @@ static void wm_xr_ui_surface_draw_buttons(const wmXrUiSurface &surface)
     if (surface.is_radial) {
       is_on = is_on || (i == surface.hover_button);
     }
-    const float width = BLF_width(style, button.label);
+    style.size = wm_xr_ui_surface_text_size;
+    float width = BLF_width(style, button.label);
+    if (surface.is_radial) {
+      const float width_max = wm_xr_ui_surface_radial_label_width(surface, i);
+      if (width > width_max) {
+        style.size = max_ff(wm_xr_ui_surface_text_size * width_max / width, ui_radial_text_size_min);
+        width = BLF_width(style, button.label);
+      }
+    }
     BLFDrawParams params;
     if (is_label) {
       /* Left aligned. */
-      params.position = float3(float(button.rect.xmin) + 6.0f,
-                               BLI_rcti_cent_y_fl(&button.rect) - ui_surface_text_size * 0.35f,
+      params.position = float3(float(button.rect.xmin) + 14.0f,
+                               BLI_rcti_cent_y_fl(&button.rect) -
+                                   wm_xr_ui_surface_text_size * 0.35f,
                                0.0f);
     }
     else {
       params.position = float3(BLI_rcti_cent_x_fl(&button.rect) - width * 0.5f,
-                               BLI_rcti_cent_y_fl(&button.rect) - ui_surface_text_size * 0.35f,
+                               BLI_rcti_cent_y_fl(&button.rect) -
+                                   wm_xr_ui_surface_text_size * 0.35f,
                                0.0f);
     }
     params.color = float4(is_on ? text_dark_color : text_color);

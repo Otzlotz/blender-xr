@@ -1787,6 +1787,85 @@ static void special_aftertrans_update__pose(bContext *C, TransInfo *t)
 
 /** \} */
 
+/* -------------------------------------------------------------------- */
+/** \name Auto IK outside of the Transform Operators
+ * \{ */
+
+bool pose_auto_ik_begin(Main &bmain, Object &ob, const short chain_length)
+{
+  bPose *pose = ob.pose;
+  if (!(pose->flag & POSE_AUTO_IK)) {
+    return false;
+  }
+  /* The bones that follow with X-axis mirror need a chain too. */
+  for (bPoseChannel &pchan : pose->chanbase) {
+    pchan.bone_get(ob)->flag &= ~BONE_TRANSFORM_MIRROR;
+  }
+  if (pose->flag & POSE_MIRROR_EDIT) {
+    for (bPoseChannel &pchan : pose->chanbase) {
+      if (!(pchan.flag & POSE_SELECTED)) {
+        continue;
+      }
+      if (bPoseChannel *pchan_mirror = BKE_pose_channel_get_mirrored(pose, pchan.name)) {
+        pchan_mirror->bone_get(ob)->flag |= BONE_TRANSFORM_MIRROR;
+      }
+    }
+  }
+  bool has_ik = pose_grab_with_ik(&bmain, &ob) != 0;
+  for (bPoseChannel &pchan : pose->chanbase) {
+    /* Constraints without target only act while the bone is moved, like #add_pose_transdata. */
+    bKinematicConstraint *data = has_targetless_ik(&pchan);
+    if (data && (data->flag & CONSTRAINT_IK_AUTO) && !(data->flag & CONSTRAINT_IK_TEMP)) {
+      copy_v3_v3(data->grabtarget,
+                 (data->flag & CONSTRAINT_IK_TIP) ? pchan.pose_tail : pchan.pose_head);
+      add_temporary_ik_constraint(&pchan, data);
+      update_deg_with_temporary_ik(&bmain, &ob);
+      has_ik = true;
+    }
+  }
+  for (bPoseChannel &pchan : pose->chanbase) {
+    pchan.bone_get(ob)->flag &= ~BONE_TRANSFORM_MIRROR;
+    if (has_ik && chain_length > 0) {
+      pchan_autoik_adjust(&pchan, chain_length);
+    }
+  }
+  return has_ik;
+}
+
+float *pose_auto_ik_target_get(bPoseChannel &pchan)
+{
+  bKinematicConstraint *data = has_targetless_ik(&pchan);
+  return (data && (data->flag & CONSTRAINT_IK_AUTO)) ? data->grabtarget : nullptr;
+}
+
+Vector<bPoseChannel *> pose_auto_ik_end(Main &bmain, Object &ob, const bool apply)
+{
+  Vector<bPoseChannel *> changed;
+  if (apply) {
+    for (bPoseChannel &pchan : ob.pose->chanbase) {
+      pchan.runtime.flag &= ~POSE_RUNTIME_TRANSFORM;
+    }
+    apply_targetless_ik(&ob);
+    for (bPoseChannel &pchan : ob.pose->chanbase) {
+      if (pchan.runtime.flag & POSE_RUNTIME_TRANSFORM) {
+        changed.append(&pchan);
+      }
+    }
+  }
+  else {
+    for (bPoseChannel &pchan : ob.pose->chanbase) {
+      if (bKinematicConstraint *data = has_targetless_ik(&pchan)) {
+        data->flag &= ~CONSTRAINT_IK_AUTO;
+      }
+    }
+  }
+  pose_grab_with_ik_clear(&bmain, &ob);
+  DEG_id_tag_update(&ob.id, ID_RECALC_GEOMETRY);
+  return changed;
+}
+
+/** \} */
+
 TransConvertTypeInfo TransConvertType_EditArmature = {
     /*flags*/ (T_EDIT | T_POINTS),
     /*create_trans_data*/ createTransArmatureVerts,

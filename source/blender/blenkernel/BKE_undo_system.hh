@@ -272,6 +272,11 @@ UndoStep *BKE_undosys_step_push_init_with_type(UndoStack *ustack,
                                                const char *name,
                                                const UndoType *ut);
 UndoStep *BKE_undosys_step_push_init(UndoStack *ustack, bContext *C, const char *name);
+/**
+ * Free the step from #BKE_undosys_step_push_init_with_type, if it is of the type \a ut. To be called
+ * when it is not pushed: otherwise the next push of any type would use it.
+ */
+void BKE_undosys_step_init_cancel(UndoStack *ustack, const UndoType *ut);
 
 /**
  * \param C: Can be nullptr from some callers if their encoding function doesn't need it

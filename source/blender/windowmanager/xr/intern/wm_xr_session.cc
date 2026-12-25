@@ -54,6 +54,7 @@
 #include "wm_surface.hh"
 #include "wm_window.hh"
 #include "wm_xr_intern.hh"
+#include "wm_xr_test_input.hh"
 
 namespace blender {
 
@@ -132,6 +133,7 @@ void wm_xr_session_data_free(wmXrSessionState *state)
   state->gestures = wmXrGesturesState{};
   wm_xr_direct_free(state);
   wm_xr_scene_cache_free(state);
+  wm_xr_window_redraws_free(state);
 }
 
 static void wm_xr_session_exit_cb(void *customdata)
@@ -1104,6 +1106,7 @@ static void wm_xr_session_controller_data_update(const XrSessionSettings *settin
                                        &controller.aim_pose,
                                        controller.aim_mat,
                                        controller.aim_mat_base);
+    wm_xr_test_controller_apply(controller);
 
     if (!controller.model) {
       /* Notify GHOST to load/continue loading the controller model data. This can be called more
@@ -1634,6 +1637,7 @@ static void wm_xr_session_events_dispatch(const wmWindowManager *wm,
   for (uint action_idx = 0; action_idx < count; ++action_idx) {
     wmXrAction *action = actions[action_idx];
     if (action && action->ot) {
+      wm_xr_test_action_states_apply(action);
       const bool modal = action->ot->modal;
       const bool haptic = (GHOST_XrGetActionCustomdata(
                                xr_context, action_set_name, action->haptic_name) != nullptr);
@@ -1810,6 +1814,7 @@ void wm_xr_session_actions_update(wmWindowManager *wm)
     wm_xr_tool_window_update(xr_context, state);
 
     wm_xr_session_events_dispatch(wm, xr, ghost_xr_context, active_action_set, state, xr_win);
+    wm_xr_test_stick_apply(state);
 
     /* Commands from the VR UI (radial/wrist menu) run as XR event with full context. */
     wm_xr_tools_command_event_ensure(wm, state, xr_win);

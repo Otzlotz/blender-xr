@@ -91,6 +91,13 @@ int ED_curve_select_count(const View3D *v3d, const EditNurb *editnurb);
 /** Export for ED_undo_sys */
 void ED_curve_undosys_type(UndoType *ut);
 
+/** Copy of a curve in edit mode, to go back to it without an undo step. */
+struct CurveEditBackup;
+CurveEditBackup *ED_curve_edit_backup_create(Object *obedit);
+/** The curve has to be in edit mode still. */
+void ED_curve_edit_backup_restore(Main *bmain, Object *obedit, CurveEditBackup *backup);
+void ED_curve_edit_backup_free(CurveEditBackup *backup);
+
 /* `editfont.cc` */
 
 void ED_curve_editfont_load(Object *obedit);

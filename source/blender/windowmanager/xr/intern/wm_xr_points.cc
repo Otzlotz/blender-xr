@@ -36,6 +36,7 @@
 #include "BKE_curve.hh"
 #include "BKE_curves.hh"
 #include "BKE_grease_pencil.hh"
+#include "BKE_mball.hh"
 #include "BKE_pointcloud.hh"
 
 #include "DEG_depsgraph.hh"
@@ -51,6 +52,7 @@
 #include "DNA_scene_types.h"
 
 #include "ED_armature.hh"
+#include "ED_curve.hh"
 #include "ED_curves.hh"
 #include "ED_grease_pencil.hh"
 #include "ED_pointcloud.hh"
@@ -456,6 +458,67 @@ void wm_xr_points_foreach(const Scene &scene,
 /** \name Picking and Selection
  * \{ */
 
+/** The radius and stiffness circles of metaball elements, they are easier to hit than the center.
+ */
+static void wm_xr_points_pick_circles(const Object &obedit,
+                                      const float3 &tip,
+                                      const float3 &origin,
+                                      const float3 &dir,
+                                      const float radius_touch,
+                                      const float radius_ray,
+                                      XrPointPick &r_pick)
+{
+  /* The center wins where both are in reach. */
+  constexpr float circle_penalty = 0.3f;
+  const float4x4 &obmat = obedit.object_to_world();
+  const float scale = mat4_to_scale(obmat.ptr());
+  int index = -1;
+  for (const MetaElem &ml : *id_cast<const MetaBall *>(obedit.data)->editelems) {
+    index++;
+    if (ml.flag & MB_HIDE) {
+      continue;
+    }
+    const float3 center = math::transform_point(obmat, float3(&ml.x));
+    const float2 radii = BKE_mball_element_display_radius_calc_with_stiffness(&ml) * scale;
+    for (const XrElementCircle circle : {XrElementCircle::Radius, XrElementCircle::Stiffness}) {
+      const float radius = (circle == XrElementCircle::Radius) ? radii[0] : radii[1];
+      float3 location;
+      bool by_touch = false;
+      float score = FLT_MAX;
+      const float dist_touch = math::distance(tip, center);
+      if (fabsf(dist_touch - radius) < radius_touch && dist_touch > 1e-6f) {
+        by_touch = true;
+        location = center + (tip - center) * (radius / dist_touch);
+        /* Below 1 like all that is touched. */
+        score = (circle_penalty + fabsf(dist_touch - radius) / radius_touch) /
+                (1.0f + circle_penalty);
+      }
+      else {
+        /* The circle faces the viewer: seen from the hand it is as far from the ray as the ray
+         * passes the center. */
+        const float lambda = math::dot(center - origin, dir);
+        location = origin + dir * lambda;
+        const float dist = fabsf(math::distance(location, center) - radius);
+        const float reach = max_ff(radius_ray, lambda * points_ray_slope);
+        if (lambda > 0.0f && dist < reach) {
+          score = 1.0f + circle_penalty + dist / reach +
+                  0.1f * lambda / (lambda + radius_ray * 10.0f);
+        }
+      }
+      if (score < r_pick.score) {
+        r_pick.index = index;
+        r_pick.index_head = -1;
+        r_pick.circle = circle;
+        r_pick.by_touch = by_touch;
+        r_pick.is_selected = (ml.flag & SELECT) != 0;
+        r_pick.location = location;
+        r_pick.co = location;
+        r_pick.score = score;
+      }
+    }
+  }
+}
+
 bool wm_xr_points_pick(const Scene &scene,
                        Object &obedit,
                        const float3 &tip,
@@ -530,6 +593,10 @@ bool wm_xr_points_pick(const Scene &scene,
     head_index = index;
     head_co = co;
   });
+  if (obedit.type == OB_MBALL) {
+    r_pick.score = best;
+    wm_xr_points_pick_circles(obedit, tip, origin, dir, radius_touch, radius_ray, r_pick);
+  }
   if (bone.index != -1 && (r_pick.index == -1 || (bone.by_touch && !r_pick.by_touch))) {
     /* The bone itself, not one of its joints. */
     bool is_selected = true;
@@ -643,6 +710,10 @@ void wm_xr_points_select(bContext *C, Object &obedit, const XrPointPick &pick, c
   if (select) {
     wm_xr_points_active_set(obedit, pick.index);
   }
+  if (select && pick.circle != XrElementCircle::None) {
+    MetaElem *ml = id_cast<MetaBall *>(obedit.data)->lastelem;
+    SET_FLAG_FROM_TEST(ml->flag, pick.circle == XrElementCircle::Radius, MB_SCALE_RAD);
+  }
   wm_xr_points_select_update(C, obedit);
 }
 
@@ -667,6 +738,9 @@ struct XrPointsBackup {
     MetaElem *ml;
     float4 quat;
     float rad;
+    float stiffness;
+    /** Dimensions, used by some types (cube, ellipsoid, ...). */
+    float3 size;
   };
   Vector<Element> elements;
 
@@ -677,6 +751,14 @@ struct XrPointsBackup {
     float3 z_axis;
   };
   Vector<Roll> rolls;
+
+  /** With X-axis mirror also bones that are not selected change. */
+  struct Bone {
+    EditBone *ebone;
+    /** Only what #ED_armature_edit_transform_mirror_update changes is used. */
+    EditBone values;
+  };
+  Vector<Bone> mirror_bones;
 };
 
 /** Curves of the object that are stored as #bke::CurvesGeometry. */
@@ -727,7 +809,7 @@ static XrPointsBackup *wm_xr_points_backup_create(const Scene &scene,
     case OB_MBALL:
       for (MetaElem &ml : *id_cast<MetaBall *>(obedit.data)->editelems) {
         if ((ml.flag & SELECT) && !(ml.flag & MB_HIDE)) {
-          backup->elements.append({&ml, float4(ml.quat), ml.rad});
+          backup->elements.append({&ml, float4(ml.quat), ml.rad, ml.s, float3(&ml.expx)});
         }
       }
       break;
@@ -740,6 +822,11 @@ static XrPointsBackup *wm_xr_points_backup_create(const Scene &scene,
           backup->rolls.append({&ebone, ebone.roll, float3(mat[2])});
         }
         index += 2;
+      }
+      if (id_cast<bArmature *>(obedit.data)->flag & ARM_MIRROR_EDIT) {
+        for (EditBone &ebone : *id_cast<bArmature *>(obedit.data)->edbo) {
+          backup->mirror_bones.append({&ebone, ebone});
+        }
       }
       break;
     }
@@ -927,16 +1014,34 @@ void XrPointsDeform::apply(bContext *C,
   math::Quaternion rotation;
   math::to_loc_rot_scale_safe<true>(delta, location, rotation, scale);
   const float scale_factor = math::reduce_add(math::abs(scale)) / 3.0f;
+  const bool is_uniform = math::reduce_max(math::abs(math::abs(scale) - scale_factor)) <
+                          1e-3f * scale_factor;
   for (const XrPointsBackup::Element &element : backup_->elements) {
     mul_qt_qtqt(element.ml->quat, &rotation.w, element.quat);
     normalize_qt(element.ml->quat);
-    element.ml->rad = element.rad * scale_factor;
+    /* Like the transform: scaling along an axis changes the dimensions, otherwise the radius or
+     * stiffness. */
+    float mat[3][3];
+    quat_to_mat3(mat, element.quat);
+    for (int axis = 0; axis < 3; axis++) {
+      const float factor = is_uniform ?
+                               1.0f :
+                               math::length(math::transform_direction(delta, float3(mat[axis])));
+      (&element.ml->expx)[axis] = element.size[axis] * factor;
+    }
+    const bool scale_radius = (element.ml->flag & MB_SCALE_RAD) != 0;
+    element.ml->rad = element.rad * (is_uniform && scale_radius ? scale_factor : 1.0f);
+    element.ml->s = element.stiffness * (is_uniform && !scale_radius ? scale_factor : 1.0f);
   }
   wm_xr_points_moved_update(C, *obedit_, moved);
   for (const XrPointsBackup::Roll &roll : backup_->rolls) {
     /* The roll is relative to the direction of the bone. */
     const float3 z_axis = math::normalize(math::transform_point(rotation, roll.z_axis));
     roll.ebone->roll = ED_armature_ebone_roll_to_vector(roll.ebone, z_axis, false);
+  }
+  if (!backup_->mirror_bones.is_empty() && !backup_->rolls.is_empty()) {
+    /* Again, now with the roll. */
+    ED_armature_edit_transform_mirror_update(obedit_);
   }
 }
 
@@ -970,6 +1075,36 @@ void XrPointsDeform::restore(bContext *C)
   }
   for (const XrPointsBackup::Roll &roll : backup_->rolls) {
     roll.ebone->roll = roll.roll;
+  }
+  for (const XrPointsBackup::Element &element : backup_->elements) {
+    copy_qt_qt(element.ml->quat, element.quat);
+    element.ml->rad = element.rad;
+    element.ml->s = element.stiffness;
+    copy_v3_v3(&element.ml->expx, element.size);
+  }
+  for (const XrPointsBackup::Bone &bone : backup_->mirror_bones) {
+    EditBone &ebone = *bone.ebone;
+    const EditBone &values = bone.values;
+    copy_v3_v3(ebone.head, values.head);
+    copy_v3_v3(ebone.tail, values.tail);
+    ebone.roll = values.roll;
+    ebone.rad_head = values.rad_head;
+    ebone.rad_tail = values.rad_tail;
+    ebone.dist = values.dist;
+    ebone.weight = values.weight;
+    ebone.segments = values.segments;
+    ebone.xwidth = values.xwidth;
+    ebone.zwidth = values.zwidth;
+    ebone.roll1 = values.roll1;
+    ebone.roll2 = values.roll2;
+    ebone.curve_in_x = values.curve_in_x;
+    ebone.curve_in_z = values.curve_in_z;
+    ebone.curve_out_x = values.curve_out_x;
+    ebone.curve_out_z = values.curve_out_z;
+    ebone.ease1 = values.ease1;
+    ebone.ease2 = values.ease2;
+    copy_v3_v3(ebone.scale_in, values.scale_in);
+    copy_v3_v3(ebone.scale_out, values.scale_out);
   }
 }
 
@@ -1029,31 +1164,101 @@ static bool wm_xr_points_operator_call_nested(bContext *C,
   return finished;
 }
 
-bool wm_xr_points_extrude(bContext *C)
+XrPointsExtrude::~XrPointsExtrude()
 {
-  const Object *obedit = CTX_data_edit_object(C);
-  return obedit && wm_xr_points_operator_call_nested(C, *obedit, XrPointsOperator::Extrude);
+  this->clear();
 }
 
-void wm_xr_points_extrude_cancel(bContext *C)
+void XrPointsExtrude::clear()
+{
+  for (Item &item : items_) {
+    if (item.curve_backup) {
+      ED_curve_edit_backup_free(item.curve_backup);
+    }
+  }
+  items_.clear();
+}
+
+bool XrPointsExtrude::run(bContext *C)
+{
+  this->clear();
+  const Object *obact = CTX_data_edit_object(C);
+  if (!obact) {
+    return false;
+  }
+  const Scene &scene = *CTX_data_scene(C);
+  for (Object *ob : wm_xr_direct_edit_objects(C)) {
+    Item item{ob};
+    if (ELEM(ob->type, OB_CURVES_LEGACY, OB_SURF)) {
+      item.curve_backup = ED_curve_edit_backup_create(ob);
+    }
+    else if (ob->type == OB_CURVES) {
+      item.curves.append(id_cast<Curves *>(ob->data)->geometry.wrap());
+    }
+    else if (ob->type == OB_GREASE_PENCIL) {
+      wm_xr_points_foreach_drawing(
+          scene,
+          *ob,
+          [&](ed::greasepencil::MutableDrawingInfo &info, const float4x4 & /*to_object*/) {
+            item.curves.append(info.drawing.strokes());
+          });
+    }
+    items_.append(std::move(item));
+  }
+  if (!wm_xr_points_operator_call_nested(C, *obact, XrPointsOperator::Extrude)) {
+    this->clear();
+    return false;
+  }
+  return true;
+}
+
+void XrPointsExtrude::cancel(bContext *C)
 {
   const Object *obact = CTX_data_edit_object(C);
   if (!obact) {
     return;
   }
-  if (obact->type == OB_ARMATURE) {
-    /* Only the tips of the new bones are selected. */
-    for (Object *ob : wm_xr_direct_edit_objects(C)) {
-      for (EditBone &ebone : *id_cast<bArmature *>(ob->data)->edbo) {
-        if ((ebone.flag & BONE_TIPSEL) &&
-            math::distance_squared(float3(ebone.head), float3(ebone.tail)) < 1e-10f)
-        {
-          ED_armature_ebone_select_set(&ebone, true);
-        }
+  if (obact->type != OB_ARMATURE) {
+    /* Not by deleting the selection: when neighboring points are extruded together, the selected
+     * ones are the original points and the new ones stay in their place. */
+    const Scene &scene = *CTX_data_scene(C);
+    const Vector<Object *> objects = wm_xr_direct_edit_objects(C);
+    for (Item &item : items_) {
+      Object *ob = item.obedit;
+      if (!objects.contains(ob)) {
+        continue;
+      }
+      if (item.curve_backup) {
+        ED_curve_edit_backup_restore(CTX_data_main(C), ob, item.curve_backup);
+      }
+      else {
+        int i = 0;
+        wm_xr_points_foreach_curves(scene, *ob, [&](bke::CurvesGeometry &curves) {
+          if (i < item.curves.size()) {
+            curves = item.curves[i++];
+            curves.tag_topology_changed();
+          }
+        });
+        DEG_id_tag_update(static_cast<ID *>(ob->data), ID_RECALC_GEOMETRY);
+      }
+      WM_event_add_notifier(C, NC_GEOM | ND_DATA, ob->data);
+    }
+    this->clear();
+    return;
+  }
+
+  /* Only the tips of the new bones are selected. */
+  for (Object *ob : wm_xr_direct_edit_objects(C)) {
+    for (EditBone &ebone : *id_cast<bArmature *>(ob->data)->edbo) {
+      if ((ebone.flag & BONE_TIPSEL) &&
+          math::distance_squared(float3(ebone.head), float3(ebone.tail)) < 1e-10f)
+      {
+        ED_armature_ebone_select_set(&ebone, true);
       }
     }
   }
   wm_xr_points_operator_call_nested(C, *obact, XrPointsOperator::Delete);
+  this->clear();
 }
 
 /** \} */

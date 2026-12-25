@@ -59,6 +59,7 @@
 #include "ED_armature.hh"
 #include "ED_mesh.hh"
 #include "ED_object.hh"
+#include "ED_screen.hh"
 #include "ED_select_utils.hh"
 
 #include "GPU_immediate.hh"
@@ -109,7 +110,10 @@ static constexpr float direct_tool_length = 0.08f;
 static constexpr float direct_brush_radius_default = 0.04f;
 static constexpr float direct_brush_radius_min = 0.005f;
 static constexpr float direct_brush_radius_max = 0.5f;
-/** Movement before the puller extrudes (so a tap doesn't create doubled geometry). */
+/**
+ * Movement before the puller, plane and stamp change the mesh. A tap with them only selects, also
+ * with a shaky hand, instead of creating doubled or tiny geometry.
+ */
 static constexpr float direct_pull_threshold = 0.01f;
 /** A loop cut this close to the middle (0..1 along the edge) jumps to it. */
 static constexpr float direct_slide_magnet = 0.04f;
@@ -138,17 +142,17 @@ const char *wm_xr_direct_hand_tool_label(const int tool)
 {
   switch (eXrHandTool(tool)) {
     case XR_HAND_TOOL_HAND:
-      return "Hand";
+      return "Select & Move";
     case XR_HAND_TOOL_BRUSH:
       return "Select Brush";
     case XR_HAND_TOOL_CHISEL:
-      return "Chisel (Loop Cut)";
+      return "Loop Cut";
     case XR_HAND_TOOL_PULL:
-      return "Puller (Extrude)";
+      return "Extrude";
     case XR_HAND_TOOL_PLANE:
-      return "Plane (Bevel)";
+      return "Bevel";
     case XR_HAND_TOOL_STAMP:
-      return "Stamp (Inset)";
+      return "Inset";
   }
   return "";
 }
@@ -490,7 +494,7 @@ static bool wm_xr_direct_hover_edit_mesh(bContext *C,
                                          const float origin[3],
                                          const float dir[3],
                                          const float scale,
-                                         const bool allow_rebuild,
+                                         const eXrLookup lookup_type,
                                          XrHoverResult &r_result)
 {
   Object *obedit = nullptr;
@@ -504,7 +508,7 @@ static bool wm_xr_direct_hover_edit_mesh(bContext *C,
   for (Object *ob : objects) {
     float location[3];
     if (BMElem *elem = wm_xr_scene_edit_mesh_nearest(
-            C, state, ob, elem_type, tip, best_dist, allow_rebuild, location))
+            C, state, ob, elem_type, tip, best_dist, lookup_type, location))
     {
       best = elem;
       obedit = ob;
@@ -520,8 +524,7 @@ static bool wm_xr_direct_hover_edit_mesh(bContext *C,
     best_dist = FLT_MAX;
     for (Object *ob : objects) {
       float location[3];
-      BMFace *f = wm_xr_scene_edit_mesh_ray_cast(
-          C, state, ob, origin, dir, allow_rebuild, location);
+      BMFace *f = wm_xr_scene_edit_mesh_ray_cast(C, state, ob, origin, dir, lookup_type, location);
       if (f && len_v3v3(origin, location) < best_dist) {
         hit_face = f;
         obedit = ob;
@@ -691,8 +694,12 @@ static bool wm_xr_direct_hover_object(bContext *C,
                                       const float origin[3],
                                       const float dir[3],
                                       const float scale,
+                                      const eXrLookup lookup_type,
                                       XrHoverResult &r_result)
 {
+  if (lookup_type == XR_LOOKUP_LIVE && !wm_xr_scene_objects_ready(C, state)) {
+    return false;
+  }
   Main *bmain = CTX_data_main(C);
   Scene *scene = CTX_data_scene(C);
   ViewLayer *view_layer = CTX_data_view_layer(C);
@@ -741,8 +748,9 @@ static bool wm_xr_direct_hover_object(bContext *C,
   else {
     float ray_dist = FLT_MAX;
     float normal[3];
+    bool is_pending;
     if (const Object *ob_hit = wm_xr_scene_ray_cast(
-            C, state, origin, dir, true, &ray_dist, location, normal))
+            C, state, origin, dir, true, lookup_type, &is_pending, &ray_dist, location, normal))
     {
       Object *ob = const_cast<Object *>(ob_hit);
       Base *base = BKE_view_layer_base_find(view_layer, ob);
@@ -899,14 +907,14 @@ static bool wm_xr_direct_hover_bone(bContext *C,
 
 /**
  * What \a controller points at or touches, for the tool \a tool. Handles are only found for
- * grabbing (\a with_handles). For \a allow_rebuild see #wm_xr_scene_edit_mesh_nearest.
+ * grabbing (\a with_handles).
  */
 static void wm_xr_direct_hover_find(bContext *C,
                                     wmXrSessionState *state,
                                     const wmXrController &controller,
                                     const int tool,
                                     const bool with_handles,
-                                    const bool allow_rebuild,
+                                    const eXrLookup lookup_type,
                                     XrHoverResult &r_result)
 {
   r_result = XrHoverResult();
@@ -938,7 +946,7 @@ static void wm_xr_direct_hover_find(bContext *C,
                                  origin,
                                  dir,
                                  scale,
-                                 allow_rebuild,
+                                 lookup_type,
                                  r_result);
     return;
   }
@@ -946,7 +954,7 @@ static void wm_xr_direct_hover_find(bContext *C,
     wm_xr_direct_hover_point(C, tip, origin, dir, scale, r_result);
     return;
   }
-  wm_xr_direct_hover_object(C, state, tip, origin, dir, scale, r_result);
+  wm_xr_direct_hover_object(C, state, tip, origin, dir, scale, lookup_type, r_result);
 }
 
 /** \} */
@@ -1104,7 +1112,7 @@ int wm_xr_direct_grab_select(bContext *C,
     return XR_HOVER_NONE;
   }
   XrHoverResult result;
-  wm_xr_direct_hover_find(C, state, *controller, XR_HAND_TOOL_HAND, true, true, result);
+  wm_xr_direct_hover_find(C, state, *controller, XR_HAND_TOOL_HAND, true, XR_LOOKUP_EXACT, result);
   controller->hover = result.hover;
   if (result.hover.type == XR_HOVER_NONE || result.hover.type == XR_HOVER_HANDLE) {
     return result.hover.type;
@@ -1113,6 +1121,10 @@ int wm_xr_direct_grab_select(bContext *C,
   *r_was_selected = result.hover.is_selected;
   if (!result.hover.is_selected) {
     wm_xr_direct_select(C, result, toggle, false);
+  }
+  else if (result.hover.type == XR_HOVER_POINT && result.point.circle != XrElementCircle::None) {
+    /* Choose what scaling the element changes. */
+    wm_xr_points_select(C, *result.ob, result.point, true);
   }
   return result.hover.type;
 }
@@ -1163,7 +1175,8 @@ bool wm_xr_direct_tap_select(bContext *C,
     return false;
   }
   XrHoverResult result;
-  wm_xr_direct_hover_find(C, state, *controller, XR_HAND_TOOL_HAND, false, true, result);
+  wm_xr_direct_hover_find(
+      C, state, *controller, XR_HAND_TOOL_HAND, false, XR_LOOKUP_EXACT, result);
   if (result.hover.type == XR_HOVER_NONE) {
     return false;
   }
@@ -1210,6 +1223,16 @@ static void wm_xr_direct_handles_update(bContext *C, wmXrSessionState *state, co
   handles.visible = false;
   if (wm_xr_tools_trigger_uses_blender(state) || !wm_xr_direct_mode_supported(C)) {
     /* The active Blender tool shows its own gizmos. */
+    return;
+  }
+  if (state->ui_panel.radial.is_visible) {
+    /* They are drawn over the menu. */
+    return;
+  }
+  if ((wm_xr_ui_panel_modifier_for_hands(state->ui_panel) & KM_SHIFT) &&
+      !wm_xr_tools_gesture_running(state))
+  {
+    /* In the way of adding more to the selection. */
     return;
   }
 
@@ -1383,9 +1406,10 @@ void wm_xr_direct_update(bContext *C, wmXrSessionState *state)
     /* The trigger teleports or uses the active Blender tool, which highlights things itself. */
     return;
   }
-  bool is_gesture = false;
+  /* The scene changes on every update. */
+  bool is_live = ED_screen_animation_playing(CTX_wm_manager(C)) != nullptr;
   for (const wmXrController &controller : state->controllers) {
-    is_gesture |= controller.gesture_action != nullptr;
+    is_live |= controller.gesture_action != nullptr;
   }
   for (wmXrController &controller : state->controllers) {
     /* Not while pointing at the VR UI or while a gesture (grab, hand tool) runs. */
@@ -1396,7 +1420,13 @@ void wm_xr_direct_update(bContext *C, wmXrSessionState *state)
     XrHoverResult result;
     /* The handles would be in the way of the other tools, e.g. when extruding a face again. */
     const bool with_handles = wm_xr_direct_hand_is_empty(state, controller.subaction_path);
-    wm_xr_direct_hover_find(C, state, controller, tool, with_handles, !is_gesture, result);
+    wm_xr_direct_hover_find(C,
+                            state,
+                            controller,
+                            tool,
+                            with_handles,
+                            is_live ? XR_LOOKUP_LIVE : XR_LOOKUP_HOVER,
+                            result);
     controller.hover = result.hover;
     wm_xr_direct_hover_haptic(C, state, controller, result);
   }
@@ -1578,10 +1608,22 @@ static void wm_xr_hand_tool_chisel_apply(bContext *C,
   data->slide.apply(C, clamp_f(factor, 0.01f, 0.99f));
 }
 
-/** Plane: bevel the selected edges, the distance moved is the width. */
-static void wm_xr_hand_tool_plane_apply(bContext *C, XrHandToolData *data, const float precision)
+/** Plane and stamp: distance moved (world space), starting at zero after the threshold. */
+static float wm_xr_hand_tool_distance(const XrHandToolData *data,
+                                      const float precision,
+                                      const float scale)
 {
-  const float amount = math::distance(data->tip, data->tip_start) * precision;
+  const float distance = math::distance(data->tip, data->tip_start);
+  return max_ff(distance - direct_pull_threshold * scale, 0.0f) * precision;
+}
+
+/** Plane: bevel the selected edges, the distance moved is the width. */
+static void wm_xr_hand_tool_plane_apply(bContext *C,
+                                        XrHandToolData *data,
+                                        const float precision,
+                                        const float scale)
+{
+  const float amount = wm_xr_hand_tool_distance(data, precision, scale);
   const float offset = amount / wm_xr_hand_tool_object_scale(data->obedit);
   if (offset < 1e-6f) {
     data->live.restore(C);
@@ -1597,9 +1639,12 @@ static void wm_xr_hand_tool_plane_apply(bContext *C, XrHandToolData *data, const
 }
 
 /** Stamp: inset the selected faces, the distance moved is the thickness. */
-static void wm_xr_hand_tool_stamp_apply(bContext *C, XrHandToolData *data, const float precision)
+static void wm_xr_hand_tool_stamp_apply(bContext *C,
+                                        XrHandToolData *data,
+                                        const float precision,
+                                        const float scale)
 {
-  const float amount = math::distance(data->tip, data->tip_start) * precision;
+  const float amount = wm_xr_hand_tool_distance(data, precision, scale);
   const float thickness = min_ff(amount / wm_xr_hand_tool_object_scale(data->obedit),
                                  data->thickness_max);
   if (thickness < 1e-6f) {
@@ -1676,7 +1721,7 @@ static void wm_xr_hand_tool_pull_apply(bContext *C,
 /** Show the latest input on the mesh. */
 static void wm_xr_hand_tool_apply(bContext *C, wmXrSessionState *state, XrHandToolData *data)
 {
-  const int modifier = state->ui_panel.modifier_once | state->ui_panel.modifier_locked;
+  const int modifier = wm_xr_ui_panel_modifier_for_hands(state->ui_panel);
   const float precision = (modifier & KM_SHIFT) ? 0.2f : 1.0f;
   const bool snap = (state->tools.snap &&
                      (state->tools.snap_mode & (SCE_SNAP_TO_INCREMENT | SCE_SNAP_TO_GRID)) != 0) !=
@@ -1693,10 +1738,10 @@ static void wm_xr_hand_tool_apply(bContext *C, wmXrSessionState *state, XrHandTo
       wm_xr_hand_tool_pull_apply(C, state, data, precision, scale);
       break;
     case XR_HAND_TOOL_PLANE:
-      wm_xr_hand_tool_plane_apply(C, data, precision);
+      wm_xr_hand_tool_plane_apply(C, data, precision, scale);
       break;
     case XR_HAND_TOOL_STAMP:
-      wm_xr_hand_tool_stamp_apply(C, data, precision);
+      wm_xr_hand_tool_stamp_apply(C, data, precision, scale);
       break;
     case XR_HAND_TOOL_HAND:
     case XR_HAND_TOOL_BRUSH:
@@ -1743,8 +1788,8 @@ static wmOperatorStatus wm_xr_hand_tool_invoke(bContext *C, wmOperator *op, cons
   }
 
   const int tool = wm_xr_direct_hand_tool_get(state, actiondata->user_path);
-  const bool toggle = ((state->ui_panel.modifier_once | state->ui_panel.modifier_locked) &
-                       KM_SHIFT) != 0;
+  const bool toggle = (wm_xr_ui_panel_modifier_for_hands(state->ui_panel) & KM_SHIFT) != 0;
+  state->ui_panel.context_hold_used = true;
 
   XrHandToolData *data = MEM_new<XrHandToolData>(__func__);
   data->tool = tool;
@@ -1755,7 +1800,7 @@ static wmOperatorStatus wm_xr_hand_tool_invoke(bContext *C, wmOperator *op, cons
   op->customdata = data;
 
   XrHoverResult result;
-  wm_xr_direct_hover_find(C, state, *controller, tool, false, true, result);
+  wm_xr_direct_hover_find(C, state, *controller, tool, false, XR_LOOKUP_EXACT, result);
   Object *obedit = wm_xr_direct_edit_mesh_get(C);
   if (obedit && result.ob) {
     /* Of several objects in edit mode the one that is used. */
@@ -2028,7 +2073,7 @@ static wmOperatorStatus wm_xr_hand_tool_modal(bContext *C, wmOperator *op, const
   if (data->tip != tip_prev) {
     data->is_dirty = true;
   }
-  const int modifier = state->ui_panel.modifier_once | state->ui_panel.modifier_locked;
+  const int modifier = wm_xr_ui_panel_modifier_for_hands(state->ui_panel);
   /* Stick: size or count. */
   switch (eXrHandTool(data->tool)) {
     case XR_HAND_TOOL_HAND:

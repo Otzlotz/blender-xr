@@ -2132,6 +2132,11 @@ void push_end(Object &ob)
   push_end_ex(ob, false);
 }
 
+void push_cancel()
+{
+  BKE_undosys_step_init_cancel(ED_undo_stack_get(), BKE_UNDOSYS_TYPE_SCULPT);
+}
+
 /* -------------------------------------------------------------------- */
 /** \name Implements ED Undo System
  * \{ */

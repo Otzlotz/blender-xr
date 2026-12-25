@@ -231,7 +231,8 @@ void GreasePencilPaintStroke::done(bool /*is_cancel*/, bool /*stroke_started*/)
 {
   GreasePencilStrokeOperation *operation = static_cast<GreasePencilStrokeOperation *>(
       mode_data_.get());
-  if (operation != nullptr) {
+  /* The operations use the active object. */
+  if (operation != nullptr && this->is_context_unchanged()) {
     operation->on_stroke_done(*this->evil_C);
   }
 }
