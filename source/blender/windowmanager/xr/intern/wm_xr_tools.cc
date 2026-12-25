@@ -3176,6 +3176,9 @@ static void wm_xr_tools_command_exec(bContext *C,
   if (xr_state && wm_xr_menu_command_exec(C, op, xr_state, command)) {
     return;
   }
+  if (xr_state && wm_xr_motion_command_exec(C, op, xr_state, command)) {
+    return;
+  }
 
   switch (command) {
     case XR_UI_COMMAND_UNDO:

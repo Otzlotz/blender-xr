@@ -29,10 +29,14 @@
 
 #include "BKE_context.hh"
 #include "BKE_layer.hh"
+#include "BKE_lib_id.hh"
+#include "BKE_report.hh"
 
 #include "DEG_depsgraph.hh"
 
 #include "DNA_action_types.h"
+#include "DNA_armature_types.h"
+#include "DNA_curve_types.h"
 #include "DNA_grease_pencil_types.h"
 #include "DNA_object_types.h"
 #include "DNA_scene_types.h"
@@ -70,6 +74,8 @@ static constexpr float motion_draw_pressure_max = 0.85f;
 static constexpr float motion_scrub_frame = 0.005f;
 /** Pose: movement from 0 to 100 %. */
 static constexpr float motion_slide_range = 0.3f;
+/** Radius of a curve after turning its thickness on. */
+static constexpr float motion_curve_radius = 0.01f;
 /** Shift (B/Y held): the hand has to move farther for the same change. */
 static constexpr float motion_precision = 0.2f;
 
@@ -557,6 +563,117 @@ Span<float3> wm_xr_motion_stroke(const wmXrSessionState *state, const int hand)
 {
   const wmXrMotion *motion = state->tools.motions[hand];
   return motion ? motion->stroke.as_span() : Span<float3>();
+}
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Menu Commands
+ * \{ */
+
+/** Turn the bevel on or off, without it a drawn curve is only a line. */
+static void wm_xr_motion_curve_thickness_toggle(bContext *C,
+                                                wmOperator *op,
+                                                const wmXrSessionState *state)
+{
+  Object *ob = CTX_data_active_object(C);
+  if (!ob || ob->type != OB_CURVES_LEGACY ||
+      !BKE_id_is_editable(CTX_data_main(C), static_cast<const ID *>(ob->data)))
+  {
+    BKE_report(op->reports, RPT_WARNING, "Select a curve object");
+    return;
+  }
+  Curve *cu = id_cast<Curve *>(ob->data);
+  if (cu->bevel_radius > 0.0f) {
+    cu->bevel_radius = 0.0f;
+  }
+  else {
+    const float object_scale = max_ff(mat4_to_scale(ob->object_to_world().ptr()), 1e-6f);
+    cu->bevel_radius = motion_curve_radius * wm_xr_direct_scale(CTX_wm_manager(C), state) /
+                       object_scale;
+    if (cu->flag & CU_3D) {
+      /* All around, not only a half pipe. */
+      cu->flag &= ~(CU_FRONT | CU_BACK);
+    }
+  }
+  DEG_id_tag_update(&cu->id, ID_RECALC_GEOMETRY);
+  WM_event_add_notifier(C, NC_GEOM | ND_DATA, cu);
+  ED_undo_push(C, "Curve Thickness");
+}
+
+static void wm_xr_motion_armature_mirror_toggle(bContext *C)
+{
+  Object *ob = CTX_data_active_object(C);
+  if (!ob || ob->type != OB_ARMATURE) {
+    return;
+  }
+  if (ob->mode == OB_MODE_POSE && ob->pose) {
+    ob->pose->flag ^= POSE_MIRROR_EDIT;
+  }
+  else {
+    id_cast<bArmature *>(ob->data)->flag ^= ARM_MIRROR_EDIT;
+  }
+  WM_event_add_notifier(C, NC_GEOM | ND_DATA, ob->data);
+}
+
+/** Motion paths of the selected bones or objects. */
+static void wm_xr_motion_path_command(bContext *C, wmOperator *op, const int command)
+{
+  const bool is_pose = CTX_data_mode_enum(C) == CTX_MODE_POSE;
+  if (command == XR_UI_COMMAND_MOTION_PATH_CALCULATE) {
+    if (!wm_xr_model_operator_call(
+            C, is_pose ? "POSE_OT_paths_calculate" : "OBJECT_OT_paths_calculate", nullptr))
+    {
+      BKE_report(op->reports, RPT_WARNING, "Select something to calculate the motion path of");
+    }
+    return;
+  }
+  if (command == XR_UI_COMMAND_MOTION_PATH_UPDATE) {
+    wm_xr_model_operator_call(
+        C, is_pose ? "POSE_OT_paths_update" : "OBJECT_OT_paths_update", nullptr);
+    return;
+  }
+  wm_xr_model_operator_call(
+      C, is_pose ? "POSE_OT_paths_clear" : "OBJECT_OT_paths_clear", [](PointerRNA &ptr) {
+        RNA_boolean_set(&ptr, "only_selected", false);
+      });
+}
+
+bool wm_xr_motion_command_exec(bContext *C,
+                               wmOperator *op,
+                               wmXrSessionState *state,
+                               const int command)
+{
+  switch (command) {
+    case XR_UI_COMMAND_CURVE_THICKNESS:
+      wm_xr_motion_curve_thickness_toggle(C, op, state);
+      return true;
+    case XR_UI_COMMAND_TRANSFORM_SIZE:
+      state->tools.transform_size = !state->tools.transform_size;
+      return true;
+    case XR_UI_COMMAND_ARMATURE_MIRROR_X:
+      wm_xr_motion_armature_mirror_toggle(C);
+      return true;
+    case XR_UI_COMMAND_POSE_PASTE_FLIPPED:
+      wm_xr_model_operator_call(
+          C, "POSE_OT_paste", [](PointerRNA &ptr) { RNA_boolean_set(&ptr, "flipped", true); });
+      return true;
+    case XR_UI_COMMAND_MOTION_PATH_CALCULATE:
+    case XR_UI_COMMAND_MOTION_PATH_UPDATE:
+    case XR_UI_COMMAND_MOTION_PATH_CLEAR:
+      wm_xr_motion_path_command(C, op, command);
+      return true;
+    default:
+      return false;
+  }
+}
+
+bool wm_xr_motion_command_keeps_menu(const int command)
+{
+  return ELEM(command,
+              XR_UI_COMMAND_CURVE_THICKNESS,
+              XR_UI_COMMAND_TRANSFORM_SIZE,
+              XR_UI_COMMAND_ARMATURE_MIRROR_X);
 }
 
 /** \} */

@@ -270,6 +270,13 @@ enum eXrMenuOperators {
   XR_MENU_OPERATORS_SELECT,
   /** Selected objects. */
   XR_MENU_OPERATORS_OBJECT,
+  /** Selected points of a curve object and of hair curves. */
+  XR_MENU_OPERATORS_CURVE,
+  XR_MENU_OPERATORS_CURVES,
+  /** Selected bones in edit mode. */
+  XR_MENU_OPERATORS_ARMATURE,
+  /** Selected bones in pose mode. */
+  XR_MENU_OPERATORS_POSE,
 };
 
 /**
@@ -298,6 +305,12 @@ struct wmXrMenuState {
   int proportional;
   int proportional_connected;
   int mesh_mirror_x;
+  /** Of the armature, in the current mode. */
+  int armature_mirror_x;
+  /** The curve object has a bevel. */
+  int curve_thickness;
+  /** Copy of #wmXrToolsState::transform_size. */
+  int transform_size;
   /** #eDrawType of the VR view. */
   int shading;
   int xray;
@@ -517,6 +530,25 @@ enum eXrUiCommand {
   XR_UI_COMMAND_EDITOR_FIRST = 3000,
   /** Run an operator of the menus: the #wm_xr_menu_operator_get() index is added to this. */
   XR_UI_COMMAND_OPERATOR_FIRST = 4000,
+
+  /**
+   * Commands from here on have fixed numbers that are also the ids of their buttons, unlike the
+   * ones above they are not limited by the ids of the menus.
+   */
+  XR_UI_COMMAND_DIRECT_FIRST = 5000,
+
+  /* Curves, bones, poses and motion paths (7000-7499), see `wm_xr_motion.cc`. */
+  /** Turn the bevel of the curve object on or off. */
+  XR_UI_COMMAND_CURVE_THICKNESS = 7000,
+  /** Toggle #wmXrToolsState::transform_size. */
+  XR_UI_COMMAND_TRANSFORM_SIZE,
+  /** Toggle the X-axis mirror of the armature, in edit and pose mode. */
+  XR_UI_COMMAND_ARMATURE_MIRROR_X,
+  XR_UI_COMMAND_POSE_PASTE_FLIPPED,
+  XR_UI_COMMAND_MOTION_PATH_CALCULATE,
+  XR_UI_COMMAND_MOTION_PATH_UPDATE,
+  XR_UI_COMMAND_MOTION_PATH_CLEAR,
+
   /**
    * Change the snap settings of the scene: the snap element (#eSnapMode) is added to this,
    * #SCE_SNAP_TO_NONE turns snapping off.
@@ -1751,6 +1783,11 @@ void wm_xr_motion_free(bContext *C, wmXrSessionState *state, wmXrMotion *motion)
 
 /** Value to show above the hand, null if there is none. */
 const char *wm_xr_motion_label(const wmXrSessionState *state, int hand);
+/** Run a command (#eXrUiCommand) for these tools. \return False if it is not one of them. */
+bool wm_xr_motion_command_exec(bContext *C, wmOperator *op, wmXrSessionState *state, int command);
+/** The radial menu stays open for the next change after this command. */
+bool wm_xr_motion_command_keeps_menu(int command);
+
 /** The line drawn so far (world space). */
 Span<float3> wm_xr_motion_stroke(const wmXrSessionState *state, int hand);
 

@@ -37,6 +37,9 @@
 #include "DEG_depsgraph.hh"
 #include "DEG_depsgraph_build.hh"
 
+#include "DNA_action_types.h"
+#include "DNA_armature_types.h"
+#include "DNA_curve_types.h"
 #include "DNA_material_types.h"
 #include "DNA_mesh_types.h"
 #include "DNA_modifier_types.h"
@@ -106,6 +109,33 @@ static const XrMenuOperator menu_operators[] = {
     {XR_MENU_OPERATORS_OBJECT, "Join", "OBJECT_OT_join"},
     {XR_MENU_OPERATORS_OBJECT, "Apply Scale", "OBJECT_OT_transform_apply"},
     {XR_MENU_OPERATORS_OBJECT, "Center Origin", "OBJECT_OT_origin_set", "type", "ORIGIN_GEOMETRY"},
+
+    {XR_MENU_OPERATORS_CURVE, "Auto", "CURVE_OT_handle_type_set", "type", "AUTOMATIC"},
+    {XR_MENU_OPERATORS_CURVE, "Vector", "CURVE_OT_handle_type_set", "type", "VECTOR"},
+    {XR_MENU_OPERATORS_CURVE, "Aligned", "CURVE_OT_handle_type_set", "type", "ALIGNED"},
+    {XR_MENU_OPERATORS_CURVE, "Free", "CURVE_OT_handle_type_set", "type", "FREE_ALIGN"},
+    {XR_MENU_OPERATORS_CURVE, "Close Curve", "CURVE_OT_cyclic_toggle"},
+    {XR_MENU_OPERATORS_CURVE, "Reverse", "CURVE_OT_switch_direction"},
+
+    {XR_MENU_OPERATORS_CURVES, "Auto", "CURVES_OT_handle_type_set", "type", "AUTO"},
+    {XR_MENU_OPERATORS_CURVES, "Vector", "CURVES_OT_handle_type_set", "type", "VECTOR"},
+    {XR_MENU_OPERATORS_CURVES, "Aligned", "CURVES_OT_handle_type_set", "type", "ALIGN"},
+    {XR_MENU_OPERATORS_CURVES, "Free", "CURVES_OT_handle_type_set", "type", "FREE_ALIGN"},
+    {XR_MENU_OPERATORS_CURVES, "Close Curve", "CURVES_OT_cyclic_toggle"},
+    {XR_MENU_OPERATORS_CURVES, "Reverse", "CURVES_OT_switch_direction"},
+
+    {XR_MENU_OPERATORS_ARMATURE, "Parent", "ARMATURE_OT_parent_set", "type", "OFFSET"},
+    {XR_MENU_OPERATORS_ARMATURE, "Connect", "ARMATURE_OT_parent_set", "type", "CONNECTED"},
+    {XR_MENU_OPERATORS_ARMATURE, "Clear Parent", "ARMATURE_OT_parent_clear", "type", "CLEAR"},
+    {XR_MENU_OPERATORS_ARMATURE, "Symmetrize", "ARMATURE_OT_symmetrize"},
+    {XR_MENU_OPERATORS_ARMATURE,
+     "Recalc Roll",
+     "ARMATURE_OT_calculate_roll",
+     "type",
+     "GLOBAL_POS_Z"},
+
+    {XR_MENU_OPERATORS_POSE, "Copy Pose", "POSE_OT_copy"},
+    {XR_MENU_OPERATORS_POSE, "Paste Pose", "POSE_OT_paste"},
 };
 
 int wm_xr_menu_operator_get(const eXrMenuOperators type, const int index, const char **r_label)
@@ -197,7 +227,17 @@ void wm_xr_menu_state_update(const bContext *C, wmXrSessionState *state)
         menu.is_smooth = wm_xr_menu_mesh_is_smooth(mesh);
       }
     }
+    if (ob->type == OB_ARMATURE) {
+      menu.armature_mirror_x = (ob->mode == OB_MODE_POSE && ob->pose) ?
+                                   (ob->pose->flag & POSE_MIRROR_EDIT) != 0 :
+                                   (id_cast<const bArmature *>(ob->data)->flag &
+                                    ARM_MIRROR_EDIT) != 0;
+    }
+    if (ob->type == OB_CURVES_LEGACY) {
+      menu.curve_thickness = id_cast<const Curve *>(ob->data)->bevel_radius > 0.0f;
+    }
   }
+  menu.transform_size = state->tools.transform_size;
   if (scene) {
     const ToolSettings &ts = *scene->toolsettings;
     menu.select_mode = ts.selectmode;

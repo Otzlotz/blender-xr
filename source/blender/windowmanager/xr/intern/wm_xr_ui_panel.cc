@@ -1491,6 +1491,7 @@ enum eXrUiRadialMenu {
   XR_UI_RADIAL_MENU_TRANSFORM,
   /** How the scene is drawn in VR. */
   XR_UI_RADIAL_MENU_VIEW,
+  XR_UI_RADIAL_MENU_MOTION_PATH = 60,
 };
 
 /** Button IDs of the radial and wrist menus that are not an #eXrUiCommand. */
@@ -1531,6 +1532,14 @@ enum eXrUiMenuItem {
   XR_UI_MENU_ITEM_SUBMENU_VIEW,
   /** Hints at the controllers. */
   XR_UI_MENU_ITEM_BUTTON_HINTS,
+  /** Motion paths, and the tools of #eXrMotionTool. */
+  XR_UI_MENU_ITEM_SUBMENU_MOTION_PATH = 170,
+  XR_UI_MENU_ITEM_MOTION_DRAW,
+  XR_UI_MENU_ITEM_MOTION_SCRUB,
+  XR_UI_MENU_ITEM_MOTION_BREAKDOWN,
+  XR_UI_MENU_ITEM_MOTION_PUSH,
+  XR_UI_MENU_ITEM_MOTION_RELAX,
+  XR_UI_MENU_ITEM_MOTION_BLEND_NEIGHBOR,
   /** Hand tool (#eXrHandTool) for the other hand: the tool is added to this. */
   XR_UI_MENU_ITEM_HAND_TOOL = 180,
   /** Constraint axes: the bit mask is added to this. */
@@ -1658,6 +1667,10 @@ enum eXrUiModifyPage {
   XR_UI_MODIFY_PAGE_OBJECT,
   /** Only the shortcuts, for objects without modifiers. */
   XR_UI_MODIFY_PAGE_KEYS,
+  /** Points of curves, bones in edit mode and in pose mode. */
+  XR_UI_MODIFY_PAGE_CURVE,
+  XR_UI_MODIFY_PAGE_ARMATURE,
+  XR_UI_MODIFY_PAGE_POSE,
 };
 
 /** The pages for the active object and its mode. */
@@ -1666,6 +1679,15 @@ static Vector<eXrUiModifyPage, 3> wm_xr_ui_radial_modify_pages(const wmXrToolsSt
   Vector<eXrUiModifyPage, 3> pages;
   if (tools.ctx_mode == CTX_MODE_EDIT_MESH) {
     pages.append(XR_UI_MODIFY_PAGE_MESH);
+  }
+  if (ELEM(tools.ctx_mode, CTX_MODE_EDIT_CURVE, CTX_MODE_EDIT_CURVES)) {
+    pages.append(XR_UI_MODIFY_PAGE_CURVE);
+  }
+  if (tools.ctx_mode == CTX_MODE_EDIT_ARMATURE) {
+    pages.append(XR_UI_MODIFY_PAGE_ARMATURE);
+  }
+  if (tools.ctx_mode == CTX_MODE_POSE) {
+    pages.append(XR_UI_MODIFY_PAGE_POSE);
   }
   if (tools.menu.has_modifiers || tools.menu.has_materials) {
     pages.append(XR_UI_MODIFY_PAGE_MODIFIERS);
@@ -1677,6 +1699,22 @@ static Vector<eXrUiModifyPage, 3> wm_xr_ui_radial_modify_pages(const wmXrToolsSt
     pages.append(XR_UI_MODIFY_PAGE_KEYS);
   }
   return pages;
+}
+
+/** Name of the "Modify" menu, its place in the main menu is the same in every mode. */
+static const char *wm_xr_ui_radial_modify_name(const wmXrToolsState &tools)
+{
+  switch (tools.ctx_mode) {
+    case CTX_MODE_EDIT_CURVE:
+    case CTX_MODE_EDIT_CURVES:
+      return "Curve";
+    case CTX_MODE_EDIT_ARMATURE:
+      return "Armature";
+    case CTX_MODE_POSE:
+      return "Pose";
+    default:
+      return "Modify";
+  }
 }
 
 static int wm_xr_ui_radial_brushes_pages(const wmXrSessionState *state)
@@ -1799,16 +1837,26 @@ static void wm_xr_ui_radial_build(wmXrSessionState *state)
   };
   const wmXrMenuState &menu = tools.menu;
   ui.radial_menu_state = menu;
+  /* The tools of #eXrMotionTool are next to the operators for the same things. */
+  auto add_motion = [&](const eXrUiMenuItem item) {
+    const int tool = XR_MOTION_TOOL_FIRST + (item - XR_UI_MENU_ITEM_MOTION_DRAW);
+    add(item,
+        wm_xr_motion_tool_label(tool),
+        !wm_xr_ui_blender_tool_in_use(tools) &&
+            tools.hand_tool[wm_xr_ui_radial_tools_hand(ui)] == tool);
+  };
 
   switch (eXrUiRadialMenu(ui.radial_menu)) {
-    case XR_UI_RADIAL_MENU_ROOT:
+    case XR_UI_RADIAL_MENU_ROOT: {
       /* The items stay at the same place in every mode, to find them without looking. */
       STRNCPY(radial.title, "VR Tools");
       ui.radial_tools_own_hand = true;
       add(XR_UI_COMMAND_MODE_TOGGLE,
           (tools.ctx_mode == CTX_MODE_OBJECT) ? "Edit Mode" : "Object Mode");
       add(XR_UI_MENU_ITEM_SUBMENU_ADD, "Add...");
-      add(XR_UI_MENU_ITEM_SUBMENU_MODIFY, "Modify...");
+      char modify_label[32];
+      SNPRINTF(modify_label, "%s...", wm_xr_ui_radial_modify_name(tools));
+      add(XR_UI_MENU_ITEM_SUBMENU_MODIFY, modify_label);
       add(XR_UI_MENU_ITEM_SUBMENU_TRANSFORM,
           "Transform...",
           tools.constraint_axes != 0 || tools.snap || menu.proportional);
@@ -1832,14 +1880,19 @@ static void wm_xr_ui_radial_build(wmXrSessionState *state)
         add(XR_UI_MENU_ITEM_SUBMENU_ANIMATION, "Animation...", state->animation.is_playing);
       }
       break;
+    }
     case XR_UI_RADIAL_MENU_MODIFY: {
       const Vector<eXrUiModifyPage, 3> pages = wm_xr_ui_radial_modify_pages(tools);
       const int page = ui.radial_page % int(pages.size());
       if (pages.size() > 1) {
-        SNPRINTF(radial.title, "Modify %d/%d", page + 1, int(pages.size()));
+        SNPRINTF(radial.title,
+                 "%s %d/%d",
+                 wm_xr_ui_radial_modify_name(tools),
+                 page + 1,
+                 int(pages.size()));
       }
       else {
-        STRNCPY(radial.title, "Modify");
+        STRNCPY(radial.title, wm_xr_ui_radial_modify_name(tools));
       }
       switch (pages[page]) {
         case XR_UI_MODIFY_PAGE_MESH:
@@ -1868,6 +1921,27 @@ static void wm_xr_ui_radial_build(wmXrSessionState *state)
         case XR_UI_MODIFY_PAGE_OBJECT:
           add_operators(XR_MENU_OPERATORS_OBJECT);
           break;
+        case XR_UI_MODIFY_PAGE_CURVE:
+          add_motion(XR_UI_MENU_ITEM_MOTION_DRAW);
+          if (tools.ctx_mode == CTX_MODE_EDIT_CURVE) {
+            add(XR_UI_COMMAND_CURVE_THICKNESS, "Thickness", menu.curve_thickness);
+            add_operators(XR_MENU_OPERATORS_CURVE);
+          }
+          else {
+            add_operators(XR_MENU_OPERATORS_CURVES);
+          }
+          break;
+        case XR_UI_MODIFY_PAGE_ARMATURE:
+          add_operators(XR_MENU_OPERATORS_ARMATURE);
+          break;
+        case XR_UI_MODIFY_PAGE_POSE:
+          add_motion(XR_UI_MENU_ITEM_MOTION_BREAKDOWN);
+          add_motion(XR_UI_MENU_ITEM_MOTION_PUSH);
+          add_motion(XR_UI_MENU_ITEM_MOTION_RELAX);
+          add_motion(XR_UI_MENU_ITEM_MOTION_BLEND_NEIGHBOR);
+          add_operators(XR_MENU_OPERATORS_POSE);
+          add(XR_UI_COMMAND_POSE_PASTE_FLIPPED, "Paste Flipped");
+          break;
         case XR_UI_MODIFY_PAGE_KEYS:
           break;
       }
@@ -1893,6 +1967,19 @@ static void wm_xr_ui_radial_build(wmXrSessionState *state)
       }
       if (tools.ctx_mode == CTX_MODE_EDIT_MESH) {
         add(XR_UI_COMMAND_MESH_MIRROR_X, "Mirror X", menu.mesh_mirror_x);
+      }
+      if (ELEM(tools.ctx_mode, CTX_MODE_EDIT_ARMATURE, CTX_MODE_POSE)) {
+        add(XR_UI_COMMAND_ARMATURE_MIRROR_X, "Mirror X", menu.armature_mirror_x);
+      }
+      if (ELEM(tools.ctx_mode,
+               CTX_MODE_EDIT_CURVE,
+               CTX_MODE_EDIT_CURVES,
+               CTX_MODE_EDIT_GREASE_PENCIL,
+               CTX_MODE_EDIT_ARMATURE))
+      {
+        add(XR_UI_COMMAND_TRANSFORM_SIZE,
+            (tools.ctx_mode == CTX_MODE_EDIT_ARMATURE) ? "Scale Bone Size" : "Scale Radius",
+            menu.transform_size);
       }
       add(XR_UI_MENU_ITEM_BACK, "Back");
       break;
@@ -1945,8 +2032,17 @@ static void wm_xr_ui_radial_build(wmXrSessionState *state)
       add(XR_UI_MENU_ITEM_BACK, "Back");
       add(XR_UI_COMMAND_ANIM_START, "To Start");
       add(XR_UI_COMMAND_ANIM_KEY_PREV, "Prev Key");
+      add_motion(XR_UI_MENU_ITEM_MOTION_SCRUB);
+      add(XR_UI_MENU_ITEM_SUBMENU_MOTION_PATH, "Motion Path...");
       break;
     }
+    case XR_UI_RADIAL_MENU_MOTION_PATH:
+      STRNCPY(radial.title, "Motion Path");
+      add(XR_UI_COMMAND_MOTION_PATH_CALCULATE, "Calculate");
+      add(XR_UI_COMMAND_MOTION_PATH_UPDATE, "Update");
+      add(XR_UI_COMMAND_MOTION_PATH_CLEAR, "Clear");
+      add(XR_UI_MENU_ITEM_BACK, "Back");
+      break;
     case XR_UI_RADIAL_MENU_CAMERA: {
       const wmXrAnimationState &animation = state->animation;
       STRNCPY(radial.title, "Camera");
@@ -2194,6 +2290,16 @@ static bool wm_xr_ui_menu_item_exec(wmXrSessionState *state,
     }
     return wm_xr_animation_command_keeps_menu(id) || wm_xr_menu_command_keeps_menu(id);
   }
+  if (id >= XR_UI_COMMAND_DIRECT_FIRST) {
+    float location[3];
+    if (location_base) {
+      float nav_mat[4][4];
+      wm_xr_pose_scale_to_mat(&state->nav_pose, state->viewer_scale, nav_mat);
+      mul_v3_m4v3(location, nav_mat, location_base);
+    }
+    wm_xr_tools_command_add(state, id, location_base ? location : nullptr);
+    return wm_xr_motion_command_keeps_menu(id);
+  }
   if (id >= XR_UI_MENU_ITEM_OPERATOR) {
     const int command = XR_UI_COMMAND_OPERATOR_FIRST + (id - XR_UI_MENU_ITEM_OPERATOR);
     wm_xr_tools_command_add(state, command, nullptr);
@@ -2267,13 +2373,14 @@ static bool wm_xr_ui_menu_item_exec(wmXrSessionState *state,
     case XR_UI_MENU_ITEM_BACK:
       ui.radial_menu = (ui.radial_menu == XR_UI_RADIAL_MENU_MODES) ?
                            wm_xr_ui_radial_menu_tools_get(state) :
-                       (ui.radial_menu == XR_UI_RADIAL_MENU_CAMERA) ?
+                       ELEM(ui.radial_menu,
+                            XR_UI_RADIAL_MENU_CAMERA,
+                            XR_UI_RADIAL_MENU_MOTION_PATH) ?
                            XR_UI_RADIAL_MENU_ANIMATION :
                        ELEM(ui.radial_menu, XR_UI_RADIAL_MENU_CONSTRAINT, XR_UI_RADIAL_MENU_SNAP) ?
                            XR_UI_RADIAL_MENU_TRANSFORM :
-                       (ui.radial_menu == XR_UI_RADIAL_MENU_KEYS) ?
-                           XR_UI_RADIAL_MENU_MODIFY :
-                           XR_UI_RADIAL_MENU_ROOT;
+                       (ui.radial_menu == XR_UI_RADIAL_MENU_KEYS) ? XR_UI_RADIAL_MENU_MODIFY :
+                                                                    XR_UI_RADIAL_MENU_ROOT;
       ui.radial_page = 0;
       return true;
     case XR_UI_MENU_ITEM_MORE:
@@ -2390,6 +2497,22 @@ static bool wm_xr_ui_menu_item_exec(wmXrSessionState *state,
     case XR_UI_MENU_ITEM_SUBMENU_SNAP:
       ui.radial_menu = XR_UI_RADIAL_MENU_SNAP;
       return true;
+    case XR_UI_MENU_ITEM_SUBMENU_MOTION_PATH:
+      ui.radial_menu = XR_UI_RADIAL_MENU_MOTION_PATH;
+      return true;
+    case XR_UI_MENU_ITEM_MOTION_DRAW:
+    case XR_UI_MENU_ITEM_MOTION_SCRUB:
+    case XR_UI_MENU_ITEM_MOTION_BREAKDOWN:
+    case XR_UI_MENU_ITEM_MOTION_PUSH:
+    case XR_UI_MENU_ITEM_MOTION_RELAX:
+    case XR_UI_MENU_ITEM_MOTION_BLEND_NEIGHBOR: {
+      const int tool = XR_MOTION_TOOL_FIRST + (id - XR_UI_MENU_ITEM_MOTION_DRAW);
+      int &hand_tool = tools.hand_tool[wm_xr_ui_radial_tools_hand(ui)];
+      /* Choosing it again puts it away. */
+      hand_tool = (hand_tool == tool && !tools.use_blender_tool) ? int(XR_HAND_TOOL_HAND) : tool;
+      tools.use_blender_tool = false;
+      return false;
+    }
     case XR_UI_MENU_ITEM_CONSTRAINT_SPACE:
       tools.constraint_local = !tools.constraint_local;
       return true;
