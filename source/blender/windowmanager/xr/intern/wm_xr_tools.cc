@@ -3217,8 +3217,7 @@ static void wm_xr_tools_add_object(bContext *C,
   });
 }
 
-/** Call \a fn with the 3D viewport of the VR Tool View as context (if it is open). */
-static void wm_xr_tools_tool_window_call(bContext *C, FunctionRef<void()> fn)
+void wm_xr_tools_tool_window_call(bContext *C, FunctionRef<void()> fn)
 {
   wmXrSessionState *state = wm_xr_tools_state_get(C);
   wmWindow *tool_win = state ? wm_xr_tool_window_get(CTX_wm_manager(C), state) : nullptr;
@@ -3353,6 +3352,9 @@ static void wm_xr_tools_command_exec(bContext *C,
   }
   wmXrSessionState *xr_state = wm_xr_tools_state_get(C);
   if (xr_state && wm_xr_menu_command_exec(C, op, xr_state, command)) {
+    return;
+  }
+  if (xr_state && wm_xr_object_command_exec(C, op, xr_state, command, location)) {
     return;
   }
 

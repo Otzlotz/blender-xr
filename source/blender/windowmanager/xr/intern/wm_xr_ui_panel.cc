@@ -1491,6 +1491,10 @@ enum eXrUiRadialMenu {
   XR_UI_RADIAL_MENU_TRANSFORM,
   /** How the scene is drawn in VR. */
   XR_UI_RADIAL_MENU_VIEW,
+  XR_UI_RADIAL_MENU_PIVOT = 30,
+  XR_UI_RADIAL_MENU_AFFECT,
+  XR_UI_RADIAL_MENU_CURSOR,
+  XR_UI_RADIAL_MENU_PHYSICS,
 };
 
 /** Button IDs of the radial and wrist menus that are not an #eXrUiCommand. */
@@ -1531,6 +1535,10 @@ enum eXrUiMenuItem {
   XR_UI_MENU_ITEM_SUBMENU_VIEW,
   /** Hints at the controllers. */
   XR_UI_MENU_ITEM_BUTTON_HINTS,
+  XR_UI_MENU_ITEM_SUBMENU_PIVOT = 140,
+  XR_UI_MENU_ITEM_SUBMENU_AFFECT,
+  XR_UI_MENU_ITEM_SUBMENU_CURSOR,
+  XR_UI_MENU_ITEM_SUBMENU_PHYSICS,
   /** Hand tool (#eXrHandTool) for the other hand: the tool is added to this. */
   XR_UI_MENU_ITEM_HAND_TOOL = 180,
   /** Constraint axes: the bit mask is added to this. */
@@ -1864,9 +1872,18 @@ static void wm_xr_ui_radial_build(wmXrSessionState *state)
           if (menu.has_materials) {
             add(XR_UI_COMMAND_MATERIAL_EDIT, "Material...");
           }
+          if (menu.use_cloth && tools.ctx_mode == CTX_MODE_EDIT_MESH) {
+            add(XR_UI_COMMAND_PHYSICS_PIN, "Pin Cloth");
+          }
           break;
         case XR_UI_MODIFY_PAGE_OBJECT:
           add_operators(XR_MENU_OPERATORS_OBJECT);
+          add(XR_UI_COMMAND_PARENT_SET, "Parent");
+          if (menu.is_armature) {
+            add(XR_UI_COMMAND_PARENT_SET_WEIGHTS, "Parent (Weights)");
+          }
+          add(XR_UI_COMMAND_PARENT_CLEAR, "Clear Parent");
+          add(XR_UI_MENU_ITEM_SUBMENU_PHYSICS, "Physics...");
           break;
         case XR_UI_MODIFY_PAGE_KEYS:
           break;
@@ -1894,6 +1911,13 @@ static void wm_xr_ui_radial_build(wmXrSessionState *state)
       if (tools.ctx_mode == CTX_MODE_EDIT_MESH) {
         add(XR_UI_COMMAND_MESH_MIRROR_X, "Mirror X", menu.mesh_mirror_x);
       }
+      if (tools.ctx_mode == CTX_MODE_OBJECT) {
+        add(XR_UI_MENU_ITEM_SUBMENU_AFFECT,
+            "Affect Only...",
+            menu.affect_origins || menu.affect_locations || menu.affect_parents);
+      }
+      add(XR_UI_MENU_ITEM_SUBMENU_PIVOT, "Pivot...", menu.pivot != V3D_AROUND_CENTER_MEDIAN);
+      add(XR_UI_MENU_ITEM_SUBMENU_CURSOR, "3D Cursor...", tools.show_cursor);
       add(XR_UI_MENU_ITEM_BACK, "Back");
       break;
     case XR_UI_RADIAL_MENU_VIEW:
@@ -2123,6 +2147,56 @@ static void wm_xr_ui_radial_build(wmXrSessionState *state)
       add(XR_UI_MENU_ITEM_SUBMENU_TOOLS, "Tools...");
       break;
     }
+    case XR_UI_RADIAL_MENU_PIVOT:
+      STRNCPY(radial.title, "Pivot");
+      add(XR_UI_COMMAND_PIVOT_MEDIAN, "Median", menu.pivot == V3D_AROUND_CENTER_MEDIAN);
+      add(XR_UI_COMMAND_PIVOT_BOUNDS, "Bounding Box", menu.pivot == V3D_AROUND_CENTER_BOUNDS);
+      add(XR_UI_COMMAND_PIVOT_CURSOR, "3D Cursor", menu.pivot == V3D_AROUND_CURSOR);
+      add(XR_UI_COMMAND_PIVOT_ACTIVE, "Active", menu.pivot == V3D_AROUND_ACTIVE);
+      add(XR_UI_COMMAND_PIVOT_INDIVIDUAL, "Individual", menu.pivot == V3D_AROUND_LOCAL_ORIGINS);
+      add(XR_UI_MENU_ITEM_BACK, "Back");
+      break;
+    case XR_UI_RADIAL_MENU_AFFECT:
+      STRNCPY(radial.title, "Affect Only");
+      add(XR_UI_COMMAND_AFFECT_ORIGINS, "Origins", menu.affect_origins);
+      add(XR_UI_COMMAND_AFFECT_LOCATIONS, "Locations", menu.affect_locations);
+      add(XR_UI_COMMAND_AFFECT_PARENTS, "Parents", menu.affect_parents);
+      add(XR_UI_MENU_ITEM_BACK, "Back");
+      break;
+    case XR_UI_RADIAL_MENU_CURSOR:
+      STRNCPY(radial.title, "3D Cursor");
+      add(XR_UI_COMMAND_CURSOR_SHOW, "Show", wm_xr_direct_cursor_is_shown(tools));
+      add(XR_UI_COMMAND_CURSOR_TO_HAND, "To Hand");
+      add(XR_UI_COMMAND_CURSOR_TO_SELECTION, "To Selection");
+      add(XR_UI_COMMAND_SELECTION_TO_CURSOR, "Selection Here");
+      add(XR_UI_MENU_ITEM_BACK, "Back");
+      break;
+    case XR_UI_RADIAL_MENU_PHYSICS:
+      STRNCPY(radial.title,
+              !menu.physics_outdated ? "Physics" :
+              menu.physics_baked     ? "Bake Outdated" :
+                                       "Physics Outdated");
+      if (ui.radial_page == 0) {
+        add(XR_UI_COMMAND_RIGID_BODY_ACTIVE, "Rigid Active", menu.rigid_body == 1);
+        add(XR_UI_COMMAND_RIGID_BODY_PASSIVE, "Rigid Passive", menu.rigid_body == 2);
+        if (menu.rigid_body != 0) {
+          add(XR_UI_COMMAND_RIGID_BODY_ANIMATED, "Animated", menu.rigid_body_animated);
+        }
+        add(XR_UI_COMMAND_PHYSICS_CLOTH, "Cloth", menu.use_cloth);
+        add(XR_UI_COMMAND_PHYSICS_COLLISION, "Collision", menu.use_collision);
+        add(XR_UI_COMMAND_PHYSICS_SOFT_BODY, "Soft Body", menu.use_soft_body);
+      }
+      else {
+        const bool is_playing = state->animation.is_playing;
+        add(XR_UI_COMMAND_ANIM_PLAY, is_playing ? "Pause" : "Play", is_playing);
+        add(XR_UI_COMMAND_ANIM_START, "To Start");
+        add(XR_UI_COMMAND_PHYSICS_BAKE, "Bake", menu.physics_baked);
+        add(XR_UI_COMMAND_PHYSICS_BAKE_DELETE, "Delete Bake");
+        add(XR_UI_COMMAND_PHYSICS_APPLY, "Apply Transform");
+      }
+      add(XR_UI_MENU_ITEM_MORE, "More...");
+      add(XR_UI_MENU_ITEM_BACK, "Back");
+      break;
   }
   wm_xr_ui_surface_radial_layout(radial);
 }
@@ -2179,7 +2253,9 @@ static bool wm_xr_ui_menu_item_exec(wmXrSessionState *state,
   wmXrUiPanelState &ui = state->ui_panel;
   wmXrToolsState &tools = state->tools;
 
-  if (id > XR_UI_COMMAND_NONE && id < XR_UI_MENU_ITEM_SUBMENU_ADD) {
+  if ((id > XR_UI_COMMAND_NONE && id < XR_UI_MENU_ITEM_SUBMENU_ADD) ||
+      id >= XR_UI_COMMAND_DIRECT_FIRST)
+  {
     float location[3];
     if (location_base) {
       float nav_mat[4][4];
@@ -2271,7 +2347,12 @@ static bool wm_xr_ui_menu_item_exec(wmXrSessionState *state,
                            XR_UI_RADIAL_MENU_ANIMATION :
                        ELEM(ui.radial_menu, XR_UI_RADIAL_MENU_CONSTRAINT, XR_UI_RADIAL_MENU_SNAP) ?
                            XR_UI_RADIAL_MENU_TRANSFORM :
-                       (ui.radial_menu == XR_UI_RADIAL_MENU_KEYS) ?
+                       ELEM(ui.radial_menu,
+                            XR_UI_RADIAL_MENU_PIVOT,
+                            XR_UI_RADIAL_MENU_AFFECT,
+                            XR_UI_RADIAL_MENU_CURSOR) ?
+                           XR_UI_RADIAL_MENU_TRANSFORM :
+                       ELEM(ui.radial_menu, XR_UI_RADIAL_MENU_KEYS, XR_UI_RADIAL_MENU_PHYSICS) ?
                            XR_UI_RADIAL_MENU_MODIFY :
                            XR_UI_RADIAL_MENU_ROOT;
       ui.radial_page = 0;
@@ -2350,6 +2431,19 @@ static bool wm_xr_ui_menu_item_exec(wmXrSessionState *state,
       return true;
     case XR_UI_MENU_ITEM_SUBMENU_VIEW:
       ui.radial_menu = XR_UI_RADIAL_MENU_VIEW;
+      return true;
+    case XR_UI_MENU_ITEM_SUBMENU_PIVOT:
+      ui.radial_menu = XR_UI_RADIAL_MENU_PIVOT;
+      return true;
+    case XR_UI_MENU_ITEM_SUBMENU_AFFECT:
+      ui.radial_menu = XR_UI_RADIAL_MENU_AFFECT;
+      return true;
+    case XR_UI_MENU_ITEM_SUBMENU_CURSOR:
+      ui.radial_menu = XR_UI_RADIAL_MENU_CURSOR;
+      return true;
+    case XR_UI_MENU_ITEM_SUBMENU_PHYSICS:
+      ui.radial_menu = XR_UI_RADIAL_MENU_PHYSICS;
+      ui.radial_page = 0;
       return true;
     case XR_UI_MENU_ITEM_BUTTON_HINTS:
       ui.hints_disabled = !ui.hints_disabled;

@@ -317,6 +317,15 @@ struct wmXrMenuState {
   int affect_origins;
   int affect_locations;
   int affect_parents;
+  /** The active object, see #wm_xr_object_menu_state_update(). Rigid body: 1 active, 2 passive. */
+  int is_armature;
+  int rigid_body;
+  int rigid_body_animated;
+  int use_cloth;
+  int use_collision;
+  int use_soft_body;
+  int physics_baked;
+  int physics_outdated;
 };
 
 /** State of all VR UI panels. */
@@ -531,6 +540,43 @@ enum eXrUiCommand {
   XR_UI_COMMAND_EDITOR_FIRST = 3000,
   /** Run an operator of the menus: the #wm_xr_menu_operator_get() index is added to this. */
   XR_UI_COMMAND_OPERATOR_FIRST = 4000,
+  /**
+   * From here on a button of the menus runs the command with the same ID directly, without an entry
+   * in `eXrUiMenuItem`.
+   */
+  XR_UI_COMMAND_DIRECT_FIRST = 5000,
+  /* Pivot, "Affect Only", 3D cursor, parenting and physics (5500 to 5999), see
+   * `wm_xr_object_commands.cc`. */
+  XR_UI_COMMAND_AFFECT_ORIGINS = 5500,
+  XR_UI_COMMAND_AFFECT_LOCATIONS,
+  XR_UI_COMMAND_AFFECT_PARENTS,
+  XR_UI_COMMAND_PIVOT_BOUNDS,
+  XR_UI_COMMAND_PIVOT_CURSOR,
+  XR_UI_COMMAND_PIVOT_INDIVIDUAL,
+  XR_UI_COMMAND_PIVOT_MEDIAN,
+  XR_UI_COMMAND_PIVOT_ACTIVE,
+  /** Show or hide the 3D cursor in VR. */
+  XR_UI_COMMAND_CURSOR_SHOW,
+  XR_UI_COMMAND_CURSOR_TO_HAND,
+  XR_UI_COMMAND_CURSOR_TO_SELECTION,
+  XR_UI_COMMAND_SELECTION_TO_CURSOR,
+  /** The active object becomes the parent of the other selected ones. */
+  XR_UI_COMMAND_PARENT_SET,
+  XR_UI_COMMAND_PARENT_SET_WEIGHTS,
+  XR_UI_COMMAND_PARENT_CLEAR,
+  /** Add, change or remove (if it is on already). */
+  XR_UI_COMMAND_RIGID_BODY_ACTIVE,
+  XR_UI_COMMAND_RIGID_BODY_PASSIVE,
+  XR_UI_COMMAND_RIGID_BODY_ANIMATED,
+  XR_UI_COMMAND_PHYSICS_CLOTH,
+  XR_UI_COMMAND_PHYSICS_COLLISION,
+  XR_UI_COMMAND_PHYSICS_SOFT_BODY,
+  /** The selected vertices hold the cloth. */
+  XR_UI_COMMAND_PHYSICS_PIN,
+  XR_UI_COMMAND_PHYSICS_BAKE,
+  XR_UI_COMMAND_PHYSICS_BAKE_DELETE,
+  /** The objects stay where the simulation moved them. */
+  XR_UI_COMMAND_PHYSICS_APPLY,
   /**
    * Change the snap settings of the scene: the snap element (#eSnapMode) is added to this,
    * #SCE_SNAP_TO_NONE turns snapping off.
@@ -1425,6 +1471,21 @@ bool wm_xr_direct_tap_select(bContext *C,
                              bool toggle);
 void wm_xr_direct_operatortypes_register();
 
+/* `wm_xr_object_commands.cc` */
+
+/** Add what the menus show of the active object. */
+void wm_xr_object_menu_state_update(const bContext *C, wmXrMenuState &menu);
+/**
+ * \param location: World space location of the menu, for "To Hand".
+ * \return True if \a command was one of these commands.
+ */
+bool wm_xr_object_command_exec(bContext *C,
+                               wmOperator *op,
+                               wmXrSessionState *state,
+                               int command,
+                               const float location[3]);
+bool wm_xr_object_command_keeps_menu(int command);
+
 /* `wm_xr_affect.cc` */
 
 /**
@@ -1536,6 +1597,8 @@ void wm_xr_tools_snap_settings_change(eSnapMode mode,
                                       bool extend,
                                       bool &r_snap,
                                       eSnapMode &r_snap_mode);
+/** Call \a fn with the 3D viewport of the VR Tool View as context (if it is open). */
+void wm_xr_tools_tool_window_call(bContext *C, FunctionRef<void()> fn);
 /** Queue a command of a VR-only button, \a location is in world space (may be null). */
 void wm_xr_tools_command_add(wmXrSessionState *state, int command, const float location[3]);
 /** Add an event to \a win that runs the queued commands (with a context), if needed. */

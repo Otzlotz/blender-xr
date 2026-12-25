@@ -219,6 +219,7 @@ void wm_xr_menu_state_update(const bContext *C, wmXrSessionState *state)
                   0;
   menu.object_extras = (settings.draw_flags & V3D_OFSDRAW_SHOW_OBJECT_EXTRAS) != 0;
   menu.floor = (settings.draw_flags & V3D_OFSDRAW_SHOW_GRIDFLOOR) != 0;
+  wm_xr_object_menu_state_update(C, menu);
   state->tools.menu = menu;
 }
 
@@ -600,6 +601,9 @@ bool wm_xr_menu_command_keeps_menu(const int command)
       command < XR_UI_COMMAND_OPERATOR_FIRST + int(ARRAY_SIZE(menu_operators)))
   {
     return menu_operators[command - XR_UI_COMMAND_OPERATOR_FIRST].keeps_menu;
+  }
+  if (wm_xr_object_command_keeps_menu(command)) {
+    return true;
   }
   return (command >= XR_UI_COMMAND_SUBDIVISION && command <= XR_UI_COMMAND_SHADE_SMOOTH) ||
          (command >= XR_UI_COMMAND_PROPORTIONAL && command <= XR_UI_COMMAND_VIEW_FLOOR);
