@@ -147,6 +147,8 @@ static constexpr float ui_panel_handle_size = 0.035f;
 static constexpr double ui_panel_info_interval = 0.5;
 /** Distance of menus and other pop-ups in front of their window (base space units, unscaled). */
 static constexpr float ui_panel_popup_offset = 0.004f;
+/** B/Y pressed shorter than this while dragging in a window cancels the drag. */
+static constexpr double ui_panel_drag_cancel_tap_time = 0.5;
 /** Cursor location outside of the window and everything that can extend past its borders. */
 static constexpr int ui_panel_outside_xy[2] = {-20000, -20000};
 
@@ -3482,8 +3484,8 @@ void wm_xr_ui_panel_actions_update(wmWindowManager *wm, wmXrSessionState *state)
       if (controller.ui_panel_index != i || controller.ui_ray_target != XR_UI_RAY_TARGET_WINDOW) {
         continue;
       }
-      /* The pressing controller always wins, then the one that touches the window, then the one that
-       * moved the cursor last. */
+      /* The pressing controller always wins, then the one that touches the window, then the one
+       * that moved the cursor last. */
       if (STREQ(panel.press_path, controller.subaction_path)) {
         pointer = &controller;
         break;
@@ -3567,12 +3569,20 @@ static void wm_xr_ui_panel_mouse_button(const wmWindowManager *wm,
       return;
     }
     if (type == RIGHTMOUSE && controller.ui_panel_index != -1) {
-      /* B/Y held while dragging with the trigger: finer steps, like in the scene. */
+      /* B/Y while dragging with the trigger: finer steps while it is held, a tap cancels. */
       wmXrUiPanel &panel = ui.panels[controller.ui_panel_index];
       if (panel.press_type == LEFTMOUSE && !panel.press_is_pending &&
           STREQ(panel.press_path, controller.subaction_path) && !ui.pinch.is_active)
       {
         panel.press_modifier |= KM_SHIFT;
+        panel.press_shift_time = BLI_time_now_seconds();
+        /* Running operators wait for the key, buttons look at the modifier of the event. */
+        wm_event_add_xr_ui(panel.win,
+                           EVT_LEFTSHIFTKEY,
+                           KM_PRESS,
+                           panel.cursor_xy,
+                           wmEventModifierFlag(panel.press_modifier),
+                           nullptr);
         return;
       }
     }
@@ -3717,6 +3727,21 @@ static void wm_xr_ui_panel_mouse_button(const wmWindowManager *wm,
     {
       /* No finer steps anymore. */
       panel.press_modifier &= ~KM_SHIFT;
+      wm_event_add_xr_ui(panel.win,
+                         EVT_LEFTSHIFTKEY,
+                         KM_RELEASE,
+                         panel.cursor_xy,
+                         wmEventModifierFlag(panel.press_modifier),
+                         nullptr);
+      if (BLI_time_now_seconds() - panel.press_shift_time < ui_panel_drag_cancel_tap_time &&
+          wm_xr_ui_panel_window_modal_running(panel.win))
+      {
+        /* The right mouse button is ignored while the left one is pressed. */
+        for (const short key_val : {KM_PRESS, KM_RELEASE}) {
+          wm_event_add_xr_ui(
+              panel.win, EVT_ESCKEY, key_val, panel.cursor_xy, wmEventModifierFlag(0), nullptr);
+        }
+      }
     }
     if (STREQ(panel.press_path, controller.subaction_path) &&
         (panel.press_type == type || (type == RIGHTMOUSE && panel.press_type == MIDDLEMOUSE)))

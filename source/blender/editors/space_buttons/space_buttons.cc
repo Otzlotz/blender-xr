@@ -744,8 +744,8 @@ static void buttons_area_listener(const wmSpaceTypeListenerParams *params)
   if (params->window && !params->window->runtime->xr_panel_idname.empty() &&
       ELEM(wmn->category, NC_SCENE, NC_OBJECT, NC_GEOM, NC_BRUSH, NC_WORKSPACE, NC_LAMP, NC_SPACE))
   {
-    /* The ready-made bars in VR show different kinds of data in one tab. While something moves only
-     * the one with the dimensions changes. */
+    /* The ready-made bars in VR show different kinds of data in one tab. While something moves
+     * only the one with the dimensions changes. */
     if (!(wmn->category == NC_OBJECT && wmn->data == ND_TRANSFORM) ||
         params->window->runtime->xr_panel_idname == "VR_PT_bar_object")
     {

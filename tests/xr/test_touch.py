@@ -245,6 +245,32 @@ if "nodes" in PARTS:
     wait_until("touching connects two nodes", lambda: len(tree().links) == 1, 6.0,
                lambda: (len(tree().links), panel(S)["cursor"], tuple(CTX["in"])))
 
+    # Holding B/Y while dragging a node by its header makes the steps finer.
+    def f():
+        ui = bpy.context.preferences.system.ui_scale
+        n = tree().nodes[0]
+        CTX["head"] = view_px('ShaderNodeTree', ((n.location.x + 70) * ui, (n.location.y - 12) * ui))
+        hand(panel(S), *CTX["head"])
+    step(f, 1.0)
+    step(lambda: button(1), 0.8)
+
+    def drag(name, y):
+        for i in range(2):
+            step(lambda: hand(panel(S), CTX["head"].x, CTX["head"].y + y), 0.7)
+        step(lambda: CTX.update({name: tree().nodes[0].location.y}), 0.1)
+    drag("n0", -40)
+    drag("n1", -100)
+    step(lambda: button(2), 0.7)
+    drag("n2", -160)
+    step(lambda: button(-2), 0.5)
+    step(lambda: button(-1), 1.0)
+
+    def f():
+        normal, fine = CTX["n0"] - CTX["n1"], CTX["n1"] - CTX["n2"]
+        check("holding B makes the steps finer", normal > 5 and 0 < fine < normal * 0.3, (normal, fine))
+        check("letting B go doesn't cancel", abs(tree().nodes[0].location.y - CTX["n2"]) < normal, tree().nodes[0].location.y)
+    step(f)
+
 if "keys" in PARTS:
     def curve():
         return cube().animation_data.action.layers[0].strips[0].channelbags[0].fcurves[0]
@@ -277,6 +303,21 @@ if "keys" in PARTS:
         return [k.co.x for k in curve().keyframe_points]
     wait_until("touching moves a keyframe", lambda: abs(frames()[0] - 18) < 4 and abs(frames()[1] - 30) < 0.1,
                6.0, lambda: (frames(), panel(D)["cursor"]))
+
+    # A tap on B/Y while dragging cancels.
+    def f():
+        CTX["was"] = frames()
+        CTX["a"] = Vector((view_px('DOPESHEET', (frames()[0], 0)).x, CTX["a"].y))
+        hand(panel(D), *CTX["a"])
+    step(f, 1.0)
+    step(lambda: button(1), 0.8)
+    for x in (30, 90, 150):
+        step(lambda x=x: hand(panel(D), CTX["a"].x + x, CTX["a"].y), 0.7)
+    step(lambda: check("the keyframe moves again", frames()[0] > CTX["was"][0] + 1, frames()))
+    step(lambda: button(2), 0.2)
+    step(lambda: button(-2), 1.0)
+    step(lambda: button(-1), 1.0)
+    step(lambda: check("tapping B cancels", frames() == CTX["was"], (CTX["was"], frames())))
 
 
 def pinch(name, editor, ui_type, start, end, info):

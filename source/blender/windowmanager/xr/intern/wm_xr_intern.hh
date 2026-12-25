@@ -240,6 +240,8 @@ struct wmXrUiPanel {
   bool press_is_pending;
   /** Virtual modifier keys at the time of the press, used until the release. */
   int press_modifier;
+  /** When B/Y was pressed during the drag, a tap cancels it. */
+  double press_shift_time;
   /** Time (seconds) of the last trigger press, to keep double clicks at the same location. */
   double press_time;
   /** Cursor position of the press, the cursor stays there until the ray moved far enough. */
