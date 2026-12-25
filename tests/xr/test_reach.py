@@ -1254,8 +1254,8 @@ def make_forward_hair():
 if "shape" in PART:
     def hair_radius():
         make_hair()
-        for p in bpy.data.objects["Hair"].data.points:
-            p.radius = 0.01
+        attr = bpy.data.objects["Hair"].data.attributes.new("radius", 'FLOAT', 'POINT')
+        attr.data.foreach_set("value", [0.01] * 5)
     for name, fn, base, num in (("poly", make_curve, 1.0, 5), ("bezier", lambda: make_curve('BEZIER'), 1.0, 5),
                                 ("hair", hair_radius, 0.01, 5), ("gp", make_gp, 0.01, 5)):
         # GP and hair radius: 0.01, no matter which point is hit only one is changed.
@@ -1307,8 +1307,9 @@ if "shape" in PART:
             turned = [v for v in t if abs(v) > 1e-3]
             return len(turned) == 1 and abs(turned[0] - math.radians(45.0)) < 0.05, [round(math.degrees(v), 1) for v in t]
         expect_fn("tilt_%s" % name, tilted)
+        # It goes on beyond half a turn: 200 degrees.
         roll(-160.0)
-        expect_fn("tilt_%s_other_side" % name, lambda st: (abs(sum(knots("tilt")) - math.radians(-145.0)) < 0.05, [round(math.degrees(v), 1) for v in knots("tilt")]))
+        expect_fn("tilt_%s_beyond_half" % name, lambda st: (abs(sum(knots("tilt")) - math.radians(185.0)) < 0.05, [round(math.degrees(v), 1) for v in knots("tilt")]))
         roll(60.0)
         if name == "hair":
             cancel()
@@ -1332,7 +1333,7 @@ if "shape" in PART:
         return (vs[1] - vs[0]).normalized()
     setup(ribbon, edit=True)
     step(lambda: CTX.update(edge=edge()))
-    drag()
+    drag((0.0, 0.0, 0.0))  # The direction of the curve stays.
     roll(60.0)
 
     def turned(st):

@@ -21,10 +21,6 @@ def register() -> None:
     kmi = km.keymap_items.new("poselib.apply_pose_asset", "LEFTMOUSE", "DOUBLE_CLICK")
     addon_keymaps.append((km, kmi))
 
-    # Drag to blend pose, like in the asset shelf. On the desktop dragging an asset starts drag & drop before this.
-    kmi = km.keymap_items.new("poselib.blend_pose_asset", "LEFTMOUSE", "CLICK_DRAG")
-    addon_keymaps.append((km, kmi))
-
 
 def unregister() -> None:
     # Clear shortcuts from the keymap.

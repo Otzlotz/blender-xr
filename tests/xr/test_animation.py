@@ -422,6 +422,7 @@ def new_rig():
     ob.scale = (0.3, 0.3, 0.3)
     bpy.ops.object.mode_set(mode='POSE')
     bone().rotation_mode = 'XYZ'
+    bone().select = True
     for frame, angle in ((1, 0.0), (21, 90.0)):
         bone().rotation_euler.x = math.radians(angle)
         bone().keyframe_insert("rotation_euler", frame=frame)
@@ -492,12 +493,13 @@ if "scrub" in PART:
     step(new_rig, 1.0)
 
     def deselect():
+        scene_().frame_set(1)  # The ray hits the bone.
         bone().select = False
-    step(deselect)
+    step(deselect, 1.0)
     step(lambda: hand_tool(TOOL_SCRUB))
     do(trigger=True)
     do(trigger=False)
-    expect("air_scrub_tap_selects", lambda st: (bone().select and st["frame"] == 11, (bone().select, st["frame"])))
+    expect("air_scrub_tap_selects", lambda st: (bone().select and st["frame"] == 1, (bone().select, st["frame"])))
 
 if "slide" in PART:
     # (tool, distance, angle, label). At 11 the pose is 45 degrees, between 0 and 90.

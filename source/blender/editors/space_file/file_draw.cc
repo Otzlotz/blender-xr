@@ -435,11 +435,7 @@ static void draw_tile_background(const rcti *draw_rect, bool is_selected, bool i
       &draw_rect_fl, color_background_1, color_background_2, 1.0f, color_outline, 1.0f, roundness);
 }
 
-/**
- * In VR, dragging a pose asset blends it by the distance (`poselib.blend_pose_asset` in the keymap
- * of the pose library), like in the asset shelf. There is nothing a pose could be dropped on.
- */
-static bool file_drag_blends_pose(const bContext *C, const FileDirEntry *file)
+bool file_drag_blends_pose(const bContext *C, const FileDirEntry *file)
 {
 #ifdef WITH_XR_OPENXR
   return file->asset && file->asset->get_id_type() == ID_AC &&

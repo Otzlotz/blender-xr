@@ -3616,6 +3616,22 @@ static void wm_xr_ui_panel_mouse_button(const wmWindowManager *wm,
       wm_xr_ui_panel_drag_cancel(state);
       return;
     }
+    if (type == RIGHTMOUSE) {
+      /* Cancel what the trigger drags in a window (e.g. blending a pose), like the right mouse
+       * button would. */
+      for (const wmXrUiPanel &panel : ui.panels) {
+        if (panel.win && panel.press_type == LEFTMOUSE &&
+            STREQ(panel.press_path, controller.subaction_path) &&
+            wm_xr_ui_panel_window_modal_running(panel.win))
+        {
+          for (const short key_val : {KM_PRESS, KM_RELEASE}) {
+            wm_event_add_xr_ui(
+                panel.win, EVT_ESCKEY, key_val, panel.cursor_xy, wmEventModifierFlag(0), nullptr);
+          }
+          return;
+        }
+      }
+    }
     if (wm_xr_ui_panel_controller_is_busy(ui, controller) || controller.gesture_action) {
       return;
     }

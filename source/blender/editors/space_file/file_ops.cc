@@ -540,6 +540,31 @@ static wmOperatorStatus file_box_select_exec(bContext *C, wmOperator *op)
   return OPERATOR_FINISHED;
 }
 
+/** The active file is selected and dragging it blends a pose instead of starting drag & drop. */
+static bool file_active_drag_blends_pose(const bContext *C, const SpaceFile *sfile)
+{
+  const FileSelectParams *params = ED_fileselect_get_active_params(sfile);
+  if (!params || !sfile->files) {
+    return false;
+  }
+  const int numfiles = filelist_files_ensure(sfile->files);
+  return params->active_file >= 0 && params->active_file < numfiles &&
+         (filelist_entry_select_index_get(sfile->files, params->active_file, CHECK_ALL) &
+          FILE_SEL_SELECTED) != 0 &&
+         file_drag_blends_pose(C, filelist_file(sfile->files, params->active_file));
+}
+
+static wmOperatorStatus file_box_select_invoke(bContext *C, wmOperator *op, const wmEvent *event)
+{
+  /* Pressing outside of the files deselects all, so this is a drag on the file. */
+  if (event->val == KM_PRESS_DRAG && file_active_drag_blends_pose(C, CTX_wm_space_file(C))) {
+    WM_operator_name_call(
+        C, "POSELIB_OT_blend_pose_asset", wm::OpCallContext::InvokeDefault, nullptr, event);
+    return OPERATOR_CANCELLED;
+  }
+  return WM_gesture_box_invoke(C, op, event);
+}
+
 void FILE_OT_select_box(wmOperatorType *ot)
 {
   /* identifiers */
@@ -548,7 +573,7 @@ void FILE_OT_select_box(wmOperatorType *ot)
   ot->idname = "FILE_OT_select_box";
 
   /* API callbacks. */
-  ot->invoke = WM_gesture_box_invoke;
+  ot->invoke = file_box_select_invoke;
   ot->exec = file_box_select_exec;
   ot->modal = file_box_select_modal;
   /* Operator works for file or asset browsing */
@@ -653,6 +678,12 @@ static wmOperatorStatus file_select_exec(bContext *C, wmOperator *op)
 
   if ((ret_val == OPERATOR_FINISHED) && pass_through) {
     ret_val |= OPERATOR_PASS_THROUGH;
+  }
+  else if (ret_val == OPERATOR_FINISHED && ret == FILE_SELECT_FILE &&
+           file_active_drag_blends_pose(C, sfile))
+  {
+    /* Not handled, so that dragging is detected (the tile has no button that does it). */
+    ret_val = OPERATOR_CANCELLED | OPERATOR_PASS_THROUGH;
   }
   return ret_val;
 }

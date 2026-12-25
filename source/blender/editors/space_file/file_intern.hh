@@ -56,6 +56,11 @@ int /*eContextResult*/ file_context(const bContext *C,
   (_layout->flag & FILE_LAYOUT_VER && (_layout->width / UI_SCALE_FAC) < 350)
 
 void file_draw_list(const bContext *C, ARegion *region);
+/**
+ * In VR, dragging a pose asset blends it by the distance, like in the asset shelf
+ * (#POSELIB_OT_blend_pose_asset). There is nothing a pose could be dropped on.
+ */
+bool file_drag_blends_pose(const bContext *C, const FileDirEntry *file);
 bool file_banner_poll(const SpaceFile *sfile);
 void file_draw_banner(const bContext *C, const SpaceFile *sfile, ARegion *region);
 /**
