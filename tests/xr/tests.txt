@@ -102,3 +102,12 @@ v_pan|170|test_editors.py|PART=pan GPU=vulkan|
 v_text|170|test_editors.py|PART=text GPU=vulkan|
 v_windows|170|test_interplay.py|PART=windows GPU=vulkan|
 v_layout|170|test_interplay.py|PART=layout GPU=vulkan|
+t_touch|150|test_touch.py|PART=touch|
+t_nodes|120|test_touch.py|PART=nodes|
+t_keys|120|test_touch.py|PART=keys|
+t_pinch|200|test_touch.py|PART=pinch|
+b_bars|200|test_touch.py|PART=bars|
+b_detach|250|test_touch.py|PART=detach|
+b_attach|120|test_touch.py|PART=attach|
+b_layout|150|test_touch.py|PART=layout|
+b_first|100|test_touch.py|PART=first|

@@ -53,10 +53,10 @@
 #include "BLT_translation.hh"
 
 #include "BKE_appdir.hh"
-#include "BKE_lib_id.hh"
 #include "BKE_context.hh"
 #include "BKE_global.hh"
 #include "BKE_idprop.hh"
+#include "BKE_lib_id.hh"
 #include "BKE_main.hh"
 #include "BKE_report.hh"
 #include "BKE_screen.hh"
@@ -115,6 +115,8 @@ static constexpr float ui_panel_snap_radius = 14.0f;
 /** Cursor smoothing: movements below this distance (window pixels) are damped. */
 static constexpr float ui_panel_smooth_distance = 40.0f;
 static constexpr float ui_panel_smooth_min_factor = 0.2f;
+/** The tip of the controller is steadier than the end of the ray. */
+static constexpr float ui_panel_smooth_min_factor_touch = 0.5f;
 /**
  * While a mouse button is held, the cursor stays at the pressed location until the ray moved
  * this far (window pixels), then the press becomes a drag. Avoids accidental drags when clicking
@@ -172,6 +174,8 @@ enum eXrUiToolbarButton {
   XR_UI_TOOLBAR_PIN,
   XR_UI_TOOLBAR_INFO,
   XR_UI_TOOLBAR_CLOSE,
+  /** Bars: keep showing the same data-block. */
+  XR_UI_TOOLBAR_PIN_DATA,
 };
 
 /** Result of #wm_xr_ui_panel_snap_to_button(). */
@@ -311,6 +315,9 @@ static void wm_xr_ui_panel_remove(const wmWindowManager *wm, wmXrSessionState *s
 {
   wmXrUiPanelState &ui = state->ui_panel;
   wmXrUiPanel &panel = ui.panels[index];
+  if (ui.pinch.is_active && ui.pinch.panel == index) {
+    wm_xr_ui_touch_pinch_end(ui);
+  }
   if (wm_xr_ui_panel_window_is_valid(wm, panel.win)) {
     if (ui.drag_path[0] && ui.drag_panel == index) {
       /* The release of the button below must not drop it here. Not with an event, the window may
@@ -453,7 +460,7 @@ static bool wm_xr_ui_panel_place(wmXrSessionState *state, wmXrUiPanel &panel)
       mul_v3_m3v3(dir, rot, forward);
       bool is_free = true;
       for (const wmXrUiPanel &other : state->ui_panel.panels) {
-        if (!other.win || !other.is_placed || &other == &panel) {
+        if (!other.win || !other.is_placed || &other == &panel || other.is_bar) {
           continue;
         }
         float to_other[3];
@@ -577,28 +584,38 @@ static void wm_xr_ui_panel_toolbar_build(const wmXrUiPanelState &ui,
   const int hover = toolbar.hover_button;
   const int press = toolbar.press_button;
 
-  const struct {
+  struct ToolbarItem {
     int id;
     int width;
     const char *label;
-  } items[] = {
-      {XR_UI_TOOLBAR_CTRL, 64, "Ctrl"},
-      {XR_UI_TOOLBAR_SHIFT, 68, "Shift"},
-      {XR_UI_TOOLBAR_ALT, 56, "Alt"},
-      {0, 8, nullptr},
-      {XR_UI_TOOLBAR_KEYBOARD, 110, "Keyboard"},
-      {XR_UI_TOOLBAR_TEXT_SMALLER, 48, "A-"},
-      {XR_UI_TOOLBAR_TEXT_LARGER, 48, "A+"},
-      {XR_UI_TOOLBAR_VIEW_ALL, 96, "View All"},
-      {0, 8, nullptr},
-      {XR_UI_TOOLBAR_PIN,
-       126,
-       (panel.anchor == XR_UI_PANEL_ANCHOR_HAND)  ? "Pin: Hand" :
-       (panel.anchor == XR_UI_PANEL_ANCHOR_WORLD) ? "Pin: World" :
-                                                    "Pin: Room"},
-      {XR_UI_TOOLBAR_INFO, 60, "Info"},
-      {XR_UI_TOOLBAR_CLOSE, 72, "Close"},
   };
+  const char *pin_label = (panel.anchor == XR_UI_PANEL_ANCHOR_HAND)  ? "Pin: Hand" :
+                          (panel.anchor == XR_UI_PANEL_ANCHOR_WORLD) ? "Pin: World" :
+                                                                       "Pin: Room";
+  Vector<ToolbarItem, 16> items;
+  if (panel.is_bar) {
+    if (wm_xr_ui_bar_is_detached(panel)) {
+      items.append({XR_UI_TOOLBAR_PIN_DATA, 104, "Pin Data"});
+    }
+    items.append({XR_UI_TOOLBAR_PIN, 126, pin_label});
+    items.append({XR_UI_TOOLBAR_CLOSE, 72, "Close"});
+  }
+  else {
+    items.extend({
+        {XR_UI_TOOLBAR_CTRL, 64, "Ctrl"},
+        {XR_UI_TOOLBAR_SHIFT, 68, "Shift"},
+        {XR_UI_TOOLBAR_ALT, 56, "Alt"},
+        {0, 8, nullptr},
+        {XR_UI_TOOLBAR_KEYBOARD, 110, "Keyboard"},
+        {XR_UI_TOOLBAR_TEXT_SMALLER, 48, "A-"},
+        {XR_UI_TOOLBAR_TEXT_LARGER, 48, "A+"},
+        {XR_UI_TOOLBAR_VIEW_ALL, 96, "View All"},
+        {0, 8, nullptr},
+        {XR_UI_TOOLBAR_PIN, 126, pin_label},
+        {XR_UI_TOOLBAR_INFO, 60, "Info"},
+        {XR_UI_TOOLBAR_CLOSE, 72, "Close"},
+    });
+  }
 
   int width = 0;
   for (const auto &item : items) {
@@ -624,7 +641,8 @@ static void wm_xr_ui_panel_toolbar_build(const wmXrUiPanelState &ui,
         }
       }
       if ((item.id == XR_UI_TOOLBAR_KEYBOARD && ui.keyboard_panel == index) ||
-          (item.id == XR_UI_TOOLBAR_INFO && ui.info_panel == index))
+          (item.id == XR_UI_TOOLBAR_INFO && ui.info_panel == index) ||
+          (item.id == XR_UI_TOOLBAR_PIN_DATA && wm_xr_ui_bar_is_pinned(panel)))
       {
         flag |= XR_UI_BUTTON_ACTIVE;
       }
@@ -908,7 +926,7 @@ static void wm_xr_ui_panel_widgets_update(const wmWindowManager *wm, wmXrSession
                 !STREQ(panel.toolbar.buttons[b].label, previous.buttons[b].label);
     }
     panel.toolbar.is_dirty = changed || previous.is_dirty;
-    panel.toolbar.is_visible = true;
+    panel.toolbar.is_visible = !panel.is_bar || wm_xr_ui_bar_toolbar_is_visible(panel);
 
     const float half_y = panel.size[1] * 0.5f;
     const float gap = ui_panel_widget_gap * panel.scale;
@@ -1149,8 +1167,7 @@ static void wm_xr_ui_panel_pin_toggle(wmXrSessionState *state,
 static void wm_xr_ui_panel_view_all(const wmXrUiPanel &panel)
 {
   bScreen *screen = WM_window_get_active_screen(panel.win);
-  ScrArea *area = screen ? BKE_screen_find_area_xy(
-                               screen, SPACE_TYPE_ANY, panel.last_inside_xy) :
+  ScrArea *area = screen ? BKE_screen_find_area_xy(screen, SPACE_TYPE_ANY, panel.last_inside_xy) :
                            nullptr;
   if (screen && !area) {
     area = BKE_screen_find_big_area(screen, SPACE_TYPE_ANY, 0);
@@ -1215,6 +1232,9 @@ static void wm_xr_ui_panel_toolbar_exec(const wmWindowManager *wm,
       ui.info_panel = (ui.info_panel == panel_index) ? -1 : panel_index;
       ui.info.buttons_len = 0;
       ui.info_update_time = 0.0;
+      break;
+    case XR_UI_TOOLBAR_PIN_DATA:
+      panel.bar_pin_request = true;
       break;
     case XR_UI_TOOLBAR_CLOSE:
       wm_xr_ui_panel_remove(wm, state, panel_index);
@@ -1379,7 +1399,19 @@ static eXrUiSnapResult wm_xr_ui_panel_controller_cursor_get(wmXrUiPanel &panel,
     return XR_UI_SNAP_NONE;
   }
 
-  return wm_xr_ui_panel_snap_to_button(panel.win, r_xy);
+  /* Sockets of nodes can be closer than the fields next to them. */
+  int socket_xy[2];
+  const int raw_xy[2] = {r_xy[0], r_xy[1]};
+  const float socket_dist = wm_xr_ui_touch_socket_snap(panel.win, raw_xy, socket_xy);
+  const eXrUiSnapResult result = wm_xr_ui_panel_snap_to_button(panel.win, r_xy);
+  if (socket_dist != FLT_MAX && result != XR_UI_SNAP_INSIDE) {
+    const float delta[2] = {float(r_xy[0] - raw_xy[0]), float(r_xy[1] - raw_xy[1])};
+    if (result == XR_UI_SNAP_NONE || socket_dist < len_v2(delta)) {
+      copy_v2_v2_int(r_xy, socket_xy);
+      return XR_UI_SNAP_SNAPPED;
+    }
+  }
+  return result;
 }
 
 /** Apply the pin mode of a panel (follow the anchor), unless the panel is moved by hand. */
@@ -1442,7 +1474,8 @@ static void wm_xr_ui_panel_anchor_store(wmXrSessionState *state,
 static bool wm_xr_ui_panel_controller_is_busy(const wmXrUiPanelState &ui,
                                               const wmXrController &controller)
 {
-  if (controller.ui_press_surface ||
+  if (controller.ui_press_surface || wm_xr_ui_touch_pinch_uses(ui, controller.subaction_path) ||
+      wm_xr_ui_bar_detach_uses(ui, controller.subaction_path) ||
       (ui.drag_path[0] && STREQ(ui.drag_path, controller.subaction_path)))
   {
     return true;
@@ -2058,9 +2091,7 @@ static void wm_xr_ui_radial_build(wmXrSessionState *state)
         add(XR_UI_COMMAND_SELECT_MODE_FACE, "Face", menu.select_mode & SCE_SELECT_FACE);
       }
       add(XR_UI_MENU_ITEM_SUBMENU_MODES, "Mode...");
-      add(XR_UI_MENU_ITEM_SUBMENU_TOOLS,
-          "Blender Tools...",
-          wm_xr_ui_blender_tool_in_use(tools));
+      add(XR_UI_MENU_ITEM_SUBMENU_TOOLS, "Blender Tools...", wm_xr_ui_blender_tool_in_use(tools));
       break;
     }
     case XR_UI_RADIAL_MENU_WINDOWS: {
@@ -2161,6 +2192,7 @@ static void wm_xr_ui_radial_open(wmXrSessionState *state, const wmXrController &
   negate_v3_v3(forward, controller.aim_mat_base[2]);
   normalize_v3(forward);
   madd_v3_v3v3fl(location, controller.aim_mat_base[3], forward, ui_radial_distance);
+  wm_xr_ui_touch_menu_location(ui, controller, location);
   const float *target = state->is_view_data_set ? state->viewer_mat_base[3] :
                                                   controller.aim_mat_base[3];
   float fallback_z[3];
@@ -2267,28 +2299,26 @@ static bool wm_xr_ui_menu_item_exec(wmXrSessionState *state,
     case XR_UI_MENU_ITEM_BACK:
       ui.radial_menu = (ui.radial_menu == XR_UI_RADIAL_MENU_MODES) ?
                            wm_xr_ui_radial_menu_tools_get(state) :
-                       (ui.radial_menu == XR_UI_RADIAL_MENU_CAMERA) ?
-                           XR_UI_RADIAL_MENU_ANIMATION :
+                       (ui.radial_menu == XR_UI_RADIAL_MENU_CAMERA) ? XR_UI_RADIAL_MENU_ANIMATION :
                        ELEM(ui.radial_menu, XR_UI_RADIAL_MENU_CONSTRAINT, XR_UI_RADIAL_MENU_SNAP) ?
-                           XR_UI_RADIAL_MENU_TRANSFORM :
-                       (ui.radial_menu == XR_UI_RADIAL_MENU_KEYS) ?
-                           XR_UI_RADIAL_MENU_MODIFY :
-                           XR_UI_RADIAL_MENU_ROOT;
+                                                                      XR_UI_RADIAL_MENU_TRANSFORM :
+                       (ui.radial_menu == XR_UI_RADIAL_MENU_KEYS) ? XR_UI_RADIAL_MENU_MODIFY :
+                                                                    XR_UI_RADIAL_MENU_ROOT;
       ui.radial_page = 0;
       return true;
     case XR_UI_MENU_ITEM_MORE:
-      ui.radial_page = (ui.radial_page + 1) % ((ui.radial_menu == XR_UI_RADIAL_MENU_KEYS) ?
-                                                   radial_shortcuts_pages :
-                                               (ui.radial_menu == XR_UI_RADIAL_MENU_TOOLS) ?
-                                                   wm_xr_ui_radial_tools_pages(state) :
-                                               (ui.radial_menu == XR_UI_RADIAL_MENU_BRUSHES) ?
-                                                   wm_xr_ui_radial_brushes_pages(state) :
-                                               (ui.radial_menu == XR_UI_RADIAL_MENU_WINDOWS) ?
-                                                   wm_xr_ui_radial_windows_pages() :
-                                               (ui.radial_menu == XR_UI_RADIAL_MENU_MODIFY) ?
-                                                   int(wm_xr_ui_radial_modify_pages(tools)
-                                                           .size()) :
-                                                   2);
+      ui.radial_page = (ui.radial_page + 1) %
+                       ((ui.radial_menu == XR_UI_RADIAL_MENU_KEYS) ?
+                            radial_shortcuts_pages :
+                        (ui.radial_menu == XR_UI_RADIAL_MENU_TOOLS) ?
+                            wm_xr_ui_radial_tools_pages(state) :
+                        (ui.radial_menu == XR_UI_RADIAL_MENU_BRUSHES) ?
+                            wm_xr_ui_radial_brushes_pages(state) :
+                        (ui.radial_menu == XR_UI_RADIAL_MENU_WINDOWS) ?
+                            wm_xr_ui_radial_windows_pages() :
+                        (ui.radial_menu == XR_UI_RADIAL_MENU_MODIFY) ?
+                            int(wm_xr_ui_radial_modify_pages(tools).size()) :
+                            2);
       return true;
     case XR_UI_MENU_ITEM_SUBMENU_TOOLS:
       ui.radial_menu = XR_UI_RADIAL_MENU_TOOLS;
@@ -2770,12 +2800,14 @@ static void wm_xr_ui_panel_controller_hit_test(wmXrSessionState *state,
   controller.ui_panel_uv_index = -1;
 
   if (!controller.aim_active) {
+    controller.ui_touch = {};
     return;
   }
 
   float best_dist = FLT_MAX;
   float best_hit[3];
   float best_uv[2];
+  wmXrUiTouch best_touch{};
 
   /* Mouse button held on a window: keep using that window, also outside of it (dragging). */
   int force_panel = -1;
@@ -2796,6 +2828,9 @@ static void wm_xr_ui_panel_controller_hit_test(wmXrSessionState *state,
       force_resize = true;
     }
   }
+  if (wm_xr_ui_touch_pinch_uses(ui, controller.subaction_path)) {
+    force_panel = ui.pinch.panel;
+  }
 
   for (int i = 0; i < XR_UI_PANELS_MAX; i++) {
     wmXrUiPanel &panel = ui.panels[i];
@@ -2814,15 +2849,16 @@ static void wm_xr_ui_panel_controller_hit_test(wmXrSessionState *state,
     mul_v3_m4v3(origin, imat, controller.aim_mat_base[3]);
     negate_v3_v3(dir, controller.aim_mat_base[2]);
     mul_mat3_m4_v3(imat, dir);
-    if (fabsf(dir[2]) < 1e-6f) {
-      continue;
-    }
-    const float t = -origin[2] / dir[2];
-    if (t <= 0.0f) {
-      continue;
-    }
+    const float t = (fabsf(dir[2]) < 1e-6f) ? 0.0f : -origin[2] / dir[2];
     float local[3];
     madd_v3_v3v3fl(local, origin, dir, t);
+    wmXrUiTouch touch;
+    if (force_resize ?
+            t <= 0.0f :
+            !wm_xr_ui_touch_hit(controller, panel, i, force_panel == i, t > 0.0f, local, &touch))
+    {
+      continue;
+    }
     float hit_base[3];
     mul_v3_m4v3(hit_base, panel.mat_base, local);
     const float dist = len_v3v3(controller.aim_mat_base[3], hit_base);
@@ -2843,6 +2879,7 @@ static void wm_xr_ui_panel_controller_hit_test(wmXrSessionState *state,
       best_dist = in_popup ? dist - ui_panel_popup_offset * 2.0f * panel.scale : dist;
       copy_v3_v3(best_hit, hit_base);
       copy_v2_v2(best_uv, uv);
+      best_touch = touch;
       controller.ui_panel_index = i;
       controller.ui_surface = nullptr;
       controller.ui_ray_target = (force_resize || (force_panel != i && in_handle && !in_popup)) ?
@@ -2877,6 +2914,8 @@ static void wm_xr_ui_panel_controller_hit_test(wmXrSessionState *state,
     test_surface(ui.wrist, -1);
   }
 
+  controller.ui_touch = (controller.ui_ray_target == XR_UI_RAY_TARGET_WINDOW) ? best_touch :
+                                                                                wmXrUiTouch{};
   if (controller.ui_ray_target == XR_UI_RAY_TARGET_NONE) {
     return;
   }
@@ -2889,8 +2928,10 @@ static void wm_xr_ui_panel_controller_hit_test(wmXrSessionState *state,
       const float delta_px[2] = {
           (best_uv[0] - controller.ui_panel_uv[0]) * float(panel.win_size[0]),
           (best_uv[1] - controller.ui_panel_uv[1]) * float(panel.win_size[1])};
-      const float fac = clamp_f(
-          len_v2(delta_px) / ui_panel_smooth_distance, ui_panel_smooth_min_factor, 1.0f);
+      const float fac = clamp_f(len_v2(delta_px) / ui_panel_smooth_distance,
+                                (best_touch.fac > 0.5f) ? ui_panel_smooth_min_factor_touch :
+                                                          ui_panel_smooth_min_factor,
+                                1.0f);
       interp_v2_v2v2(controller.ui_panel_uv, controller.ui_panel_uv, best_uv, fac);
     }
     else {
@@ -2952,7 +2993,9 @@ static void wm_xr_ui_panel_child_windows_show(const wmWindowManager *wm, wmXrSes
   }
   wm_xr_ui_panel_auto_seen_validate(ui, wm);
   for (const wmWindow &win : wm->windows) {
-    if (!win.parent || wm_xr_ui_panel_index_of_window(ui, &win) != -1) {
+    if (!win.parent || wm_xr_ui_panel_index_of_window(ui, &win) != -1 ||
+        wm_xr_ui_bar_window_is_bar(&win))
+    {
       continue;
     }
     const int parent_index = wm_xr_ui_panel_index_of_window(ui, win.parent);
@@ -3040,15 +3083,12 @@ static void wm_xr_ui_panel_drag_update(const wmWindowManager *wm, wmXrSessionSta
   if (controller->ui_ray_target == XR_UI_RAY_TARGET_NONE) {
     target = -1;
   }
-  else if (ELEM(controller->ui_ray_target,
-                XR_UI_RAY_TARGET_WINDOW,
-                XR_UI_RAY_TARGET_WINDOW_BUTTON))
+  else if (ELEM(
+               controller->ui_ray_target, XR_UI_RAY_TARGET_WINDOW, XR_UI_RAY_TARGET_WINDOW_BUTTON))
   {
     target = controller->ui_panel_index;
   }
-  if (target == ui.drag_panel ||
-      (target != -1 && ui.panels[target].press_path[0] != '\0'))
-  {
+  if (target == ui.drag_panel || (target != -1 && ui.panels[target].press_path[0] != '\0')) {
     return;
   }
 
@@ -3106,8 +3146,7 @@ static void wm_xr_ui_panel_scroll_update(const wmXrUiPanelState &ui,
   }
   const wmEventType type = is_side ?
                                ((pointer.stick[0] > 0.0f) ? WHEELRIGHTMOUSE : WHEELLEFTMOUSE) :
-                               ((pointer.ui_panel_scroll_dir > 0) ? WHEELUPMOUSE :
-                                                                    WHEELDOWNMOUSE);
+                               ((pointer.ui_panel_scroll_dir > 0) ? WHEELUPMOUSE : WHEELDOWNMOUSE);
   wm_event_add_xr_ui(
       panel.win, type, KM_PRESS, panel.cursor_xy, wm_xr_ui_panel_modifier_get(ui), nullptr);
   /* Faster the further the stick is pushed. Its position is unknown (zero) with action maps saved
@@ -3269,7 +3308,7 @@ wmWindow *wm_xr_ui_panel_eyedropper_window_find(const wmWindow *win,
   return ui.eyedropper_target;
 }
 
-void wm_xr_ui_panel_actions_update(const wmWindowManager *wm, wmXrSessionState *state)
+void wm_xr_ui_panel_actions_update(wmWindowManager *wm, wmXrSessionState *state)
 {
   wmXrUiPanelState &ui = state->ui_panel;
 
@@ -3292,6 +3331,8 @@ void wm_xr_ui_panel_actions_update(const wmWindowManager *wm, wmXrSessionState *
 
   float nav_mat[4][4];
   wm_xr_pose_scale_to_mat(&state->nav_pose, state->viewer_scale, nav_mat);
+
+  wm_xr_ui_bars_update(wm, state);
 
   /* Placement, pin mode, moving by hand, resizing. */
   for (wmXrUiPanel &panel : ui.panels) {
@@ -3358,6 +3399,7 @@ void wm_xr_ui_panel_actions_update(const wmWindowManager *wm, wmXrSessionState *
   for (wmXrController &controller : state->controllers) {
     wm_xr_ui_panel_controller_hit_test(state, controller, nav_mat);
   }
+  wm_xr_ui_touch_pinch_update(wm, state);
   wm_xr_ui_panel_drag_update(wm, state);
   wm_xr_ui_panel_eyedropper_update(wm, state);
   if (ui.context_hold_path[0]) {
@@ -3410,6 +3452,9 @@ void wm_xr_ui_panel_actions_update(const wmWindowManager *wm, wmXrSessionState *
       panel.view_all_pending = false;
       wm_xr_ui_panel_view_all(panel);
     }
+    if (ui.pinch.is_active && ui.pinch.panel == i) {
+      continue;
+    }
 
     wmXrController *pointer = nullptr;
     for (wmXrController &controller : state->controllers) {
@@ -3442,17 +3487,21 @@ void wm_xr_ui_panel_actions_update(const wmWindowManager *wm, wmXrSessionState *
         pointer->ui_ray_target = XR_UI_RAY_TARGET_WINDOW_BUTTON;
       }
       if (panel.press_is_pending && panel.press_is_drag) {
-        /* B/Y is held and moved: pan the view, from where the button was pressed. */
+        /* B/Y is held and moved: pan the view, from where the button was pressed. The trigger only
+         * waited for the other hand, see #wm_xr_ui_touch_pinch_begin(). */
         panel.press_is_pending = false;
-        panel.press_type = MIDDLEMOUSE;
+        if (panel.press_type == RIGHTMOUSE) {
+          panel.press_type = MIDDLEMOUSE;
+        }
         wm_event_add_xr_ui(panel.win,
-                           MIDDLEMOUSE,
+                           wmEventType(panel.press_type),
                            KM_PRESS,
                            panel.press_xy,
                            wmEventModifierFlag(panel.press_modifier),
                            nullptr);
       }
       wm_xr_ui_panel_cursor_move(ui, panel, xy);
+      wm_xr_ui_touch_feedback(wm, state, *pointer, panel, xy);
       STRNCPY(panel.pointer_path, pointer->subaction_path);
 
       /* Repeated scrolling while the thumbstick is held. */
@@ -3493,6 +3542,16 @@ static void wm_xr_ui_panel_mouse_button(const wmWindowManager *wm,
       wm_xr_ui_panel_drag_cancel(state);
       return;
     }
+    if (type == RIGHTMOUSE && controller.ui_panel_index != -1) {
+      /* B/Y held while dragging with the trigger: finer steps, like in the scene. */
+      wmXrUiPanel &panel = ui.panels[controller.ui_panel_index];
+      if (panel.press_type == LEFTMOUSE && !panel.press_is_pending &&
+          STREQ(panel.press_path, controller.subaction_path) && !ui.pinch.is_active)
+      {
+        panel.press_modifier |= KM_SHIFT;
+        return;
+      }
+    }
     if (wm_xr_ui_panel_controller_is_busy(ui, controller) || controller.gesture_action) {
       return;
     }
@@ -3503,13 +3562,17 @@ static void wm_xr_ui_panel_mouse_button(const wmWindowManager *wm,
         wmXrUiPanel &panel = ui.panels[index];
         if (panel.press_path[0] != '\0') {
           /* The other controller is pressing already. */
+          if (type == LEFTMOUSE && wm_xr_ui_touch_pinch_begin(state, controller, index)) {
+            wmWindowManager *wm_mut = G_MAIN->wm.first();
+            wm_xr_tools_haptic(&wm_mut->xr, state, controller.subaction_path, XR_HAPTIC_GRAB);
+          }
           return;
         }
         if (wm_xr_ui_panel_window_is_blocked(state, panel.win)) {
           return;
         }
         int xy[2];
-        wm_xr_ui_panel_controller_cursor_get(panel, controller, xy);
+        const eXrUiSnapResult snap = wm_xr_ui_panel_controller_cursor_get(panel, controller, xy);
         const double time = BLI_time_now_seconds();
         int raw_xy[2];
         wm_xr_ui_panel_uv_to_window_xy(panel, controller.ui_panel_uv, raw_xy);
@@ -3536,6 +3599,13 @@ static void wm_xr_ui_panel_mouse_button(const wmWindowManager *wm,
          * right away, and with a modifier key Blender has its own actions (e.g. cutting links). */
         panel.press_is_pending = type == RIGHTMOUSE && panel.press_modifier == 0 &&
                                  !wm_xr_ui_panel_window_modal_running(panel.win);
+        if (type == LEFTMOUSE && snap == XR_UI_SNAP_NONE && panel.press_modifier == 0 &&
+            wm_xr_ui_touch_pinch_is_possible(state, controller, index, xy) &&
+            !wm_xr_ui_panel_window_modal_running(panel.win))
+        {
+          /* Both hands are on the view, the other one may press too. */
+          panel.press_is_pending = true;
+        }
         if (!panel.press_is_pending) {
           wm_event_add_xr_ui(panel.win,
                              type,
@@ -3607,10 +3677,22 @@ static void wm_xr_ui_panel_mouse_button(const wmWindowManager *wm,
 
   wm_xr_tool_window_mouse_button(state, controller, type, val);
 
+  if (type == LEFTMOUSE && wm_xr_ui_touch_pinch_uses(ui, controller.subaction_path)) {
+    wm_xr_ui_touch_pinch_end(ui);
+    return;
+  }
+
   for (int i = 0; i < XR_UI_PANELS_MAX; i++) {
     wmXrUiPanel &panel = ui.panels[i];
     if (!panel.win) {
       continue;
+    }
+    if (type == RIGHTMOUSE && panel.press_type == LEFTMOUSE &&
+        STREQ(panel.press_path, controller.subaction_path) && (panel.press_modifier & KM_SHIFT) &&
+        !(wm_xr_ui_panel_modifier_get(ui) & KM_SHIFT))
+    {
+      /* No finer steps anymore. */
+      panel.press_modifier &= ~KM_SHIFT;
     }
     if (STREQ(panel.press_path, controller.subaction_path) &&
         (panel.press_type == type || (type == RIGHTMOUSE && panel.press_type == MIDDLEMOUSE)))
@@ -3681,6 +3763,13 @@ static void wm_xr_ui_panel_grab(wmXrSessionState *state,
     if (panel.grab_path[0] != '\0' || !panel.is_placed) {
       return;
     }
+    float nav_mat[4][4], nav_imat[4][4], hit_base[3];
+    wm_xr_pose_scale_to_mat(&state->nav_pose, state->viewer_scale, nav_mat);
+    invert_m4_m4(nav_imat, nav_mat);
+    mul_v3_m4v3(hit_base, nav_imat, controller.ui_panel_hit_loc);
+    if (wm_xr_ui_bar_detach_begin(ui, controller, hit_base)) {
+      return;
+    }
     float controller_mat[4][4], controller_imat[4][4];
     wm_xr_ui_panel_mat_normalized(controller.aim_mat_base, controller_mat);
     invert_m4_m4(controller_imat, controller_mat);
@@ -3690,9 +3779,11 @@ static void wm_xr_ui_panel_grab(wmXrSessionState *state,
   else if (val == KM_RELEASE) {
     float nav_mat[4][4];
     wm_xr_pose_scale_to_mat(&state->nav_pose, state->viewer_scale, nav_mat);
+    wm_xr_ui_bar_detach_end(ui, controller.subaction_path);
     for (wmXrUiPanel &panel : ui.panels) {
       if (panel.win && STREQ(panel.grab_path, controller.subaction_path)) {
         panel.grab_path[0] = '\0';
+        wm_xr_ui_bar_released(state, panel, controller);
         wm_xr_ui_panel_anchor_store(state, panel, nav_mat);
       }
     }
@@ -3778,7 +3869,7 @@ bool wm_xr_ui_panel_action_handle(const wmWindowManager *wm,
     if (action->type == XR_VECTOR2F_INPUT && action->states && val != KM_RELEASE) {
       for (uint i = 0; i < action->count_subaction_paths; i++) {
         if (STREQ(action->subaction_paths[i], subaction_path)) {
-          copy_v2_v2(controller->stick, static_cast<const float (*)[2]>(action->states)[i]);
+          copy_v2_v2(controller->stick, static_cast<const float(*)[2]>(action->states)[i]);
           break;
         }
       }
@@ -3876,7 +3967,8 @@ static void wm_xr_ui_panel_draw_one(const wmXrSessionState *state,
     immBindBuiltinProgram(GPU_SHADER_3D_UNIFORM_COLOR);
     if (is_grabbed) {
       /* Highlight the frame while the panel is moved. */
-      immUniformColor4fv(wmXrUiPanelState::handle_color);
+      immUniformColor4fv(panel.bar_attach_ready ? wmXrUiPanelState::accent_color :
+                                                  wmXrUiPanelState::handle_color);
     }
     else {
       immUniformColor4f(0.1f, 0.1f, 0.1f, 1.0f);
@@ -3893,7 +3985,8 @@ static void wm_xr_ui_panel_draw_one(const wmXrSessionState *state,
         handle_active = true;
       }
     }
-    const float handle = ui_panel_handle_size * panel.scale;
+    const bool show_handle = !panel.is_bar || panel.toolbar.is_visible;
+    const float handle = show_handle ? ui_panel_handle_size * panel.scale : 0.0f;
     if (handle_active) {
       immUniformColor4fv(wmXrUiPanelState::handle_color);
     }
@@ -4090,6 +4183,7 @@ void wm_xr_session_windows_close(bContext *C, wmWindowManager *wm)
   wm_xr_tool_window_close(C, wm);
   wm_xr_animation_windows_close(C, wm);
   wm_xr_editors_close(C, wm);
+  wm_xr_ui_bars_close(C, wm);
 }
 
 void wm_xr_ui_panel_window_hide(const wmWindowManager *wm, wmXrSessionState *state, wmWindow *win)
@@ -4103,7 +4197,17 @@ void wm_xr_ui_panel_window_hide(const wmWindowManager *wm, wmXrSessionState *sta
 static int wm_xr_ui_panel_add(wmXrSessionState *state, wmWindow *win, const float ui_scale)
 {
   wmXrUiPanelState &ui = state->ui_panel;
-  const int index = wm_xr_ui_panel_index_of_window(ui, nullptr);
+  /* Bars have their own places, so they don't take one from the windows. */
+  const bool is_bar = wm_xr_ui_bar_window_is_bar(win);
+  const int first = is_bar ? XR_UI_WINDOWS_MAX : 0;
+  const int len = is_bar ? XR_UI_BARS_MAX : XR_UI_WINDOWS_MAX;
+  int index = -1;
+  for (int i = first; i < first + len; i++) {
+    if (!ui.panels[i].win) {
+      index = i;
+      break;
+    }
+  }
   if (index == -1) {
     return -1;
   }
@@ -4120,6 +4224,7 @@ static int wm_xr_ui_panel_add(wmXrSessionState *state, wmWindow *win, const floa
   panel.win = win;
   panel.win_size[0] = panel.win_size[1] = 0;
   panel.scale = 1.0f;
+  panel.is_bar = is_bar;
   panel.anchor = XR_UI_PANEL_ANCHOR_ROOM;
   /* Placed in front of the viewer on the next actions update. */
   panel.is_placed = false;
@@ -4157,7 +4262,8 @@ static wmOperatorStatus wm_xr_ui_panel_toggle_exec(bContext *C, wmOperator *op)
 
   const int index = wm_xr_ui_panel_add(state, win, RNA_float_get(op->ptr, "ui_scale"));
   if (index == -1) {
-    BKE_reportf(op->reports, RPT_ERROR, "At most %d windows can be shown in VR", XR_UI_PANELS_MAX);
+    BKE_reportf(
+        op->reports, RPT_ERROR, "At most %d windows can be shown in VR", XR_UI_WINDOWS_MAX);
     return OPERATOR_CANCELLED;
   }
 
@@ -4351,7 +4457,7 @@ static wmOperatorStatus wm_xr_ui_layout_save_exec(bContext *C, wmOperator *op)
                                         wm_xr_editor_identifier(editor) :
                                         wm_xr_animation_window_identifier(state, panel.win);
     if (!panel.win || !panel.is_placed ||
-        (!editor_identifier && WM_window_is_temp_screen(panel.win)))
+        (!editor_identifier && !panel.is_bar && WM_window_is_temp_screen(panel.win)))
     {
       /* Temporary windows (VR Tool View, file browser) would come back as a whole workspace. */
       continue;
@@ -4361,11 +4467,20 @@ static wmOperatorStatus wm_xr_ui_layout_save_exec(bContext *C, wmOperator *op)
       continue;
     }
     wm_xr_ui_panel_anchor_store(state, panel, nav_mat);
+    std::string bar_identifier;
+    if (panel.is_bar) {
+      bar_identifier = wm_xr_ui_bar_identifier_get(panel);
+      wm_xr_ui_bar_origin_top(panel, true);
+    }
     /* Tab separated: the workspace name may contain spaces. */
     fprintf(fp,
             "%s\t%s\t%.4f\t%.4f\t%d\t%s\t",
-            editor_identifier ? "editor" : "panel",
-            editor_identifier ? editor_identifier : workspace->id.name + 2,
+            panel.is_bar      ? "bar" :
+            editor_identifier ? "editor" :
+                                "panel",
+            panel.is_bar      ? bar_identifier.c_str() :
+            editor_identifier ? editor_identifier :
+                                workspace->id.name + 2,
             panel.scale,
             panel.win->runtime->xr_ui_scale,
             panel.anchor,
@@ -4374,6 +4489,9 @@ static wmOperatorStatus wm_xr_ui_layout_save_exec(bContext *C, wmOperator *op)
     wm_xr_ui_layout_write_mat(fp, panel.anchor_offset);
     wm_xr_ui_layout_write_mat(fp, panel.anchor_mat_world);
     fprintf(fp, "\n");
+    if (panel.is_bar) {
+      wm_xr_ui_bar_origin_top(panel, false);
+    }
     count++;
   }
   fclose(fp);
@@ -4385,7 +4503,9 @@ static wmOperatorStatus wm_xr_ui_layout_save_exec(bContext *C, wmOperator *op)
 struct XrUiLayoutEntry {
   /** A single editor (#wm_xr_editor_identifier) instead of a window with a workspace. */
   bool is_editor;
-  char workspace[MAX_ID_NAME];
+  /** A floating bar (#wm_xr_ui_bar_identifier_get). */
+  bool is_bar;
+  char workspace[1024];
   float scale;
   float ui_scale;
   int anchor;
@@ -4400,7 +4520,8 @@ static bool wm_xr_ui_layout_parse_line(const char *line, XrUiLayoutEntry &r_entr
   /* panel (or editor) \t workspace (or editor type) \t scale \t ui_scale \t anchor \t
    * anchor_path \t matrices. */
   r_entry.is_editor = STRPREFIX(line, "editor\t");
-  if (!r_entry.is_editor && !STRPREFIX(line, "panel\t")) {
+  r_entry.is_bar = STRPREFIX(line, "bar\t");
+  if (!r_entry.is_editor && !r_entry.is_bar && !STRPREFIX(line, "panel\t")) {
     return false;
   }
   const char *fields[6];
@@ -4504,7 +4625,7 @@ static wmOperatorStatus wm_xr_ui_layout_load_exec(bContext *C, wmOperator *op)
   }
 
   Vector<XrUiLayoutEntry> entries;
-  char line[2048];
+  char line[4096];
   while (fgets(line, sizeof(line), fp)) {
     line[strcspn(line, "\r\n")] = '\0';
     XrUiLayoutEntry entry = {};
@@ -4515,11 +4636,19 @@ static wmOperatorStatus wm_xr_ui_layout_load_exec(bContext *C, wmOperator *op)
   fclose(fp);
 
   wm_xr_ui_panel_remove_all(wm, state);
+  wm_xr_ui_bars_close_hidden(C, state);
 
   int loaded = 0, skipped = 0;
   for (const XrUiLayoutEntry &entry : entries) {
     wmWindow *win = nullptr;
-    if (entry.is_editor) {
+    int index = -1;
+    if (entry.is_bar) {
+      index = wm_xr_ui_bar_from_identifier(C, state, op->reports, entry.workspace, entry.ui_scale);
+      if (index != -1) {
+        win = ui.panels[index].win;
+      }
+    }
+    else if (entry.is_editor) {
       const int editor = wm_xr_editor_from_identifier(entry.workspace);
       win = (editor != -1) ? wm_xr_editor_window_ensure(C, state, editor) :
                              wm_xr_animation_window_from_identifier(C, state, entry.workspace);
@@ -4533,7 +4662,9 @@ static wmOperatorStatus wm_xr_ui_layout_load_exec(bContext *C, wmOperator *op)
       skipped++;
       continue;
     }
-    const int index = wm_xr_ui_panel_add(state, win, entry.ui_scale);
+    if (index == -1) {
+      index = wm_xr_ui_panel_add(state, win, entry.ui_scale);
+    }
     if (index == -1) {
       skipped++;
       continue;
@@ -4700,7 +4831,12 @@ static wmOperatorStatus wm_xr_ui_layout_template_exec(bContext *C, wmOperator *o
   }
   const XrUiLayoutTemplate &layout_template = ui_layout_templates[template_index];
 
-  wm_xr_ui_panel_remove_all(wm, state);
+  /* The bars stay where they are, templates only arrange windows. */
+  for (int i = 0; i < XR_UI_WINDOWS_MAX; i++) {
+    if (ui.panels[i].win) {
+      wm_xr_ui_panel_remove(wm, state, i);
+    }
+  }
 
   int loaded = 0, skipped = 0;
   for (const XrUiLayoutTemplateWindow &entry : layout_template.windows) {
@@ -4805,6 +4941,7 @@ void wm_xr_ui_panel_operatortypes_register()
   WM_operatortype_append(WM_OT_xr_ui_scroll);
   WM_operatortype_append(WM_OT_xr_ui_radial);
   WM_operatortype_append(WM_OT_xr_ui_radial_stick);
+  WM_operatortype_append(WM_OT_xr_ui_bar);
   WM_operatortype_append(WM_OT_xr_ui_layout_save);
   WM_operatortype_append(WM_OT_xr_ui_layout_load);
   WM_operatortype_append(WM_OT_xr_ui_layout_template);

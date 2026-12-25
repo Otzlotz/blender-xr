@@ -261,6 +261,16 @@ struct WindowRuntime {
    */
   int xr_popup_margin = 0;
 
+  /**
+   * Show only one panel in the Properties editor of this window: its #PanelType::idname, empty for
+   * all of them. Used for the floating bars inside VR (see `wm_xr_ui_bars.cc`).
+   */
+  std::string xr_panel_idname;
+  /** For panels of modifiers, constraints, ...: the name of the item to show. */
+  std::string xr_panel_item;
+  /** Unfold the panel when it is shown for the first time. */
+  bool xr_panel_open = false;
+
   /** Private runtime info to show text in the status bar. */
   void *cursor_keymap_status = nullptr;
 

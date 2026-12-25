@@ -207,6 +207,11 @@ static void wm_xr_direct_tip_get(const wmXrController &controller,
   madd_v3_v3v3fl(r_tip, controller.aim_mat[3], forward, direct_tool_length * scale);
 }
 
+float wm_xr_direct_tool_length_get()
+{
+  return direct_tool_length;
+}
+
 /** Pose mode of an armature: the direct tools work on its bones. */
 static bool wm_xr_direct_pose_mode(const bContext *C)
 {
