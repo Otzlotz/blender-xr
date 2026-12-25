@@ -14,6 +14,7 @@ import os
 import bpy
 import bmesh
 import json
+import re
 import os
 import time
 from mathutils import Vector, Quaternion
@@ -1029,7 +1030,12 @@ if "cmd" in PART:
     expect_fn("cmd_duplicate", lambda st: (len(points_of(bpy.context.object)) == 6, len(points_of(bpy.context.object))))
     command(5)
     expect_fn("cmd_delete", lambda st: (len(points_of(bpy.context.object)) == 5, len(points_of(bpy.context.object))))
-    command(31)  # XR_UI_COMMAND_SNAP_ALIGN_ROTATION
+    # Read the number from the sources, it changes with the list of commands.
+    names = open(os.environ["BLENDER_SRC"] +
+                 "/source/blender/windowmanager/xr/intern/wm_xr_intern.hh").read()
+    names = re.sub(r"/\*.*?\*/", "", names[names.index("XR_UI_COMMAND_NONE = 0"):], flags=re.S)
+    names = [n.strip() for n in names.split(",")]
+    command(names.index("XR_UI_COMMAND_SNAP_ALIGN_ROTATION"))
     expect_fn("cmd_align", lambda st: (ts().use_snap_align_rotation, ""))
 
 
