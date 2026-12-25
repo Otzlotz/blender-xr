@@ -2343,18 +2343,17 @@ static bool wm_xr_ui_menu_item_exec(wmXrSessionState *state,
     case XR_UI_MENU_ITEM_BACK:
       ui.radial_menu = (ui.radial_menu == XR_UI_RADIAL_MENU_MODES) ?
                            wm_xr_ui_radial_menu_tools_get(state) :
-                       (ui.radial_menu == XR_UI_RADIAL_MENU_CAMERA) ?
-                           XR_UI_RADIAL_MENU_ANIMATION :
+                       (ui.radial_menu == XR_UI_RADIAL_MENU_CAMERA) ? XR_UI_RADIAL_MENU_ANIMATION :
                        ELEM(ui.radial_menu, XR_UI_RADIAL_MENU_CONSTRAINT, XR_UI_RADIAL_MENU_SNAP) ?
-                           XR_UI_RADIAL_MENU_TRANSFORM :
+                                                                      XR_UI_RADIAL_MENU_TRANSFORM :
                        ELEM(ui.radial_menu,
                             XR_UI_RADIAL_MENU_PIVOT,
                             XR_UI_RADIAL_MENU_AFFECT,
                             XR_UI_RADIAL_MENU_CURSOR) ?
-                           XR_UI_RADIAL_MENU_TRANSFORM :
+                                                                      XR_UI_RADIAL_MENU_TRANSFORM :
                        ELEM(ui.radial_menu, XR_UI_RADIAL_MENU_KEYS, XR_UI_RADIAL_MENU_PHYSICS) ?
-                           XR_UI_RADIAL_MENU_MODIFY :
-                           XR_UI_RADIAL_MENU_ROOT;
+                                                                      XR_UI_RADIAL_MENU_MODIFY :
+                                                                      XR_UI_RADIAL_MENU_ROOT;
       ui.radial_page = 0;
       return true;
     case XR_UI_MENU_ITEM_MORE:

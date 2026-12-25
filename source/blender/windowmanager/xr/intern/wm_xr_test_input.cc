@@ -68,6 +68,9 @@ static void debug_controller_apply(wmXrController &controller)
     copy_m4_m4(controller.aim_mat, debug_pose[hand]);
     /* Panels are hit in base space, the tests don't navigate. */
     copy_m4_m4(controller.aim_mat_base, debug_pose[hand]);
+    /* For the operators that are given the pose of the action. */
+    mat4_to_loc_quat(
+        controller.aim_pose.position, controller.aim_pose.orientation_quat, debug_pose[hand]);
     controller.aim_active = true;
     controller.trigger_value = debug_trigger[hand];
     if (debug_pose_grip) {

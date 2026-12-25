@@ -121,8 +121,8 @@ static void wm_xr_object_cursor_to_hand(bContext *C, const float location[3])
   Scene *scene = CTX_data_scene(C);
   copy_v3_v3(scene->cursor.location, location);
   DEG_id_tag_update(&scene->id, ID_RECALC_SYNC_TO_EVAL);
+  /* No undo step: undo never changes the 3D cursor. */
   WM_event_add_notifier(C, NC_SCENE | NA_EDITED, scene);
-  ED_undo_push(C, "XR 3D Cursor");
 }
 
 static void wm_xr_object_parent_set(bContext *C, wmOperator *op, const char *type)
@@ -144,7 +144,7 @@ static void wm_xr_object_parent_set(bContext *C, wmOperator *op, const char *typ
   });
 }
 
-/** Make the selected objects rigid bodies of this type. Remove them if the active one is already. */
+/** Make the selected objects rigid bodies of this type, or remove them if the active one is. */
 static void wm_xr_object_rigid_body_set(bContext *C, wmOperator *op, const eRigidBodyOb_Type type)
 {
   const Object *ob = CTX_data_active_object(C);
@@ -300,7 +300,8 @@ static void wm_xr_object_physics_apply(bContext *C, wmOperator *op)
     is_bake_outdated |= wm_xr_physics_caches_reset(scene, static_cast<Object *>(ptr.data));
   }
   if (is_bake_outdated) {
-    BKE_report(op->reports, RPT_WARNING, "The physics bake is outdated, delete it to simulate again");
+    BKE_report(
+        op->reports, RPT_WARNING, "The physics bake is outdated, delete it to simulate again");
   }
 }
 
@@ -350,10 +351,9 @@ bool wm_xr_object_command_exec(bContext *C,
       return true;
     case XR_UI_COMMAND_SELECTION_TO_CURSOR:
       wm_xr_tools_tool_window_call(C, [&]() {
-        wm_xr_object_operator_call(
-            C, "VIEW3D_OT_snap_selected_to_cursor", [](PointerRNA &ptr) {
-              RNA_boolean_set(&ptr, "use_offset", false);
-            });
+        wm_xr_object_operator_call(C, "VIEW3D_OT_snap_selected_to_cursor", [](PointerRNA &ptr) {
+          RNA_boolean_set(&ptr, "use_offset", false);
+        });
       });
       tools.show_cursor = true;
       return true;

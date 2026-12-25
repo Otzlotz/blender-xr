@@ -644,7 +644,9 @@ static void wm_xr_snap_object_find(bContext *C,
 
   const bool has_geometry = mesh && mesh->verts_num > 0;
   /* Empties, lights, cameras, ... have only their origin. */
-  if (((mode & SCE_SNAP_TO_ORIGIN) && !target.object_to_world) || (!has_geometry && (mode & SCE_SNAP_TO_VERTEX))) {
+  if (((mode & SCE_SNAP_TO_ORIGIN) && !target.object_to_world) ||
+      (!has_geometry && (mode & SCE_SNAP_TO_VERTEX)))
+  {
     for (const int i : sources.index_range()) {
       best.test(i, sources[i], obmat.location());
     }

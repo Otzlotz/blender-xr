@@ -28,7 +28,6 @@
 #include "BLI_string.hh"
 #include "BLI_string_utf8.hh"
 
-#include "BKE_armature.hh"
 #include "BKE_context.hh"
 #include "BKE_main.hh"
 #include "BKE_node_runtime.hh"
@@ -37,7 +36,6 @@
 
 #include "BLT_translation.hh"
 
-#include "DNA_armature_types.h"
 #include "DNA_modifier_types.h"
 #include "DNA_object_force_types.h"
 #include "DNA_object_types.h"
@@ -68,7 +66,6 @@ static constexpr const char *gizmo_groups[] = {
     "VIEW3D_GGT_camera",
     "VIEW3D_GGT_force_field",
     "VIEW3D_GGT_empty_image",
-    "VIEW3D_GGT_armature_spline",
     "VIEW3D_GGT_geometry_nodes",
 };
 
@@ -109,15 +106,6 @@ static bool wm_xr_gizmos_object_poll(const bContext *C)
   const Object *ob = CTX_data_active_object(C);
   if (!ob) {
     return false;
-  }
-  if (ob->mode == OB_MODE_POSE) {
-    if (ob->type != OB_ARMATURE ||
-        id_cast<const bArmature *>(ob->data)->drawtype != ARM_DRAW_TYPE_B_BONE)
-    {
-      return false;
-    }
-    const bPoseChannel *pchan = CTX_data_active_pose_bone(C);
-    return pchan && pchan->bone_get(*ob) && pchan->bone_get(*ob)->segments > 1;
   }
   if (ob->mode == OB_MODE_EDIT) {
     return wm_xr_gizmos_nodes_poll(*ob);
@@ -246,7 +234,7 @@ int wm_xr_gizmos_select_radius(const wmWindowManager *wm, const wmWindow *win)
     return 0;
   }
   const wmXrToolWindowState &tw = wm->xr.runtime->session_state.tool_window;
-  if (!win || tw.win != win || !tw.gizmos.is_active) {
+  if (!win || tw.win != win || !(tw.gizmos.is_active || tw.gizmos.is_dragging)) {
     return 0;
   }
   return int(gizmo_radii[ARRAY_SIZE(gizmo_radii) - 1] * UI_SCALE_FAC);
@@ -398,8 +386,7 @@ void wm_xr_gizmos_hover_update(bContext *C,
 
   const void *target = gizmos.is_hovered ? gz : nullptr;
   if (target && target != gizmos.hover_target) {
-    wm_xr_tools_haptic(
-        &CTX_wm_manager(C)->xr, state, controller->subaction_path, XR_HAPTIC_HOVER);
+    wm_xr_tools_haptic(&CTX_wm_manager(C)->xr, state, controller->subaction_path, XR_HAPTIC_HOVER);
   }
   gizmos.hover_target = target;
 }
@@ -435,8 +422,7 @@ bool wm_xr_gizmos_press_test(const wmXrSessionState *state,
                              wmGizmoMap *gzmap)
 {
   const wmXrGizmosState &gizmos = state->tool_window.gizmos;
-  return gizmos.is_active && gizmos.is_hovered &&
-         STREQ(gizmos.path, controller.subaction_path) &&
+  return gizmos.is_active && gizmos.is_hovered && STREQ(gizmos.path, controller.subaction_path) &&
          wm_xr_gizmos_highlight_get(gzmap) != nullptr;
 }
 

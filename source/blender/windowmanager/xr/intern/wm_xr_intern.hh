@@ -541,8 +541,8 @@ enum eXrUiCommand {
   /** Run an operator of the menus: the #wm_xr_menu_operator_get() index is added to this. */
   XR_UI_COMMAND_OPERATOR_FIRST = 4000,
   /**
-   * From here on a button of the menus runs the command with the same ID directly, without an entry
-   * in `eXrUiMenuItem`.
+   * From here on a button of the menus runs the command with the same ID directly, without an
+   * entry in `eXrUiMenuItem`.
    */
   XR_UI_COMMAND_DIRECT_FIRST = 5000,
   /* Pivot, "Affect Only", 3D cursor, parenting and physics (5500 to 5999), see
@@ -1479,11 +1479,8 @@ void wm_xr_object_menu_state_update(const bContext *C, wmXrMenuState &menu);
  * \param location: World space location of the menu, for "To Hand".
  * \return True if \a command was one of these commands.
  */
-bool wm_xr_object_command_exec(bContext *C,
-                               wmOperator *op,
-                               wmXrSessionState *state,
-                               int command,
-                               const float location[3]);
+bool wm_xr_object_command_exec(
+    bContext *C, wmOperator *op, wmXrSessionState *state, int command, const float location[3]);
 bool wm_xr_object_command_keeps_menu(int command);
 
 /* `wm_xr_affect.cc` */

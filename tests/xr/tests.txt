@@ -102,3 +102,11 @@ v_pan|170|test_editors.py|PART=pan GPU=vulkan|
 v_text|170|test_editors.py|PART=text GPU=vulkan|
 v_windows|170|test_interplay.py|PART=windows GPU=vulkan|
 v_layout|170|test_interplay.py|PART=layout GPU=vulkan|
+o_giz_cam|290|test_object_tools.py|PART=gizmo_camera,gizmo_near|
+o_giz_lights|290|test_object_tools.py|PART=gizmo_light|
+o_giz_misc|290|test_object_tools.py|PART=gizmo_misc,gizmo_nodes|
+o_menus|290|test_object_tools.py|PART=menu_cursor,parent|
+o_origin|290|test_object_tools.py|PART=origin,parents|
+o_physics|290|test_object_tools.py|PART=stack,cloth|
+o_pivot|290|test_object_tools.py|PART=pivot,cursor|
+o_sim|290|test_object_tools.py|PART=grab_sim|

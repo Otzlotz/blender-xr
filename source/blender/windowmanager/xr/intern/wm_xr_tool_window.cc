@@ -149,7 +149,17 @@ static bool wm_xr_tool_window_view_get(wmWindow *win,
 static bool wm_xr_tool_window_has_popup(wmWindow *win)
 {
   bScreen *screen = WM_window_get_active_screen(win);
-  return screen && !BLI_listbase_is_empty(&screen->regionbase);
+  if (!screen) {
+    return false;
+  }
+  /* Tooltips (e.g. of gizmos the hand points at) are not to be clicked at. */
+  const ARegion *region_tip = screen->tool_tip ? screen->tool_tip->region : nullptr;
+  for (const ARegion &region : screen->regionbase) {
+    if (&region != region_tip) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /** A modal operator (transform, stroke, box select, knife, gizmo tweak, ...) runs in the window. */
@@ -889,11 +899,13 @@ bool wm_xr_tool_window_drag_drop(wmXrSessionState *state)
 }
 
 /**
- * The view follows an empty hand, so that gizmos of the active object are highlighted when it points
- * at them (see `wm_xr_gizmos.cc`).
+ * The view follows an empty hand, so that gizmos of the active object are highlighted when it
+ * points at them (see `wm_xr_gizmos.cc`).
  */
-static void wm_xr_tool_window_gizmos_follow(
-    bContext *C, wmXrSessionState *state, ARegion *region, View3D *v3d)
+static void wm_xr_tool_window_gizmos_follow(bContext *C,
+                                            wmXrSessionState *state,
+                                            ARegion *region,
+                                            View3D *v3d)
 {
   wmXrToolWindowState &tw = state->tool_window;
   wmXrGizmosState &gizmos = tw.gizmos;

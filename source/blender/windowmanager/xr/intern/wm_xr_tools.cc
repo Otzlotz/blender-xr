@@ -576,8 +576,9 @@ struct XrTransformData {
 /** Number of transformed items: objects, bones or (edit mode) one for all vertices. */
 static int wm_xr_transform_items_num(const XrTransformData *data)
 {
-  return (data->is_edit || data->is_cursor) ? 1 :
-                         (!data->pchans.is_empty() ? data->pchans.size() : data->objects.size());
+  return (data->is_edit || data->is_cursor) ?
+             1 :
+             (!data->pchans.is_empty() ? data->pchans.size() : data->objects.size());
 }
 
 /**
@@ -1410,7 +1411,8 @@ static bool wm_xr_transform_data_init(bContext *C, XrTransformData *data)
         break;
       }
     }
-    if (!parent_selected && (!only_origins || XrAffectOnly::can_move_origin(CTX_data_main(C), ob))) {
+    if (!parent_selected && (!only_origins || XrAffectOnly::can_move_origin(CTX_data_main(C), ob)))
+    {
       data->objects.append(ob);
     }
   }
@@ -1784,10 +1786,8 @@ static void wm_xr_transform_restore(bContext *C, XrTransformData *data)
   }
   for (const int i : data->objects.index_range()) {
     wm_xr_transform_restore_object(C, data->objects[i], data->object_channels[i]);
-    wm_xr_physics_grab_cancel(CTX_data_scene(C),
-                              data->objects[i],
-                              data->object_original[i],
-                              data->object_channels[i]);
+    wm_xr_physics_grab_cancel(
+        CTX_data_scene(C), data->objects[i], data->object_original[i], data->object_channels[i]);
   }
   wm_xr_transform_restore_object_neighbors(C, data);
   data->affect.restore();
@@ -2243,8 +2243,7 @@ static float4x4 wm_xr_transform_pivot_delta(const XrTransformSettings &settings,
 }
 
 /** "Affect Only > Locations": the objects keep their rotation and scale. */
-static void wm_xr_transform_only_locations(const XrTransformData *data,
-                                           MutableSpan<float4x4> ends)
+static void wm_xr_transform_only_locations(const XrTransformData *data, MutableSpan<float4x4> ends)
 {
   if (!data->only_locations || data->objects.is_empty()) {
     return;
@@ -2338,8 +2337,9 @@ static void wm_xr_transform_ends_calc(bContext *C,
       float basis[3][3];
       const Object *ob_basis = data->is_edit ? CTX_data_edit_object(C) : nullptr;
       copy_m3_m4(basis,
-                 (ob_basis ? ob_basis->object_to_world() :
-                             wm_xr_transform_item_start(data, wm_xr_transform_active_item(C, data)))
+                 (ob_basis ?
+                      ob_basis->object_to_world() :
+                      wm_xr_transform_item_start(data, wm_xr_transform_active_item(C, data)))
                      .ptr());
       const float4x4 pivot_delta = wm_xr_transform_pivot_delta(
           settings, delta, *data->pivot, basis);
@@ -2492,8 +2492,7 @@ static void wm_xr_transform_apply(bContext *C,
     }
   }
   if (snapped && (ts->snap_flag & SCE_SNAP_ROTATE) && !axis_mask && data->pchans.is_empty() &&
-      !data->only_locations &&
-      !math::is_zero(snap_normal))
+      !data->only_locations && !math::is_zero(snap_normal))
   {
     wm_xr_transform_align_rotation(
         data, snap_item, float3(state->tools.snap_point_target), snap_normal, ends);
@@ -2782,7 +2781,8 @@ static void wm_xr_transform_grab_update(bContext *C,
       return;
     }
     /* The puller extrudes curves and bones, then the new points follow the hand. */
-    data->is_extruded = !data->is_cursor && wm_xr_direct_drag_extrudes(C, state, data->user_path) &&
+    data->is_extruded = !data->is_cursor &&
+                        wm_xr_direct_drag_extrudes(C, state, data->user_path) &&
                         data->extrude.run(C);
     /* From here, so that nothing jumps. */
     if (!wm_xr_transform_start(C, state, data, actiondata, -1)) {
@@ -2847,14 +2847,18 @@ static bool wm_xr_transform_grab_finish(bContext *C,
     /* Catch up if the last input was skipped. */
     wm_xr_transform_apply(C, op, data, actiondata);
   }
+  if (data->is_cursor) {
+    /* No undo step: undo never changes the 3D cursor. */
+    return false;
+  }
   wm_xr_transform_ik_end(C, data, true);
   wm_xr_transform_autokey(C, data);
   wm_xr_transform_automerge(C, data);
   if (wm_xr_transform_physics_reset(C, data)) {
-    BKE_report(op->reports, RPT_WARNING, "The physics bake is outdated, delete it to simulate again");
+    BKE_report(
+        op->reports, RPT_WARNING, "The physics bake is outdated, delete it to simulate again");
   }
   ED_undo_push(C,
-               data->is_cursor          ? "XR 3D Cursor" :
                data->is_edit            ? "XR Transform Mesh" :
                !data->pchans.is_empty() ? "XR Transform Pose" :
                                           "XR Transform");
