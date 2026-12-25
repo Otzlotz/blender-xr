@@ -37,6 +37,7 @@ namespace blender {
 
 struct bContext;
 struct ARegion;
+class XrMeshTool;
 struct Brush;
 struct Camera;
 struct GPUOffScreen;
@@ -45,6 +46,7 @@ struct Mesh;
 struct Object;
 struct ObjectTfmProtectedChannels;
 struct Paint;
+struct PointerRNA;
 struct ReportList;
 struct wmGizmoMap;
 struct wmWindow;
@@ -380,6 +382,13 @@ struct wmXrMenuState {
   int use_soft_body;
   int physics_baked;
   int physics_outdated;
+  /** Marking seams unwraps the mesh, #ToolSettings::edge_mode_live_unwrap. */
+  int uv_live_unwrap;
+  /** The color grid is shown on the UV map. */
+  int uv_grid;
+  /** Copies of the options in #wmXrToolsState. */
+  int bisect_fill;
+  int bisect_clear;
 };
 
 /** State of all VR UI panels. */
@@ -533,6 +542,21 @@ struct wmXrUiPanelState {
   static constexpr float handle_color[4] = {1.0f, 0.86f, 0.3f, 1.0f};
 };
 
+/** Entries of the UV menu, for meshes in edit mode. */
+enum eXrUvAction {
+  XR_UV_MARK_SEAM,
+  XR_UV_CLEAR_SEAM,
+  XR_UV_UNWRAP,
+  XR_UV_SMART_PROJECT,
+  XR_UV_PACK_ISLANDS,
+  /** Marking and clearing seams unwraps right away. */
+  XR_UV_LIVE_UNWRAP,
+  /** Show a color grid on the UV map, without changing the materials. */
+  XR_UV_GRID,
+  /** Open the UV editor beside the user, the selection is the same there. */
+  XR_UV_EDITOR,
+};
+
 /** Commands of VR-only buttons that are run with a context (see #WM_OT_xr_ui_command). */
 enum eXrUiCommand {
   XR_UI_COMMAND_NONE = 0,
@@ -682,6 +706,21 @@ enum eXrUiCommand {
   XR_UI_COMMAND_BARS_UPDATE = 6500,
   /** Show or hide a ready-made bar: its #wm_xr_ui_bar_count() index is added to this. */
   XR_UI_COMMAND_BAR_FIRST = 6501,
+
+  /* UV menu: 6000 and the #eXrUvAction. */
+  XR_UI_COMMAND_UV_FIRST = 6000,
+  XR_UI_COMMAND_UV_MARK_SEAM = 6000 + XR_UV_MARK_SEAM,
+  XR_UI_COMMAND_UV_CLEAR_SEAM = 6000 + XR_UV_CLEAR_SEAM,
+  XR_UI_COMMAND_UV_UNWRAP = 6000 + XR_UV_UNWRAP,
+  XR_UI_COMMAND_UV_SMART_PROJECT = 6000 + XR_UV_SMART_PROJECT,
+  XR_UI_COMMAND_UV_PACK_ISLANDS = 6000 + XR_UV_PACK_ISLANDS,
+  XR_UI_COMMAND_UV_LIVE_UNWRAP = 6000 + XR_UV_LIVE_UNWRAP,
+  XR_UI_COMMAND_UV_GRID = 6000 + XR_UV_GRID,
+  XR_UI_COMMAND_UV_EDITOR = 6000 + XR_UV_EDITOR,
+  XR_UI_COMMAND_UV_LAST = XR_UI_COMMAND_UV_EDITOR,
+  /* Options of the bisect tool, see #wmXrToolsState::bisect_fill. */
+  XR_UI_COMMAND_BISECT_FILL = 6020,
+  XR_UI_COMMAND_BISECT_CLEAR = 6021,
   /**
    * Change the snap settings of the scene: the snap element (#eSnapMode) is added to this,
    * #SCE_SNAP_TO_NONE turns snapping off.
@@ -711,8 +750,21 @@ enum eXrHandTool {
   XR_HAND_TOOL_PLANE,
   /** Stamp: inset the face it touches, the distance moved sets the thickness. */
   XR_HAND_TOOL_STAMP,
+  /* Tools of `wm_xr_mesh_tools.cc`. */
+  /** Slide the edges or the vertex it touches along the neighboring edges. */
+  XR_HAND_TOOL_MESH_SLIDE = 6,
+  /** Move the selection along its normals. */
+  XR_HAND_TOOL_SHRINK_FATTEN = 7,
+  /** The hand holds a plane that cuts the mesh. */
+  XR_HAND_TOOL_BISECT = 8,
+  /** Turning the wrist extrudes the selection in a circle around the tip. */
+  XR_HAND_TOOL_SPIN = 9,
+  /** Tear the mesh open at the vertex or edge it touches. */
+  XR_HAND_TOOL_RIP = 10,
+  /** Cut faces along a drawn path. */
+  XR_HAND_TOOL_KNIFE = 11,
 };
-#define XR_HAND_TOOL_COUNT 6
+#define XR_HAND_TOOL_COUNT 12
 
 /**
  * More tools for the hands, stored like #eXrHandTool: the trigger is held while the hand moves
@@ -897,6 +949,18 @@ struct wmXrToolsState {
   bool brush_left_hand;
   /** Radius of the selection brush in real meters. */
   float brush_radius;
+  /** Options of the bisect tool: close the cut, remove the right side of the plane. */
+  bool bisect_fill;
+  bool bisect_clear;
+  /**
+   * The mesh tools (`wm_xr_mesh_tools.hh`) that are in use by the left and right hand, for
+   * drawing. Owned by #WM_OT_xr_hand_tool, null if none.
+   */
+  const XrMeshTool *mesh_tool[2];
+  /** #eDrawType of the VR view before the UV grid was turned on, it needs solid shading. */
+  int uv_grid_shading_prev;
+  /** Values of the hand tool in use, shown at the hand. Empty if none. */
+  char hand_tool_text[64];
   wmXrDirectHandles handles;
   /**
    * Commands from VR-only buttons (radial and wrist menu) that need a context, e.g. undo or adding
@@ -2045,6 +2109,10 @@ bool wm_xr_ui_touch_pinch_uses(const wmXrUiPanelState &ui, const char *subaction
 void wm_xr_ui_touch_pinch_update(wmWindowManager *wm, wmXrSessionState *state);
 void wm_xr_ui_touch_pinch_end(wmXrUiPanelState &ui);
 
+/* `wm_xr_uv.cc` */
+
+void wm_xr_uv_action(bContext *C, wmOperator *op, wmXrSessionState *state, eXrUvAction action);
+
 /* `wm_xr_message.cc` */
 
 /** Update the message: reports, and the hints and values of running operators. */
@@ -2081,6 +2149,8 @@ float wm_xr_editor_panel_scale(int index);
 
 /** Update #wmXrToolsState::menu. */
 void wm_xr_menu_state_update(const bContext *C, wmXrSessionState *state);
+/** Change the shading of the VR view, \a fn gets a pointer to #View3DShading (once or twice). */
+void wm_xr_menu_shading_change(bContext *C, FunctionRef<void(PointerRNA &ptr)> fn);
 /**
  * Operator \a index of the list \a type for the radial menu.
  * \return Index into the list of all operators (for #XR_UI_COMMAND_OPERATOR_FIRST), -1 if out of

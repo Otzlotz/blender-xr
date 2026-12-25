@@ -8,8 +8,10 @@
 
 #include "../eevee/eevee_lut.hh" /* TODO: find somewhere to share blue noise Table. */
 
+#include "BKE_image.hh"
 #include "BKE_studiolight.h"
 
+#include "BLI_array.hh"
 #include "BLI_math_matrix_c.hh"
 #include "BLI_math_rotation_c.hh"
 #include "BLI_math_vector_c.hh"
@@ -113,6 +115,31 @@ void SceneResources::load_jitter_tx(int total_samples)
                       jitter[0][0]);
 }
 
+/** The same picture as a new image of the type "Color Grid", but without adding an image. */
+static MaterialTexture uv_grid_texture_create()
+{
+  constexpr int size = 1024;
+  Array<uchar4> pixels(size * size);
+  BKE_image_buf_fill_checker_color(&pixels.data()->x, nullptr, size, size);
+
+  MaterialTexture texture;
+  texture.name = "UV Grid";
+  texture.gpu.texture = GPU_texture_create_2d("uv_grid",
+                                              size,
+                                              size,
+                                              8,
+                                              gpu::TextureFormat::SRGBA_8_8_8_8,
+                                              GPU_TEXTURE_USAGE_GENERAL,
+                                              nullptr);
+  GPU_texture_update(texture.gpu.texture, GPU_DATA_UBYTE, pixels.data());
+  GPU_texture_update_mipmap_chain(texture.gpu.texture);
+  texture.sampler_state = {GPU_SAMPLER_FILTERING_LINEAR | GPU_SAMPLER_FILTERING_MIPMAP |
+                               GPU_SAMPLER_FILTERING_ANISOTROPIC_8,
+                           GPU_SAMPLER_EXTEND_MODE_REPEAT,
+                           GPU_SAMPLER_EXTEND_MODE_REPEAT};
+  return texture;
+}
+
 void SceneResources::init(const SceneState &scene_state, const DRWContext *ctx)
 {
   const View3DShading &shading = scene_state.shading;
@@ -202,6 +229,9 @@ void SceneResources::init(const SceneState &scene_state, const DRWContext *ctx)
   if (missing_texture.gpu.texture == nullptr) {
     missing_texture.gpu.texture = GPU_texture_create_error(2, false);
     missing_texture.name = "Missing Texture";
+  }
+  if (scene_state.show_uv_grid && uv_grid_texture.gpu.texture == nullptr) {
+    uv_grid_texture = uv_grid_texture_create();
   }
 
   dummy_texture_tx.ensure_2d(gpu::TextureFormat::UNORM_8_8_8_8,

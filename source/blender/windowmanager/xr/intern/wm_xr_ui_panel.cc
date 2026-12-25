@@ -1533,6 +1533,8 @@ enum eXrUiRadialMenu {
   XR_UI_RADIAL_MENU_PHYSICS,
   /** Floating bars. */
   XR_UI_RADIAL_MENU_BARS = 50,
+  /** Seams and unwrapping. */
+  XR_UI_RADIAL_MENU_UV = 40,
 };
 
 /** Button IDs of the radial and wrist menus that are not an #eXrUiCommand. */
@@ -1586,6 +1588,7 @@ enum eXrUiMenuItem {
   XR_UI_MENU_ITEM_SUBMENU_CURSOR,
   XR_UI_MENU_ITEM_SUBMENU_PHYSICS,
   XR_UI_MENU_ITEM_SUBMENU_BARS = 160,
+  XR_UI_MENU_ITEM_SUBMENU_UV = 150,
   /** Hand tool (#eXrHandTool) for the other hand: the tool is added to this. */
   XR_UI_MENU_ITEM_HAND_TOOL = 180,
   /** Constraint axes: the bit mask is added to this. */
@@ -1602,6 +1605,7 @@ enum eXrUiMenuItem {
   XR_UI_MENU_ITEM_EDITOR = 700,
   /** Operator: the #wm_xr_menu_operator_get() index is added to this. */
   XR_UI_MENU_ITEM_OPERATOR = 800,
+  /* IDs from #XR_UI_COMMAND_DIRECT_FIRST on are the command itself. */
 };
 
 /** Pages of the "Windows" menu: the editors, and at the end the other windows. */
@@ -1943,6 +1947,7 @@ static void wm_xr_ui_radial_build(wmXrSessionState *state)
       switch (pages[page]) {
         case XR_UI_MODIFY_PAGE_MESH:
           add_operators(XR_MENU_OPERATORS_MESH);
+          add(XR_UI_MENU_ITEM_SUBMENU_UV, "UV...");
           break;
         case XR_UI_MODIFY_PAGE_MODIFIERS:
           if (menu.has_modifiers) {
@@ -2007,6 +2012,18 @@ static void wm_xr_ui_radial_build(wmXrSessionState *state)
       add(XR_UI_MENU_ITEM_BACK, "Back");
       break;
     }
+    case XR_UI_RADIAL_MENU_UV:
+      STRNCPY(radial.title, "UV");
+      add(XR_UI_COMMAND_UV_MARK_SEAM, "Mark Seam");
+      add(XR_UI_COMMAND_UV_CLEAR_SEAM, "Clear Seam");
+      add(XR_UI_COMMAND_UV_LIVE_UNWRAP, "Live Unwrap", menu.uv_live_unwrap);
+      add(XR_UI_COMMAND_UV_UNWRAP, "Unwrap");
+      add(XR_UI_COMMAND_UV_SMART_PROJECT, "Smart UV");
+      add(XR_UI_COMMAND_UV_PACK_ISLANDS, "Pack Islands");
+      add(XR_UI_COMMAND_UV_GRID, "UV Grid", menu.uv_grid);
+      add(XR_UI_COMMAND_UV_EDITOR, "UV Editor");
+      add(XR_UI_MENU_ITEM_BACK, "Back");
+      break;
     case XR_UI_RADIAL_MENU_SELECT:
       STRNCPY(radial.title, "Select");
       add_operators(XR_MENU_OPERATORS_SELECT);
@@ -2054,6 +2071,10 @@ static void wm_xr_ui_radial_build(wmXrSessionState *state)
       add(XR_UI_COMMAND_VIEW_XRAY, "X-Ray", menu.xray);
       add(XR_UI_COMMAND_VIEW_OBJECT_EXTRAS, "Object Extras", menu.object_extras);
       add(XR_UI_COMMAND_VIEW_FLOOR, "Floor", menu.floor);
+      if (menu.uv_grid) {
+        /* It is turned on in the UV menu of edit mode, but stays on. */
+        add(XR_UI_COMMAND_UV_GRID, "UV Grid", true);
+      }
       add(XR_UI_MENU_ITEM_BUTTON_HINTS, "Button Hints", !ui.hints_disabled);
       add(XR_UI_MENU_ITEM_TELEPORT, wm_xr_ui_teleport_label(tools), tools.teleport_next);
       add(XR_UI_MENU_ITEM_BACK, "Back");
@@ -2201,7 +2222,11 @@ static void wm_xr_ui_radial_build(wmXrSessionState *state)
     case XR_UI_RADIAL_MENU_HAND_TOOLS: {
       const int hand = wm_xr_ui_radial_tools_hand(ui);
       STRNCPY(radial.title, hand == 1 ? "Right Hand" : "Left Hand");
-      for (int tool = 0; tool < XR_HAND_TOOL_COUNT; tool++) {
+      /* The tools that are used most are on the first page. */
+      const bool is_first_page = ui.radial_page == 0 || tools.ctx_mode == CTX_MODE_POSE;
+      const int tool_first = is_first_page ? 0 : int(XR_HAND_TOOL_MESH_SLIDE);
+      const int tool_end = is_first_page ? int(XR_HAND_TOOL_MESH_SLIDE) : XR_HAND_TOOL_COUNT;
+      for (int tool = tool_first; tool < tool_end; tool++) {
         /* Pose mode: the modeling tools don't work on bones. */
         if (tools.ctx_mode == CTX_MODE_POSE && tool > XR_HAND_TOOL_BRUSH) {
           continue;
@@ -2214,6 +2239,14 @@ static void wm_xr_ui_radial_build(wmXrSessionState *state)
         add(XR_UI_COMMAND_SELECT_MODE_VERT, "Vertex", menu.select_mode & SCE_SELECT_VERTEX);
         add(XR_UI_COMMAND_SELECT_MODE_EDGE, "Edge", menu.select_mode & SCE_SELECT_EDGE);
         add(XR_UI_COMMAND_SELECT_MODE_FACE, "Face", menu.select_mode & SCE_SELECT_FACE);
+      }
+      if (tools.ctx_mode != CTX_MODE_POSE) {
+        add(XR_UI_MENU_ITEM_MORE, "More...");
+      }
+      if (!is_first_page) {
+        add(XR_UI_COMMAND_BISECT_FILL, "Bisect: Fill", menu.bisect_fill);
+        add(XR_UI_COMMAND_BISECT_CLEAR, "Bisect: Clear", menu.bisect_clear);
+        break;
       }
       add(XR_UI_MENU_ITEM_SUBMENU_MODES, "Mode...");
       add(XR_UI_MENU_ITEM_SUBMENU_TOOLS, "Blender Tools...", wm_xr_ui_blender_tool_in_use(tools));
@@ -2407,6 +2440,7 @@ static int wm_xr_ui_radial_menu_parent_get(const wmXrSessionState *state, const 
       return XR_UI_RADIAL_MENU_TRANSFORM;
     case XR_UI_RADIAL_MENU_KEYS:
     case XR_UI_RADIAL_MENU_PHYSICS:
+    case XR_UI_RADIAL_MENU_UV:
       return XR_UI_RADIAL_MENU_MODIFY;
     case XR_UI_RADIAL_MENU_BARS:
       return XR_UI_RADIAL_MENU_WINDOWS;
@@ -2591,6 +2625,10 @@ static bool wm_xr_ui_menu_item_exec(wmXrSessionState *state,
       return true;
     case XR_UI_MENU_ITEM_SUBMENU_MODIFY:
       ui.radial_menu = XR_UI_RADIAL_MENU_MODIFY;
+      ui.radial_page = 0;
+      return true;
+    case XR_UI_MENU_ITEM_SUBMENU_UV:
+      ui.radial_menu = XR_UI_RADIAL_MENU_UV;
       ui.radial_page = 0;
       return true;
     case XR_UI_MENU_ITEM_SUBMENU_SELECT:

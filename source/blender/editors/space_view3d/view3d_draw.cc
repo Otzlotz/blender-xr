@@ -1983,6 +1983,9 @@ void ED_view3d_draw_offscreen_simple(Depsgraph *depsgraph,
     if (draw_flags & V3D_OFSDRAW_XR_SHOW_CUSTOM_OVERLAYS) {
       v3d.flag2 |= V3D_XR_SHOW_CUSTOM_OVERLAYS;
     }
+    if (draw_flags & V3D_OFSDRAW_XR_SHOW_UV_GRID) {
+      v3d.flag2 |= V3D_XR_SHOW_UV_GRID;
+    }
     if (draw_flags & V3D_OFSDRAW_XR_SHOW_PASSTHROUGH) {
       v3d.flag2 |= V3D_XR_SHOW_PASSTHROUGH;
     }
@@ -2004,6 +2007,8 @@ void ED_view3d_draw_offscreen_simple(Depsgraph *depsgraph,
 
   if (is_xr_surface) {
     v3d.flag |= V3D_XR_SESSION_SURFACE;
+    /* Seams are marked in VR too. */
+    v3d.overlay.edit_flag |= V3D_OVERLAY_EDIT_SEAMS;
   }
 
   v3d.object_type_exclude_viewport = object_type_exclude_viewport_override;

@@ -265,6 +265,10 @@ void SceneState::init(const DRWContext *context,
     reset_taa = true;
   }
 
+  if (assign_if_different(show_uv_grid, v3d && (v3d->flag2 & V3D_XR_SHOW_UV_GRID) != 0)) {
+    reset_taa = true;
+  }
+
   show_paint_bvh_debug = scene->toolsettings->sculpt ?
                              (scene->toolsettings->sculpt->paint.debug_flags &
                               PAINT_DEBUG_SHOW_BVH_NODES) != 0 :
@@ -385,6 +389,13 @@ ObjectState::ObjectState(const DRWContext *draw_ctx,
         }
       }
     }
+  }
+
+  if (scene_state.show_uv_grid && !sculpt_pbvh &&
+      ((ob->mode & OB_MODE_EDIT) || (ob->base_flag & BASE_SELECTED)) && has_uv())
+  {
+    color_type = V3D_SHADING_TEXTURE_COLOR;
+    image_paint_override = resources.uv_grid_texture;
   }
 
   use_per_material_batches = image_paint_override.gpu.texture == nullptr &&

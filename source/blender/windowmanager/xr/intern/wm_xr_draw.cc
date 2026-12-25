@@ -164,7 +164,10 @@ void wm_xr_draw_view(const GHOST_XrDrawViewInfo *draw_view, void *customdata)
   wmXrSessionState *session_state = &xr_data->runtime->session_state;
   XrSessionSettings *settings = &xr_data->session_settings;
 
-  const int display_flags = V3D_OFSDRAW_OVERRIDE_SCENE_SETTINGS | settings->draw_flags;
+  int display_flags = V3D_OFSDRAW_OVERRIDE_SCENE_SETTINGS | settings->draw_flags;
+  if (settings->flag & XR_SESSION_SHOW_UV_GRID) {
+    display_flags |= V3D_OFSDRAW_XR_SHOW_UV_GRID;
+  }
 
   float viewmat[4][4], winmat[4][4];
 

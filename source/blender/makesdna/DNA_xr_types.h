@@ -17,6 +17,8 @@ namespace blender {
 enum eXrSessionFlag : int {
   XR_SESSION_USE_POSITION_TRACKING = (1 << 0),
   XR_SESSION_USE_ABSOLUTE_TRACKING = (1 << 1),
+  /** Show a grid texture on the selected meshes, instead of their materials (solid shading). */
+  XR_SESSION_SHOW_UV_GRID = (1 << 2),
 };
 ENUM_OPERATORS(eXrSessionFlag)
 

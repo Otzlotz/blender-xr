@@ -249,6 +249,7 @@ void wm_xr_menu_state_update(const bContext *C, wmXrSessionState *state)
     menu.affect_origins = (ts.transform_flag & SCE_XFORM_DATA_ORIGIN) != 0;
     menu.affect_locations = (ts.transform_flag & SCE_XFORM_AXIS_ALIGN) != 0;
     menu.affect_parents = (ts.transform_flag & SCE_XFORM_SKIP_CHILDREN) != 0;
+    menu.uv_live_unwrap = ts.edge_mode_live_unwrap;
   }
   const XrSessionSettings &settings = wm->xr.session_settings;
   menu.shading = settings.shading.type;
@@ -260,6 +261,9 @@ void wm_xr_menu_state_update(const bContext *C, wmXrSessionState *state)
   menu.object_extras = (settings.draw_flags & V3D_OFSDRAW_SHOW_OBJECT_EXTRAS) != 0;
   menu.floor = (settings.draw_flags & V3D_OFSDRAW_SHOW_GRIDFLOOR) != 0;
   wm_xr_object_menu_state_update(C, menu);
+  menu.uv_grid = (settings.flag & XR_SESSION_SHOW_UV_GRID) != 0;
+  menu.bisect_fill = state->tools.bisect_fill;
+  menu.bisect_clear = state->tools.bisect_clear;
   state->tools.menu = menu;
 }
 
@@ -460,7 +464,7 @@ static void wm_xr_menu_material_ensure(bContext *C, wmOperator *op)
  * Settings of the VR view. It copies the shading of the viewport the session was started from
  * (#ED_view3d_xr_shading_update), so that one has to change if it is still there.
  */
-static void wm_xr_menu_shading_change(bContext *C, FunctionRef<void(PointerRNA &ptr)> fn)
+void wm_xr_menu_shading_change(bContext *C, FunctionRef<void(PointerRNA &ptr)> fn)
 {
   PointerRNA ptr{};
   for (bScreen &screen : CTX_data_main(C)->screens) {
@@ -550,6 +554,10 @@ bool wm_xr_menu_command_exec(bContext *C,
 
   /* The menu may be a few updates old. */
   wm_xr_menu_state_update(C, state);
+  if (command >= XR_UI_COMMAND_UV_FIRST && command <= XR_UI_COMMAND_UV_LAST) {
+    wm_xr_uv_action(C, op, state, eXrUvAction(command - XR_UI_COMMAND_UV_FIRST));
+    return true;
+  }
   const wmXrMenuState &menu = state->tools.menu;
   ToolSettings *ts = CTX_data_scene(C)->toolsettings;
   wmWindowManager *wm = CTX_wm_manager(C);
@@ -630,6 +638,12 @@ bool wm_xr_menu_command_exec(bContext *C,
       wm->xr.session_settings.draw_flags ^= V3D_OFSDRAW_SHOW_GRIDFLOOR;
       WM_event_add_notifier(C, NC_WM | ND_XR_DATA_CHANGED, nullptr);
       return true;
+    case XR_UI_COMMAND_BISECT_FILL:
+      state->tools.bisect_fill = !state->tools.bisect_fill;
+      return true;
+    case XR_UI_COMMAND_BISECT_CLEAR:
+      state->tools.bisect_clear = !state->tools.bisect_clear;
+      return true;
     default:
       return false;
   }
@@ -643,6 +657,14 @@ bool wm_xr_menu_command_keeps_menu(const int command)
     return menu_operators[command - XR_UI_COMMAND_OPERATOR_FIRST].keeps_menu;
   }
   if (wm_xr_object_command_keeps_menu(command)) {
+    return true;
+  }
+  if (ELEM(command,
+           XR_UI_COMMAND_UV_LIVE_UNWRAP,
+           XR_UI_COMMAND_UV_GRID,
+           XR_UI_COMMAND_BISECT_FILL,
+           XR_UI_COMMAND_BISECT_CLEAR))
+  {
     return true;
   }
   return (command >= XR_UI_COMMAND_SUBDIVISION && command <= XR_UI_COMMAND_SHADE_SMOOTH) ||

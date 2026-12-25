@@ -115,6 +115,18 @@ static const char *wm_xr_hints_trigger_text(const wmXrSessionState *state,
       return "Tap: select, drag: bevel";
     case XR_HAND_TOOL_STAMP:
       return "Tap: select, drag: inset";
+    case XR_HAND_TOOL_MESH_SLIDE:
+      return "Tap: select, drag: slide";
+    case XR_HAND_TOOL_SHRINK_FATTEN:
+      return "Tap: select, drag: fatten";
+    case XR_HAND_TOOL_BISECT:
+      return "Cut at the plane";
+    case XR_HAND_TOOL_SPIN:
+      return "Hold and turn: spin";
+    case XR_HAND_TOOL_RIP:
+      return "Tap: select, drag: rip";
+    case XR_HAND_TOOL_KNIFE:
+      return "Draw over faces: cut";
     case XR_HAND_TOOL_HAND:
       break;
   }
