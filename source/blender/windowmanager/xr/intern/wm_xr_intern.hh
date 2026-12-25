@@ -584,6 +584,12 @@ enum eXrUiCommand {
   XR_UI_COMMAND_EDITOR_FIRST = 3000,
   /** Run an operator of the menus: the #wm_xr_menu_operator_get() index is added to this. */
   XR_UI_COMMAND_OPERATOR_FIRST = 4000,
+  /** Commands from here on are also the IDs of their buttons in the radial menu. */
+  XR_UI_COMMAND_DIRECT_FIRST = 5000,
+  /** Floating bars: open, close and pin what #wm_xr_ui_bars_update() asked for. */
+  XR_UI_COMMAND_BARS_UPDATE = 6500,
+  /** Show or hide a ready-made bar: its #wm_xr_ui_bar_count() index is added to this. */
+  XR_UI_COMMAND_BAR_FIRST = 6501,
   /**
    * Change the snap settings of the scene: the snap element (#eSnapMode) is added to this,
    * #SCE_SNAP_TO_NONE turns snapping off.
@@ -1717,11 +1723,6 @@ int wm_xr_tools_toolbar_count(int ctx_mode);
 int wm_xr_tools_toolbar_get(int ctx_mode, int index, const char **r_idname, const char **r_label);
 
 /* `wm_xr_ui_bars.cc` */
-
-/** Opens, closes and pins what #wm_xr_ui_bars_update() asked for. */
-static constexpr int XR_UI_COMMAND_BARS_UPDATE = 6500;
-/** Show or hide a ready-made bar, plus its index. */
-static constexpr int XR_UI_COMMAND_BAR_FIRST = 6501;
 
 /** The ready-made bars. */
 int wm_xr_ui_bar_count();

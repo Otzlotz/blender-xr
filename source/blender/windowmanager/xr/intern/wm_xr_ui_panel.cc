@@ -1524,6 +1524,8 @@ enum eXrUiRadialMenu {
   XR_UI_RADIAL_MENU_TRANSFORM,
   /** How the scene is drawn in VR. */
   XR_UI_RADIAL_MENU_VIEW,
+  /** Floating bars. */
+  XR_UI_RADIAL_MENU_BARS = 50,
 };
 
 /** Button IDs of the radial and wrist menus that are not an #eXrUiCommand. */
@@ -1564,6 +1566,7 @@ enum eXrUiMenuItem {
   XR_UI_MENU_ITEM_SUBMENU_VIEW,
   /** Hints at the controllers. */
   XR_UI_MENU_ITEM_BUTTON_HINTS,
+  XR_UI_MENU_ITEM_SUBMENU_BARS = 160,
   /** Hand tool (#eXrHandTool) for the other hand: the tool is added to this. */
   XR_UI_MENU_ITEM_HAND_TOOL = 180,
   /** Constraint axes: the bit mask is added to this. */
@@ -2118,8 +2121,20 @@ static void wm_xr_ui_radial_build(wmXrSessionState *state)
             "Tool Window",
             state->tool_window.win &&
                 wm_xr_ui_panel_index_of_window(ui, state->tool_window.win) != -1);
+        add(XR_UI_MENU_ITEM_SUBMENU_BARS, "Bars...");
       }
       add(XR_UI_MENU_ITEM_MORE, "More...");
+      add(XR_UI_MENU_ITEM_BACK, "Back");
+      break;
+    }
+    case XR_UI_RADIAL_MENU_BARS: {
+      STRNCPY(radial.title, "Bars");
+      const wmWindowManager *wm = G_MAIN ? G_MAIN->wm.first() : nullptr;
+      for (int i = 0; i < wm_xr_ui_bar_count(); i++) {
+        add(XR_UI_COMMAND_BAR_FIRST + i,
+            wm_xr_ui_bar_label(i),
+            wm && wm_xr_ui_bar_is_shown(wm, ui, i));
+      }
       add(XR_UI_MENU_ITEM_BACK, "Back");
       break;
     }
@@ -2211,7 +2226,9 @@ static bool wm_xr_ui_menu_item_exec(wmXrSessionState *state,
   wmXrUiPanelState &ui = state->ui_panel;
   wmXrToolsState &tools = state->tools;
 
-  if (id > XR_UI_COMMAND_NONE && id < XR_UI_MENU_ITEM_SUBMENU_ADD) {
+  if ((id > XR_UI_COMMAND_NONE && id < XR_UI_MENU_ITEM_SUBMENU_ADD) ||
+      id >= XR_UI_COMMAND_DIRECT_FIRST)
+  {
     float location[3];
     if (location_base) {
       float nav_mat[4][4];
@@ -2303,6 +2320,7 @@ static bool wm_xr_ui_menu_item_exec(wmXrSessionState *state,
                        ELEM(ui.radial_menu, XR_UI_RADIAL_MENU_CONSTRAINT, XR_UI_RADIAL_MENU_SNAP) ?
                                                                       XR_UI_RADIAL_MENU_TRANSFORM :
                        (ui.radial_menu == XR_UI_RADIAL_MENU_KEYS) ? XR_UI_RADIAL_MENU_MODIFY :
+                       (ui.radial_menu == XR_UI_RADIAL_MENU_BARS) ? XR_UI_RADIAL_MENU_WINDOWS :
                                                                     XR_UI_RADIAL_MENU_ROOT;
       ui.radial_page = 0;
       return true;
@@ -2367,6 +2385,9 @@ static bool wm_xr_ui_menu_item_exec(wmXrSessionState *state,
     case XR_UI_MENU_ITEM_SUBMENU_WINDOWS:
       ui.radial_menu = XR_UI_RADIAL_MENU_WINDOWS;
       ui.radial_page = 0;
+      return true;
+    case XR_UI_MENU_ITEM_SUBMENU_BARS:
+      ui.radial_menu = XR_UI_RADIAL_MENU_BARS;
       return true;
     case XR_UI_MENU_ITEM_SUBMENU_MODIFY:
       ui.radial_menu = XR_UI_RADIAL_MENU_MODIFY;
