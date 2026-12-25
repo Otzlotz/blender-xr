@@ -1288,6 +1288,18 @@ void wm_xr_tool_window_update(bContext *C, wmXrSessionState *state)
   wm_xr_tool_window_cursor_move(state, xy, depth_moved);
 }
 
+bool wm_xr_tool_window_is_pressed_by(const wmXrSessionState *state,
+                                     const wmXrController &controller)
+{
+  const wmXrToolWindowState &tw = state->tool_window;
+  if (!tw.win) {
+    return false;
+  }
+  return (tw.gizmos.is_dragging && tw.press_path[0] != '\0') ||
+         STREQ(tw.press_path, controller.subaction_path) ||
+         STREQ(tw.brush.press_path, controller.subaction_path);
+}
+
 bool wm_xr_tool_window_mouse_button(wmXrSessionState *state,
                                     wmXrController &controller,
                                     const int type,

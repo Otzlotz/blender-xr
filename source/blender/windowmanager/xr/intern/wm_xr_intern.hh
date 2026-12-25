@@ -2302,6 +2302,13 @@ void wm_xr_tool_window_open(bContext *C, wmXrSessionState *state);
 /** Per actions update: view and cursor of the tool window follow the pointing controller. */
 void wm_xr_tool_window_update(bContext *C, wmXrSessionState *state);
 /**
+ * The controller holds a button for the scene in the tool window (drags a gizmo, paints, uses a
+ * tool of Blender). While a gizmo is dragged this is also true for the other one, both can cancel
+ * it.
+ */
+bool wm_xr_tool_window_is_pressed_by(const wmXrSessionState *state,
+                                     const wmXrController &controller);
+/**
  * Mouse button of a controller whose ray points into the scene (not at the VR UI).
  * \return True if the tool window handled it.
  */

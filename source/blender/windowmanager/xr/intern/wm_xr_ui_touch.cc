@@ -224,7 +224,10 @@ void wm_xr_ui_touch_feedback(wmWindowManager *wm,
                              const wmXrUiPanel &panel,
                              const int xy[2])
 {
-  if (!controller.ui_touch.is_touching) {
+  if (!controller.ui_touch.is_touching || controller.gesture_action ||
+      wm_xr_tool_window_is_pressed_by(state, controller))
+  {
+    /* Not close to it, or the hand works in the scene and only passes the window. */
     controller.ui_touch_felt = false;
     controller.ui_touch_has_button = false;
     return;

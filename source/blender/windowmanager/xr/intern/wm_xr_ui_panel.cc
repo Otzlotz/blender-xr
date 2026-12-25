@@ -250,6 +250,17 @@ bool wm_xr_ui_panel_window_modal_running(const wmWindow *win)
   return false;
 }
 
+/** Like above, or a button is dragged (e.g. a number field), which is not an operator. */
+static bool wm_xr_ui_panel_window_drag_running(const wmWindow *win)
+{
+  for (const wmEventHandler &handler : win->runtime->modalhandlers) {
+    if (handler.type == WM_HANDLER_TYPE_UI) {
+      return true;
+    }
+  }
+  return wm_xr_ui_panel_window_modal_running(win);
+}
+
 float wm_xr_ui_panel_px_size_get(const wmXrUiPanel &panel)
 {
   return ui_panel_size_per_pixel * panel.scale;
@@ -2838,9 +2849,16 @@ static void wm_xr_ui_radial_settings_update(wmXrSessionState *state)
 #ifdef WITH_XR_TEST_INPUT
 bool wm_xr_test_menu_item_exec(wmXrSessionState *state, const int id, const char *subaction_path)
 {
-  STRNCPY(state->ui_panel.radial_path, subaction_path);
+  wmXrUiPanelState &ui = state->ui_panel;
+  char path_prev[sizeof(ui.radial_path)];
+  STRNCPY(path_prev, ui.radial_path);
+  STRNCPY(ui.radial_path, subaction_path);
   const bool result = wm_xr_ui_menu_item_exec(state, id, nullptr);
-  state->ui_panel.radial_path[0] = '\0';
+  /* Like a click if the menu is open. */
+  STRNCPY(ui.radial_path, ui.radial.is_visible ? path_prev : "");
+  if (ui.radial.is_visible && result) {
+    wm_xr_ui_radial_build(state);
+  }
   return result;
 }
 #endif
@@ -3875,18 +3893,9 @@ static void wm_xr_ui_panel_mouse_button(const wmWindowManager *wm,
   if (val == KM_PRESS) {
     /* Repeated presses of a held button are filtered out already, see
      * #wm_xr_ui_panel_action_handle(). */
-    if (type == RIGHTMOUSE && wm_xr_tools_gesture_running(state)) {
-      /* Either hand cancels a running grab or hand tool, like the right mouse button cancels a
-       * transform. */
-      state->tools.gesture_cancel = true;
-      return;
-    }
-    if (type == RIGHTMOUSE && ui.drag_path[0]) {
-      wm_xr_ui_panel_drag_cancel(state);
-      return;
-    }
-    if (type == RIGHTMOUSE && controller.ui_panel_index != -1) {
-      /* B/Y while dragging with the trigger: finer steps while it is held, a tap cancels. */
+    if (type == RIGHTMOUSE && controller.ui_panel_index != -1 && !ui.drag_path[0]) {
+      /* B/Y while dragging with the trigger: finer steps while it is held, a tap cancels. Before
+       * the other uses: this hand is at the window, whatever the other one does in the scene. */
       wmXrUiPanel &panel = ui.panels[controller.ui_panel_index];
       if (panel.press_type == LEFTMOUSE && !panel.press_is_pending &&
           STREQ(panel.press_path, controller.subaction_path) && !ui.pinch.is_active)
@@ -3902,6 +3911,22 @@ static void wm_xr_ui_panel_mouse_button(const wmWindowManager *wm,
                            nullptr);
         return;
       }
+    }
+    if (type == RIGHTMOUSE && wm_xr_tools_gesture_running(state)) {
+      /* Either hand cancels a running grab or hand tool, like the right mouse button cancels a
+       * transform. */
+      state->tools.gesture_cancel = true;
+      return;
+    }
+    if (type == RIGHTMOUSE && ui.drag_path[0]) {
+      wm_xr_ui_panel_drag_cancel(state);
+      return;
+    }
+    if (type == RIGHTMOUSE && wm_xr_tool_window_is_pressed_by(state, controller)) {
+      /* The hand works in the scene (gizmo, brush, tool of Blender) and only passes a window, e.g.
+       * a floating bar. */
+      wm_xr_tool_window_mouse_button(state, controller, type, val);
+      return;
     }
     if (wm_xr_ui_panel_controller_is_busy(ui, controller) || controller.gesture_action) {
       return;
@@ -4051,7 +4076,7 @@ static void wm_xr_ui_panel_mouse_button(const wmWindowManager *wm,
                          wmEventModifierFlag(panel.press_modifier),
                          nullptr);
       if (BLI_time_now_seconds() - panel.press_shift_time < ui_panel_drag_cancel_tap_time &&
-          wm_xr_ui_panel_window_modal_running(panel.win))
+          wm_xr_ui_panel_window_drag_running(panel.win))
       {
         /* The right mouse button is ignored while the left one is pressed. */
         for (const short key_val : {KM_PRESS, KM_RELEASE}) {
