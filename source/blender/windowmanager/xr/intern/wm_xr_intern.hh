@@ -42,6 +42,7 @@ struct GPUOffScreen;
 struct Mesh;
 struct Object;
 struct Paint;
+struct PointerRNA;
 struct wmWindow;
 struct wmWindowManager;
 struct wmXrActionSet;
@@ -302,6 +303,10 @@ struct wmXrMenuState {
   int xray;
   int object_extras;
   int floor;
+  /** Marking seams unwraps the mesh, #ToolSettings::edge_mode_live_unwrap. */
+  int uv_live_unwrap;
+  /** The color grid is shown on the UV map. */
+  int uv_grid;
 };
 
 /** State of all VR UI panels. */
@@ -716,6 +721,8 @@ struct wmXrToolsState {
    * drawing. Owned by #WM_OT_xr_hand_tool, null if none.
    */
   const XrMeshTool *mesh_tool[2];
+  /** #eDrawType of the VR view before the UV grid was turned on, it needs solid shading. */
+  int uv_grid_shading_prev;
   /** Values of the hand tool in use, shown at the hand. Empty if none. */
   char hand_tool_text[64];
   wmXrDirectHandles handles;
@@ -1660,6 +1667,24 @@ int wm_xr_tools_toolbar_count(int ctx_mode);
  */
 int wm_xr_tools_toolbar_get(int ctx_mode, int index, const char **r_idname, const char **r_label);
 
+/* `wm_xr_uv.cc` */
+
+/** Entries of the UV menu, for meshes in edit mode. */
+enum eXrUvAction {
+  XR_UV_MARK_SEAM,
+  XR_UV_CLEAR_SEAM,
+  XR_UV_UNWRAP,
+  XR_UV_SMART_PROJECT,
+  XR_UV_PACK_ISLANDS,
+  /** Marking and clearing seams unwraps right away. */
+  XR_UV_LIVE_UNWRAP,
+  /** Show a color grid on the UV map, without changing the materials. */
+  XR_UV_GRID,
+  /** Open the UV editor beside the user, the selection is the same there. */
+  XR_UV_EDITOR,
+};
+void wm_xr_uv_action(bContext *C, wmOperator *op, wmXrSessionState *state, eXrUvAction action);
+
 /* `wm_xr_message.cc` */
 
 /** Update the message: reports, and the hints and values of running operators. */
@@ -1696,6 +1721,8 @@ float wm_xr_editor_panel_scale(int index);
 
 /** Update #wmXrToolsState::menu. */
 void wm_xr_menu_state_update(const bContext *C, wmXrSessionState *state);
+/** Change the shading of the VR view, \a fn gets a pointer to #View3DShading (once or twice). */
+void wm_xr_menu_shading_change(bContext *C, FunctionRef<void(PointerRNA &ptr)> fn);
 /**
  * Operator \a index of the list \a type for the radial menu.
  * \return Index into the list of all operators (for #XR_UI_COMMAND_OPERATOR_FIRST), -1 if out of

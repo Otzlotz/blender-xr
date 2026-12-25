@@ -278,6 +278,8 @@ struct SceneResources {
   CavityEffect cavity = {};
 
   MaterialTexture missing_texture;
+  /** Shows the UV map (#V3D_XR_SHOW_UV_GRID), created when it is needed first. */
+  MaterialTexture uv_grid_texture;
 
   Texture dummy_texture_tx = {"dummy_texture"};
   Texture dummy_tile_data_tx = {"dummy_tile_data"};
@@ -289,6 +291,9 @@ struct SceneResources {
   {
     if (missing_texture.gpu.texture) {
       GPU_texture_free(missing_texture.gpu.texture);
+    }
+    if (uv_grid_texture.gpu.texture) {
+      GPU_texture_free(uv_grid_texture.gpu.texture);
     }
   }
 

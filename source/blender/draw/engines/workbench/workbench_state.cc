@@ -387,6 +387,14 @@ ObjectState::ObjectState(const DRWContext *draw_ctx,
     }
   }
 
+  if (resources.uv_grid_texture.gpu.texture && draw_ctx->v3d &&
+      (draw_ctx->v3d->flag2 & V3D_XR_SHOW_UV_GRID) && !sculpt_pbvh &&
+      ((ob->mode & OB_MODE_EDIT) || (ob->base_flag & BASE_SELECTED)) && has_uv())
+  {
+    color_type = V3D_SHADING_TEXTURE_COLOR;
+    image_paint_override = resources.uv_grid_texture;
+  }
+
   use_per_material_batches = image_paint_override.gpu.texture == nullptr &&
                              ELEM(color_type,
                                   V3D_SHADING_TEXTURE_COLOR,

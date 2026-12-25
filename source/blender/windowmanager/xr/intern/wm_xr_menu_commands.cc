@@ -205,6 +205,7 @@ void wm_xr_menu_state_update(const bContext *C, wmXrSessionState *state)
                             ts.proportional_objects != 0 :
                             (ts.proportional_edit & PROP_EDIT_USE) != 0;
     menu.proportional_connected = (ts.proportional_edit & PROP_EDIT_CONNECTED) != 0;
+    menu.uv_live_unwrap = ts.edge_mode_live_unwrap;
   }
   const XrSessionSettings &settings = wm->xr.session_settings;
   menu.shading = settings.shading.type;
@@ -215,6 +216,7 @@ void wm_xr_menu_state_update(const bContext *C, wmXrSessionState *state)
                   0;
   menu.object_extras = (settings.draw_flags & V3D_OFSDRAW_SHOW_OBJECT_EXTRAS) != 0;
   menu.floor = (settings.draw_flags & V3D_OFSDRAW_SHOW_GRIDFLOOR) != 0;
+  menu.uv_grid = (settings.flag & XR_SESSION_SHOW_UV_GRID) != 0;
   state->tools.menu = menu;
 }
 
@@ -415,7 +417,7 @@ static void wm_xr_menu_material_ensure(bContext *C, wmOperator *op)
  * Settings of the VR view. It copies the shading of the viewport the session was started from
  * (#ED_view3d_xr_shading_update), so that one has to change if it is still there.
  */
-static void wm_xr_menu_shading_change(bContext *C, FunctionRef<void(PointerRNA &ptr)> fn)
+void wm_xr_menu_shading_change(bContext *C, FunctionRef<void(PointerRNA &ptr)> fn)
 {
   PointerRNA ptr{};
   for (bScreen &screen : CTX_data_main(C)->screens) {
