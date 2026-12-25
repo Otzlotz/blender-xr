@@ -54,13 +54,13 @@ def area(face):
 
 
 def islands():
-    """Faces that are connected in the UV map."""
+    """Faces that are connected in the UV map. Packed islands can touch at a seam."""
     b = bm()
     layer = b.loops.layers.uv.active
     b.faces.ensure_lookup_table()
     group = list(range(len(b.faces)))
     for e in b.edges:
-        if len(e.link_loops) == 2:
+        if len(e.link_loops) == 2 and not e.seam:
             a, c = e.link_loops
             if ((a[layer].uv - c.link_loop_next[layer].uv).length < 1e-4 and
                     (a.link_loop_next[layer].uv - c[layer].uv).length < 1e-4):
@@ -167,11 +167,11 @@ if "cube" in P:
     uv_menu("Live Unwrap")
     expect("live_on", lambda st: (scene_().tool_settings.use_edge_path_live_unwrap and "*Live Unwrap" in st["labels"], st["labels"]))
     uv_menu("Unwrap")
-    step(lambda: CTX.update(n=islands()), 0.1)
+    step(lambda: CTX.update(n=islands(), uvs=uvs()), 0.1)
     close_menu()
     pick_edges(lambda e: all(v.co.z < 0 for v in e.verts))
     uv_menu("Mark Seam")
-    expect("live_unwrap", lambda st: (islands() == CTX["n"] + 1, (CTX["n"], islands())))
+    expect("live_unwrap", lambda st: (CTX["n"] == 1 and islands() == 5 and uvs() != CTX["uvs"], (CTX["n"], islands())))
     uv_menu("Live Unwrap")
     expect("live_off", lambda st: (not scene_().tool_settings.use_edge_path_live_unwrap, ""))
     uv_menu("UV Editor")
