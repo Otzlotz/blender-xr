@@ -281,6 +281,31 @@ bool ED_object_posemode_enter(bContext *C, Object *ob);
  */
 void ED_pose_recalculate_paths(bContext *C, Scene *scene, Object *ob);
 
+/* `pose_slide.cc` */
+
+/** The operators that slide between the keyframes on both sides of the current frame. */
+enum class PoseSlideType { Breakdown, Push, Relax, BlendToNeighbor };
+struct PoseSlideSession;
+/**
+ * Slide the selected bones without the mouse, e.g. with a VR controller.
+ * \return Null if there is nothing to slide, with the reason in \a reports.
+ */
+PoseSlideSession *ED_pose_slide_begin(bContext *C, PoseSlideType type, ReportList *reports);
+/**
+ * \param factor: 0..1, like the operators. #PoseSlideType::BlendToNeighbor changes nothing at 0.5,
+ * #PoseSlideType::Push and #PoseSlideType::Relax at zero.
+ */
+void ED_pose_slide_update(bContext *C, PoseSlideSession *session, float factor);
+enum class PoseSlideEnd {
+  /** Insert keyframes for the new pose, also if Auto Keying is off. */
+  Confirm,
+  /** Go back to the pose before. */
+  Cancel,
+  /** The bones may not exist anymore, only free the data. */
+  Discard,
+};
+void ED_pose_slide_end(bContext *C, PoseSlideSession *session, PoseSlideEnd end);
+
 /* `pose_select.cc` */
 
 /**

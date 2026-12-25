@@ -36,6 +36,9 @@ static constexpr int hints_row_height_px = 30;
 /** Where the text starts, right of the name of the button. */
 static constexpr int hints_text_x_px = 130;
 static constexpr float hints_px_size = 0.00032f;
+/** The value of a running tool is larger, it is read while working. */
+static constexpr int hints_value_width_px = 230;
+static constexpr float hints_value_px_size = 0.0006f;
 /** Distance (meters) of the lower edge above the grip pose. */
 static constexpr float hints_offset = 0.09f;
 
@@ -97,7 +100,11 @@ static const char *wm_xr_hints_trigger_text(const wmXrSessionState *state,
   if (wm_xr_direct_hand_is_empty(state, subaction_path)) {
     return "Tap: select, drag: move";
   }
-  switch (eXrHandTool(tools.hand_tool[wm_xr_direct_hand_index(subaction_path)])) {
+  const int tool = tools.hand_tool[wm_xr_direct_hand_index(subaction_path)];
+  if (wm_xr_motion_tool_is(tool)) {
+    return wm_xr_motion_tool_hint(tool);
+  }
+  switch (eXrHandTool(tool)) {
     case XR_HAND_TOOL_BRUSH:
       return "Hold: paint selection";
     case XR_HAND_TOOL_CHISEL:
@@ -156,6 +163,31 @@ static void wm_xr_hints_build(const wmXrSessionState *state,
   }
 }
 
+/** Only one text, the value of a running tool (e.g. the current frame). */
+static void wm_xr_hints_build_value(const char *text, wmXrUiSurface &surface)
+{
+  if (surface.buttons_len == 1 && STREQ(surface.buttons[0].label, text)) {
+    return;
+  }
+  wm_xr_ui_surface_reset(surface, hints_value_width_px, hints_row_height_px, hints_value_px_size);
+  const rcti rect = {0, hints_value_width_px, 0, hints_row_height_px};
+  wm_xr_ui_surface_button_add(surface, 0, rect, text, XR_UI_BUTTON_LABEL);
+}
+
+/** Place it above the controller, facing the viewer. */
+static void wm_xr_hints_show(const wmXrSessionState *state,
+                             const wmXrController &controller,
+                             wmXrUiSurface &surface)
+{
+  /* Base space is Z-up. */
+  float location[3];
+  copy_v3_v3(location, controller.grip_mat_base[3]);
+  location[2] += hints_offset + float(surface.size_px[1]) * surface.px_size * 0.5f;
+  wm_xr_ui_mat_facing(
+      location, state->viewer_mat_base[3], state->viewer_mat_base[2], surface.mat_base);
+  surface.is_visible = true;
+}
+
 /** The viewer looks at the controller, which is held up and not used for anything. */
 static bool wm_xr_hints_is_looked_at(const wmXrSessionState *state,
                                      const wmXrController &controller,
@@ -191,11 +223,21 @@ void wm_xr_hints_update(const wmWindowManager *wm, wmXrSessionState *state)
     was_visible[i] = ui.hints[i].is_visible;
     ui.hints[i].is_visible = false;
   }
-  if (ui.hints_disabled || !state->is_view_data_set) {
+  if (!state->is_view_data_set) {
     return;
   }
   for (const wmXrController &controller : state->controllers) {
     const int hand = wm_xr_direct_hand_index(controller.subaction_path);
+    if (const char *value = wm_xr_motion_label(state, hand)) {
+      /* Not only a help, also without the hints. */
+      wm_xr_hints_build_value(value, ui.hints[hand]);
+      wm_xr_hints_show(state, controller, ui.hints[hand]);
+      ui.hints_look_time[hand] = 0.0;
+      continue;
+    }
+    if (ui.hints_disabled) {
+      continue;
+    }
     if (!wm_xr_hints_is_looked_at(state, controller, was_visible[hand])) {
       ui.hints_look_time[hand] = 0.0;
       continue;
@@ -211,14 +253,7 @@ void wm_xr_hints_update(const wmWindowManager *wm, wmXrSessionState *state)
     wm_xr_session_interaction_profile_get(
         &wm->xr, controller.subaction_path, profile, sizeof(profile));
     wm_xr_hints_build(state, controller.subaction_path, profile, surface);
-
-    /* Base space is Z-up. */
-    float location[3];
-    copy_v3_v3(location, controller.grip_mat_base[3]);
-    location[2] += hints_offset + float(surface.size_px[1]) * surface.px_size * 0.5f;
-    wm_xr_ui_mat_facing(
-        location, state->viewer_mat_base[3], state->viewer_mat_base[2], surface.mat_base);
-    surface.is_visible = true;
+    wm_xr_hints_show(state, controller, surface);
   }
 }
 

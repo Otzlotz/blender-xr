@@ -207,6 +207,7 @@ if(WITH_XR_OPENXR)
     xr/intern/wm_xr_menu_commands.cc
     xr/intern/wm_xr_message.cc
     xr/intern/wm_xr_model.cc
+    xr/intern/wm_xr_motion.cc
     xr/intern/wm_xr_operators.cc
     xr/intern/wm_xr_points.cc
     xr/intern/wm_xr_ray_cast.cc

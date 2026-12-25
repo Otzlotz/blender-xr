@@ -140,6 +140,9 @@ int wm_xr_direct_hand_index(const char *subaction_path)
 
 const char *wm_xr_direct_hand_tool_label(const int tool)
 {
+  if (wm_xr_motion_tool_is(tool)) {
+    return wm_xr_motion_tool_label(tool);
+  }
   switch (eXrHandTool(tool)) {
     case XR_HAND_TOOL_HAND:
       return "Select & Move";
@@ -160,12 +163,18 @@ const char *wm_xr_direct_hand_tool_label(const int tool)
 static int wm_xr_direct_hand_tool_get(const wmXrSessionState *state, const char *subaction_path)
 {
   const int tool = state->tools.hand_tool[wm_xr_direct_hand_index(subaction_path)];
+  if (wm_xr_motion_tool_is(tool)) {
+    return wm_xr_motion_tool_supported(state, tool) ? tool : int(XR_HAND_TOOL_HAND);
+  }
   return (tool >= 0 && tool < XR_HAND_TOOL_COUNT) ? tool : XR_HAND_TOOL_HAND;
 }
 
 bool wm_xr_direct_hand_is_empty(const wmXrSessionState *state, const char *subaction_path)
 {
   const int tool = wm_xr_direct_hand_tool_get(state, subaction_path);
+  if (wm_xr_motion_tool_is(tool)) {
+    return false;
+  }
   /* The modeling tools are for meshes. */
   return tool == XR_HAND_TOOL_HAND ||
          (!ELEM(state->tools.ctx_mode, CTX_MODE_OBJECT, CTX_MODE_EDIT_MESH) &&
@@ -1486,6 +1495,11 @@ struct XrHandToolData {
     XrMeshDeform deform;
   };
   Vector<std::unique_ptr<Pull>> pulls;
+
+  /** One of the tools of #eXrMotionTool. */
+  wmXrMotion *motion = nullptr;
+  /** Shift was held at the start: a tap adds to the selection. */
+  bool motion_toggle = false;
 };
 
 static bool wm_xr_hand_tool_test_event(const wmOperator *op, const wmEvent *event)
@@ -1762,9 +1776,13 @@ static void wm_xr_hand_tool_restore(bContext *C, XrHandToolData *data)
   data->tool = XR_HAND_TOOL_HAND;
 }
 
-static void wm_xr_hand_tool_exit(wmOperator *op)
+static void wm_xr_hand_tool_exit(bContext *C, wmOperator *op)
 {
-  MEM_delete(static_cast<XrHandToolData *>(op->customdata));
+  XrHandToolData *data = static_cast<XrHandToolData *>(op->customdata);
+  if (data) {
+    wm_xr_motion_free(C, wm_xr_direct_state_get(C), data->motion);
+  }
+  MEM_delete(data);
   op->customdata = nullptr;
 }
 
@@ -1807,6 +1825,14 @@ static wmOperatorStatus wm_xr_hand_tool_invoke(bContext *C, wmOperator *op, cons
     obedit = result.ob;
   }
 
+  if (wm_xr_motion_tool_is(tool)) {
+    /* Selects on release if it was a tap: pulling works on the selection, wherever it starts. */
+    data->motion_toggle = toggle;
+    data->motion = wm_xr_motion_begin(C, state, tool, data->user_path, data->tip);
+    WM_event_add_modal_handler(C, op);
+    return OPERATOR_RUNNING_MODAL;
+  }
+
   /* Bones and points: only the hand and the selection brush work on them, the modeling tools
    * select like the hand. */
   if ((wm_xr_direct_pose_mode(C) || wm_xr_direct_points_mode(C)) && tool != XR_HAND_TOOL_BRUSH) {
@@ -1840,7 +1866,7 @@ static wmOperatorStatus wm_xr_hand_tool_invoke(bContext *C, wmOperator *op, cons
         break;
       }
       if (!result.elem) {
-        wm_xr_hand_tool_exit(op);
+        wm_xr_hand_tool_exit(C, op);
         return OPERATOR_CANCELLED;
       }
       data->obedit = obedit;
@@ -2020,6 +2046,47 @@ static void wm_xr_hand_tool_brush(bContext *C,
   }
 }
 
+/** The tools of #eXrMotionTool. */
+static wmOperatorStatus wm_xr_hand_tool_modal_motion(bContext *C,
+                                                     wmOperator *op,
+                                                     wmXrSessionState *state,
+                                                     const wmXrActionData *actiondata,
+                                                     const short event_val)
+{
+  XrHandToolData *data = static_cast<XrHandToolData *>(op->customdata);
+  if (state->tools.gesture_cancel) {
+    state->tools.gesture_cancel = false;
+    wm_xr_motion_cancel(C, data->motion);
+    data->is_cancelled = true;
+    wm_xr_tools_haptic(&CTX_wm_manager(C)->xr, state, data->user_path, XR_HAPTIC_SNAP);
+  }
+  if (!data->is_cancelled) {
+    wm_xr_hand_tool_tip(state, CTX_wm_manager(C), actiondata, data->tip);
+    wm_xr_motion_update(C, state, data->motion, data->tip, op->reports);
+  }
+  if (event_val != KM_RELEASE) {
+    return OPERATOR_RUNNING_MODAL;
+  }
+  wm_xr_ui_panel_modifier_once_clear(state->ui_panel);
+  bool use_undo = false;
+  if (!data->is_cancelled) {
+    if (wm_xr_motion_is_tap(data->motion)) {
+      if (const wmXrController *controller = wm_xr_direct_controller_find(state, data->user_path))
+      {
+        XrHoverResult result;
+        wm_xr_direct_hover_find(C, state, *controller, data->tool, false, XR_LOOKUP_EXACT, result);
+        wm_xr_direct_select(C, result, data->motion_toggle, true);
+        use_undo = true;
+      }
+    }
+    else {
+      use_undo = wm_xr_motion_finish(C, data->motion);
+    }
+  }
+  wm_xr_hand_tool_exit(C, op);
+  return use_undo ? OPERATOR_FINISHED : OPERATOR_CANCELLED;
+}
+
 static wmOperatorStatus wm_xr_hand_tool_modal(bContext *C, wmOperator *op, const wmEvent *event)
 {
   if (!wm_xr_hand_tool_test_event(op, event)) {
@@ -2029,8 +2096,11 @@ static wmOperatorStatus wm_xr_hand_tool_modal(bContext *C, wmOperator *op, const
   XrHandToolData *data = static_cast<XrHandToolData *>(op->customdata);
   wmXrSessionState *state = wm_xr_direct_state_get(C);
   if (!state || !data) {
-    wm_xr_hand_tool_exit(op);
+    wm_xr_hand_tool_exit(C, op);
     return OPERATOR_CANCELLED;
+  }
+  if (data->motion) {
+    return wm_xr_hand_tool_modal_motion(C, op, state, actiondata, event->val);
   }
   wmXrController *controller = wm_xr_direct_controller_find(state, data->user_path);
 
@@ -2055,7 +2125,7 @@ static wmOperatorStatus wm_xr_hand_tool_modal(bContext *C, wmOperator *op, const
     if (event->val != KM_RELEASE) {
       return OPERATOR_RUNNING_MODAL;
     }
-    wm_xr_hand_tool_exit(op);
+    wm_xr_hand_tool_exit(C, op);
     return OPERATOR_CANCELLED;
   }
 
@@ -2064,7 +2134,7 @@ static wmOperatorStatus wm_xr_hand_tool_modal(bContext *C, wmOperator *op, const
     if (data->is_dirty) {
       wm_xr_hand_tool_apply(C, state, data);
     }
-    wm_xr_hand_tool_exit(op);
+    wm_xr_hand_tool_exit(C, op);
     return OPERATOR_FINISHED;
   }
 
@@ -2129,7 +2199,10 @@ static void wm_xr_hand_tool_cancel(bContext *C, wmOperator *op)
   {
     wm_xr_hand_tool_restore(C, data);
   }
-  wm_xr_hand_tool_exit(op);
+  if (data && data->motion && CTX_data_scene(C) && CTX_data_view_layer(C)) {
+    wm_xr_motion_cancel(C, data->motion);
+  }
+  wm_xr_hand_tool_exit(C, op);
 }
 
 static bool wm_xr_hand_tool_poll(bContext *C)
@@ -2328,6 +2401,38 @@ static void wm_xr_direct_tool_draw(const XrLineBatch &batch,
 
   /* The tip shows how far touching reaches. */
   const float touch = direct_touch_radius * scale;
+  if (tool == XR_MOTION_TOOL_DRAW) {
+    /* A pen. */
+    const float w = len * 0.06f;
+    float back[3];
+    madd_v3_v3v3fl(back, tip, forward, -len * 0.25f);
+    for (const float *side : {right, up}) {
+      for (const float sign : {-1.0f, 1.0f}) {
+        float a[3], b[3];
+        madd_v3_v3v3fl(a, origin, side, sign * w);
+        madd_v3_v3v3fl(b, back, side, sign * w);
+        wm_xr_direct_line(batch, a, b, grey);
+        wm_xr_direct_line(batch, b, tip, orange);
+      }
+    }
+    return;
+  }
+  if (wm_xr_motion_tool_is(tool)) {
+    /* An arrow to both sides. */
+    wm_xr_direct_line(batch, origin, tip, grey);
+    for (const float sign : {-1.0f, 1.0f}) {
+      float end[3];
+      madd_v3_v3v3fl(end, tip, right, sign * len * 0.4f);
+      wm_xr_direct_line(batch, tip, end, orange);
+      for (const float sign_up : {-1.0f, 1.0f}) {
+        float barb[3];
+        madd_v3_v3v3fl(barb, end, right, -sign * len * 0.12f);
+        madd_v3_v3fl(barb, up, sign_up * len * 0.1f);
+        wm_xr_direct_line(batch, end, barb, orange);
+      }
+    }
+    return;
+  }
   switch (eXrHandTool(tool)) {
     case XR_HAND_TOOL_HAND: {
       const float faint[4] = {UNPACK3(orange), 0.5f};
@@ -2449,6 +2554,12 @@ void wm_xr_direct_draw(const bContext *C, wmXrSessionState *state)
     wm_xr_direct_hover_draw(batch, controller.hover);
   }
   wm_xr_direct_handles_draw(batch, state);
+  for (const int hand : IndexRange(2)) {
+    const Span<float3> stroke = wm_xr_motion_stroke(state, hand);
+    for (const int64_t i : stroke.index_range().drop_front(1)) {
+      wm_xr_direct_line(batch, stroke[i - 1], stroke[i], wmXrUiPanelState::accent_color);
+    }
+  }
   const bool use_blender_tool = wm_xr_tools_trigger_uses_blender(state);
   for (const wmXrController &controller : state->controllers) {
     if (!controller.grip_active || !controller.aim_active || use_blender_tool) {

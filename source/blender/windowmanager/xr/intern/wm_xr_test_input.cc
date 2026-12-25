@@ -291,7 +291,7 @@ static void WM_OT_xr_debug_action(wmOperatorType *ot)
   srna.add_float_array("rot", 4).range(-1e6f, 1e6f);
   srna.add_float_array("stick", 2).range(-1.0f, 1.0f);
   srna.add_bool("release").default_value(false);
-  srna.add_int("hand_tool").default_value(-1).range(-1, 10);
+  srna.add_int("hand_tool").default_value(-1).range(-1, 127);
   srna.add_int("tool_mode").default_value(-1).range(-1, 10);
   srna.add_int("snap").default_value(-1).range(-1, 2);
 }

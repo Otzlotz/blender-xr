@@ -14,6 +14,7 @@
 
 #include "BLI_function_ref.hh"
 #include "BLI_math_matrix_types.hh"
+#include "BLI_math_quaternion_types.hh"
 #include "BLI_math_vector_types.hh"
 #include "BLI_span.hh"
 #include "BLI_vector.hh"
@@ -93,6 +94,19 @@ void wm_xr_points_select_by(bContext *C,
                             bool select,
                             FunctionRef<bool(const float3 &co)> fn);
 
+/** Does the armature show the size of this bone (envelopes and B-Bones)? */
+bool wm_xr_points_bone_shows_size(const Object &obedit, int index_head);
+
+/** Changes of the moved points besides their location. */
+struct XrPointsShape {
+  /** Factor for the radius of curves, for envelopes and the display size of B-Bones. */
+  float size = 1.0f;
+  /** Turning the hand about the curve changes the tilt. */
+  bool use_tilt = false;
+  /** Proportional editing: how much each of the indices changes (0..1), empty for all of it. */
+  Span<float> factors;
+};
+
 /** Moves some points of an object, they follow the hand. */
 class XrPointsDeform {
  private:
@@ -102,6 +116,10 @@ class XrPointsDeform {
   Vector<int> indices_;
   /** State of the moved elements that is more than a location. */
   XrPointsBackup *backup_ = nullptr;
+
+  void apply_shape(const Scene &scene,
+                   const math::Quaternion &rotation,
+                   const XrPointsShape &shape);
 
  public:
   /** Start locations of the points (object space). */
@@ -125,7 +143,10 @@ class XrPointsDeform {
    * \param delta: The change of the selection (object space), selected metaball elements and bones
    * also rotate and scale by it.
    */
-  void apply(bContext *C, const float4x4 &delta, FunctionRef<float3(int i)> co_fn);
+  void apply(bContext *C,
+             const float4x4 &delta,
+             FunctionRef<float3(int i)> co_fn,
+             const XrPointsShape &shape = {});
   void restore(bContext *C);
 };
 

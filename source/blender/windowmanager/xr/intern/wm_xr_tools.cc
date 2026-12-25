@@ -501,6 +501,11 @@ struct XrTransformData {
   float4x4 edit_delta_start = float4x4::identity();
   /** Direction the selection faces before the grab (world space). */
   float3 selected_normal;
+  /**
+   * A single control point of a curve or a bone that shows its size: pulling both hands apart
+   * changes the radius or size, there is no distance to other points that could be scaled.
+   */
+  bool is_single_shape = false;
   /** The puller extruded the selection for this grab. */
   bool is_extruded = false;
   XrPointsExtrude extrude;
@@ -1193,6 +1198,40 @@ static void wm_xr_transform_edit_update(const Scene &scene, XrTransformData *dat
   }
 }
 
+/** Is only one control point or bone selected whose radius or size the hands can change? */
+static bool wm_xr_transform_edit_is_single_shape(const Scene &scene, const XrTransformData *data)
+{
+  int num = 0;
+  bool is_supported = true;
+  for (const std::unique_ptr<XrTransformEdit> &edit : data->edits) {
+    const bool is_armature = edit->ob->type == OB_ARMATURE;
+    if (edit->selected_num == 0) {
+      continue;
+    }
+    if (!is_armature && !ELEM(edit->ob->type, OB_CURVES_LEGACY, OB_CURVES, OB_GREASE_PENCIL)) {
+      return false;
+    }
+    bool is_head_selected = false;
+    wm_xr_points_foreach(scene, *edit->ob, [&](const int index, const XrEditPoint &point) {
+      if (is_armature) {
+        /* The joint with the parent is also selected, only whole bones count. */
+        if (point.parent == -1) {
+          is_head_selected = point.select;
+        }
+        else if (is_head_selected && point.select) {
+          num++;
+          is_supported &= wm_xr_points_bone_shows_size(*edit->ob, index - 1);
+        }
+      }
+      else if (point.select && !point.is_follower) {
+        num++;
+        is_supported &= !point.is_handle;
+      }
+    });
+  }
+  return num == 1 && is_supported;
+}
+
 static bool wm_xr_transform_data_init_edit(bContext *C, XrTransformData *data)
 {
   const Scene &scene = *CTX_data_scene(C);
@@ -1220,6 +1259,7 @@ static bool wm_xr_transform_data_init_edit(bContext *C, XrTransformData *data)
     return false;
   }
   data->is_edit = true;
+  data->is_single_shape = wm_xr_transform_edit_is_single_shape(scene, data);
   data->center = float3(0.0f);
   for (const float3 &co : data->selected_start) {
     data->center += co;
@@ -1358,10 +1398,25 @@ static bool wm_xr_transform_data_init(bContext *C, XrTransformData *data)
 }
 
 /** Move the vertices and points by \a delta (world space), with proportional editing partially. */
-static void wm_xr_transform_write_edit(bContext *C, XrTransformData *data, const float4x4 &delta)
+static void wm_xr_transform_write_edit(bContext *C,
+                                       XrTransformData *data,
+                                       const float4x4 &delta_full)
 {
-  data->edit_delta = delta;
-  data->center_current = math::transform_point(delta, data->center);
+  data->edit_delta = delta_full;
+  data->center_current = math::transform_point(delta_full, data->center);
+
+  /* The radius of curves and the size of bones. */
+  const wmXrData *xr = &CTX_wm_manager(C)->xr;
+  const bool use_shape = data->is_single_shape ||
+                         (xr->runtime && xr->runtime->session_state.tools.transform_size);
+  const float shape_size = use_shape ? cbrtf(fabsf(math::determinant(float3x3(delta_full)))) :
+                                       1.0f;
+  float4x4 delta = delta_full;
+  if (data->is_single_shape) {
+    /* Move and rotate without scaling, that is the size already. */
+    delta = float4x4(math::normalize(float3x3(delta_full)));
+    delta.location() = data->center_current - math::transform_direction(delta, data->center);
+  }
 
   /* The partial transforms around the center, like the desktop transform: rotated by a part of
    * the angle. For a few steps of the falloff, in between they are blended. */
@@ -1402,7 +1457,11 @@ static void wm_xr_transform_write_edit(bContext *C, XrTransformData *data, const
       continue;
     }
     if (edit.ob->type != OB_MESH) {
-      edit.points_deform.apply(C, imat * delta * edit.ob->object_to_world(), co_get);
+      XrPointsShape shape;
+      shape.size = shape_size;
+      shape.use_tilt = use_shape;
+      shape.factors = edit.factors;
+      edit.points_deform.apply(C, imat * delta * edit.ob->object_to_world(), co_get, shape);
       continue;
     }
     const int verts_num = edit.verts.size();

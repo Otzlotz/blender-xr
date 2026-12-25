@@ -41,12 +41,14 @@ struct GPUOffScreen;
 struct Mesh;
 struct Object;
 struct Paint;
+struct ReportList;
 struct wmWindow;
 struct wmWindowManager;
 struct wmXrActionSet;
 struct wmXrController;
 struct wmXrAction;
 struct wmXrData;
+struct wmXrMotion;
 
 namespace gpu {
 class Texture;
@@ -547,6 +549,24 @@ enum eXrHandTool {
 };
 #define XR_HAND_TOOL_COUNT 6
 
+/**
+ * More tools for the hands, stored like #eXrHandTool: the trigger is held while the hand moves
+ * through the air. A tap selects like the empty hand. See `wm_xr_motion.cc`.
+ */
+enum eXrMotionTool {
+  /** Draw a new curve along the hand. */
+  XR_MOTION_TOOL_DRAW = 100,
+  /** Pulling sideways moves the time. */
+  XR_MOTION_TOOL_SCRUB,
+  /** Pulling sideways changes the pose between two keyframes. */
+  XR_MOTION_TOOL_BREAKDOWN,
+  XR_MOTION_TOOL_PUSH,
+  XR_MOTION_TOOL_RELAX,
+  XR_MOTION_TOOL_BLEND_NEIGHBOR,
+};
+#define XR_MOTION_TOOL_FIRST XR_MOTION_TOOL_DRAW
+#define XR_MOTION_TOOL_LAST XR_MOTION_TOOL_BLEND_NEIGHBOR
+
 /** What a controller points at or touches, the trigger selects or drags it. */
 enum eXrHoverType {
   XR_HOVER_NONE = 0,
@@ -654,6 +674,11 @@ struct wmXrToolsState {
   /** Constraint axes are the object's local axes instead of global ones. */
   bool constraint_local;
   /**
+   * Edit mode: scaling and turning the selection also changes the radius and tilt of curves and
+   * the size of bones. A single point or bone always does that.
+   */
+  bool transform_size;
+  /**
    * Copies of the snap settings of the scene for the menu (#ToolSettings::snap_flag and
    * #ToolSettings::snap_mode), updated by #wm_xr_tools_update().
    */
@@ -685,8 +710,10 @@ struct wmXrToolsState {
 
   wmXrMenuState menu;
 
-  /** Tool held by the left and right hand (#eXrHandTool). */
+  /** Tool held by the left and right hand (#eXrHandTool or #eXrMotionTool). */
   int hand_tool[2];
+  /** Running gestures of the tools of #eXrMotionTool, owned by the operator. */
+  const wmXrMotion *motions[2];
   /**
    * Sculpt and paint modes: the left hand holds the brush and the right hand smooths (default: the
    * other way around).
@@ -1687,6 +1714,45 @@ bool wm_xr_menu_command_keeps_menu(int command);
 
 /** Labels, visibility and location of the button hints at the controllers. */
 void wm_xr_hints_update(const wmWindowManager *wm, wmXrSessionState *state);
+
+/* `wm_xr_motion.cc` */
+
+/** Is \a tool (#wmXrToolsState::hand_tool) one of #eXrMotionTool? */
+bool wm_xr_motion_tool_is(int tool);
+/** The tool works in the current mode, otherwise the hand is empty. */
+bool wm_xr_motion_tool_supported(const wmXrSessionState *state, int tool);
+const char *wm_xr_motion_tool_label(int tool);
+/** What the trigger does, for the button hints. */
+const char *wm_xr_motion_tool_hint(int tool);
+
+/** \param tip: Location of the tip of the controller. */
+wmXrMotion *wm_xr_motion_begin(const bContext *C,
+                               wmXrSessionState *state,
+                               int tool,
+                               const char *user_path,
+                               const float3 &tip);
+/** The hand moved. */
+void wm_xr_motion_update(bContext *C,
+                         wmXrSessionState *state,
+                         wmXrMotion *motion,
+                         const float3 &tip,
+                         ReportList *reports);
+/** The hand did not move far enough yet. */
+bool wm_xr_motion_is_tap(const wmXrMotion *motion);
+/**
+ * The trigger was released after moving the hand.
+ * \return True if the operator should add an undo step.
+ */
+bool wm_xr_motion_finish(bContext *C, wmXrMotion *motion);
+/** Go back to the state before. */
+void wm_xr_motion_cancel(bContext *C, wmXrMotion *motion);
+/** \param state: May be null. */
+void wm_xr_motion_free(bContext *C, wmXrSessionState *state, wmXrMotion *motion);
+
+/** Value to show above the hand, null if there is none. */
+const char *wm_xr_motion_label(const wmXrSessionState *state, int hand);
+/** The line drawn so far (world space). */
+Span<float3> wm_xr_motion_stroke(const wmXrSessionState *state, int hand);
 
 /* `wm_xr_tool_window.cc` */
 
