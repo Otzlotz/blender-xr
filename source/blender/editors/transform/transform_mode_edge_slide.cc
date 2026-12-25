@@ -7,6 +7,7 @@
  */
 
 #include <algorithm>
+#include <optional>
 
 #include "BLI_math_geom_c.hh"
 #include "BLI_math_matrix.hh"
@@ -329,9 +330,59 @@ static void calcEdgeSlide_mval_range(TransInfo *t,
   }
 }
 
+/**
+ * The same as #calcEdgeSlide_mval_range without a view: the sides of the loops are found from a
+ * world-space location (where the edges were touched) instead of the mouse cursor.
+ */
+static void calcEdgeSlide_origin(TransInfo *t,
+                                 const TransDataContainer *tc,
+                                 EdgeSlideData *sld,
+                                 const int loop_nr,
+                                 const float3 &origin,
+                                 const bool use_calc_direction)
+{
+  const float4x4 &obmat = tc->obedit->object_to_world();
+
+  float3 slide_dir = float3(0);
+  float dist_best_sq = FLT_MAX;
+  Array<float3> loop_dir(loop_nr, float3(0));
+  Array<float> loop_dist_sq(loop_nr, FLT_MAX);
+
+  for (const int i : sld->sv.index_range()) {
+    const TransDataEdgeSlideVert &sv = sld->sv[i];
+    const float3 co_orig = sv.v_co_orig();
+    const float3 co_a = math::transform_point(obmat, co_orig + sv.dir_side[0]);
+    const float3 co_b = math::transform_point(obmat, co_orig + sv.dir_side[1]);
+    const float dist_sq = dist_squared_to_line_segment_v3(origin, co_b, co_a);
+    if (dist_sq < dist_best_sq) {
+      dist_best_sq = dist_sq;
+      slide_dir = co_b - co_a;
+      sld->curr_sv_index = i;
+    }
+    if (dist_sq < loop_dist_sq[sv.loop_nr]) {
+      loop_dist_sq[sv.loop_nr] = dist_sq;
+      loop_dir[sv.loop_nr] = co_b - co_a;
+    }
+  }
+
+  if (use_calc_direction) {
+    for (TransDataEdgeSlideVert &sv : sld->sv) {
+      /* Switch a/b if loop direction is different from global direction. */
+      if (math::dot(loop_dir[sv.loop_nr], slide_dir) < 0.0f) {
+        swap_v3_v3(sv.dir_side[0], sv.dir_side[1]);
+      }
+    }
+  }
+
+  float2 mval_dir = float2(0);
+  edge_slide_data_init_mval(&t->mouse, sld, mval_dir);
+}
+
+/** \param origin: Optional world-space location to use instead of the mouse cursor. */
 static EdgeSlideData *createEdgeSlideVerts(TransInfo *t,
                                            TransDataContainer *tc,
-                                           const bool use_double_side)
+                                           const bool use_double_side,
+                                           const std::optional<float3> &origin)
 {
   int group_len;
   EdgeSlideData *sld = MEM_new<EdgeSlideData>("sld");
@@ -379,7 +430,12 @@ static EdgeSlideData *createEdgeSlideVerts(TransInfo *t,
   sld->curr_sv_index = 0;
   sld->update_proj_mat(t, tc);
 
-  calcEdgeSlide_mval_range(t, tc, sld, group_len, t->mval, use_double_side);
+  if (origin) {
+    calcEdgeSlide_origin(t, tc, sld, group_len, *origin, use_double_side);
+  }
+  else {
+    calcEdgeSlide_mval_range(t, tc, sld, group_len, t->mval, use_double_side);
+  }
 
   return sld;
 }
@@ -871,8 +927,12 @@ static void edge_slide_transform_matrix_fn(TransInfo *t, float mat_xform[4][4])
   add_v3_v3(mat_xform[3], delta);
 }
 
-static void initEdgeSlide_ex(
-    TransInfo *t, bool use_double_side, bool use_even, bool flipped, bool use_clamp)
+static void initEdgeSlide_ex(TransInfo *t,
+                             bool use_double_side,
+                             bool use_even,
+                             bool flipped,
+                             bool use_clamp,
+                             const std::optional<float3> &origin)
 {
   EdgeSlideData *sld;
   bool ok = false;
@@ -905,7 +965,7 @@ static void initEdgeSlide_ex(
   }
 
   FOREACH_TRANS_DATA_CONTAINER (t, tc) {
-    sld = createEdgeSlideVerts(t, tc, use_double_side);
+    sld = createEdgeSlideVerts(t, tc, use_double_side, origin);
     if (sld) {
       tc->custom.mode.data = sld;
       tc->custom.mode.free_cb = freeEdgeSlideVerts;
@@ -938,6 +998,7 @@ static void initEdgeSlide(TransInfo *t, wmOperator *op)
   bool use_even = false;
   bool flipped = false;
   bool use_clamp = true;
+  std::optional<float3> origin;
   if (op) {
     PropertyRNA *prop;
     /* The following properties could be unset when transitioning from this
@@ -951,8 +1012,13 @@ static void initEdgeSlide(TransInfo *t, wmOperator *op)
     flipped = (prop) ? RNA_property_boolean_get(op->ptr, prop) : false;
     prop = RNA_struct_find_property(op->ptr, "use_clamp");
     use_clamp = (prop) ? RNA_property_boolean_get(op->ptr, prop) : true;
+    prop = RNA_struct_find_property(op->ptr, "slide_origin");
+    if (prop && t->spacetype == SPACE_VIEW3D && RNA_property_is_set(op->ptr, prop)) {
+      origin.emplace();
+      RNA_property_float_get_array(op->ptr, prop, *origin);
+    }
   }
-  initEdgeSlide_ex(t, use_double_side, use_even, flipped, use_clamp);
+  initEdgeSlide_ex(t, use_double_side, use_even, flipped, use_clamp, origin);
 }
 
 /** \} */

@@ -35,6 +35,7 @@ namespace blender {
 
 struct bContext;
 struct ARegion;
+class XrMeshTool;
 struct Brush;
 struct Camera;
 struct GPUOffScreen;
@@ -544,8 +545,21 @@ enum eXrHandTool {
   XR_HAND_TOOL_PLANE,
   /** Stamp: inset the face it touches, the distance moved sets the thickness. */
   XR_HAND_TOOL_STAMP,
+  /* Tools of `wm_xr_mesh_tools.cc`. */
+  /** Slide the edges or the vertex it touches along the neighboring edges. */
+  XR_HAND_TOOL_MESH_SLIDE = 6,
+  /** Move the selection along its normals. */
+  XR_HAND_TOOL_SHRINK_FATTEN = 7,
+  /** The hand holds a plane that cuts the mesh. */
+  XR_HAND_TOOL_BISECT = 8,
+  /** Turning the wrist extrudes the selection in a circle around the tip. */
+  XR_HAND_TOOL_SPIN = 9,
+  /** Tear the mesh open at the vertex or edge it touches. */
+  XR_HAND_TOOL_RIP = 10,
+  /** Cut faces along a drawn path. */
+  XR_HAND_TOOL_KNIFE = 11,
 };
-#define XR_HAND_TOOL_COUNT 6
+#define XR_HAND_TOOL_COUNT 12
 
 /** What a controller points at or touches, the trigger selects or drags it. */
 enum eXrHoverType {
@@ -694,6 +708,16 @@ struct wmXrToolsState {
   bool brush_left_hand;
   /** Radius of the selection brush in real meters. */
   float brush_radius;
+  /** Options of the bisect tool: close the cut, remove the right side of the plane. */
+  bool bisect_fill;
+  bool bisect_clear;
+  /**
+   * The mesh tools (`wm_xr_mesh_tools.hh`) that are in use by the left and right hand, for
+   * drawing. Owned by #WM_OT_xr_hand_tool, null if none.
+   */
+  const XrMeshTool *mesh_tool[2];
+  /** Values of the hand tool in use, shown at the hand. Empty if none. */
+  char hand_tool_text[64];
   wmXrDirectHandles handles;
   /**
    * Commands from VR-only buttons (radial and wrist menu) that need a context, e.g. undo or adding

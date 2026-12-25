@@ -294,6 +294,9 @@ void wm_xr_message_update(const wmWindowManager *wm, wmXrSessionState *state)
           lines, wm_xr_message_status_text(WM_window_get_active_workspace(panel->win)));
     }
   }
+  else if (state->tools.hand_tool_text[0]) {
+    wm_xr_message_lines_add(lines, state->tools.hand_tool_text);
+  }
   else if (tw.is_busy) {
     /* The window can be closed since the last update of the tool window. */
     if (const wmWindow *win = wm_xr_tool_window_get(wm, state)) {

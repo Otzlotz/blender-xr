@@ -1320,6 +1320,14 @@ static void TRANSFORM_OT_edge_slide(wmOperatorType *ot)
       .label("Clamp")
       .description("Clamp within the edge extents")
       .default_value(true);
+  /* Without a view (VR) this chooses the sides, instead of the mouse cursor. */
+  srna.add_float_array("slide_origin", 3, PROP_XYZ)
+      .label("Slide Origin")
+      .description("World-space location at the edges, all edge loops slide the same way as there")
+      .range(-FLT_MAX, FLT_MAX)
+      .step(1)
+      .hidden()
+      .skip_save();
 
   properties_register(ot, P_MIRROR | P_GEO_SNAP | P_CORRECT_UV);
 }

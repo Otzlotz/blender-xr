@@ -206,6 +206,7 @@ if(WITH_XR_OPENXR)
     xr/intern/wm_xr_location_scouting.cc
     xr/intern/wm_xr_menu_commands.cc
     xr/intern/wm_xr_message.cc
+    xr/intern/wm_xr_mesh_tools.cc
     xr/intern/wm_xr_model.cc
     xr/intern/wm_xr_operators.cc
     xr/intern/wm_xr_points.cc
@@ -219,6 +220,7 @@ if(WITH_XR_OPENXR)
 
     xr/wm_xr.hh
     xr/intern/wm_xr_intern.hh
+    xr/intern/wm_xr_mesh_tools.hh
     xr/intern/wm_xr_model.hh
     xr/intern/wm_xr_points.hh
     xr/intern/wm_xr_test_input.hh
