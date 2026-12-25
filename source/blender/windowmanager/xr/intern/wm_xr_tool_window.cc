@@ -95,6 +95,9 @@ static constexpr float tool_window_lens = 18.0f;
 static constexpr float tool_window_default_depth = 1.0f;
 /** Distance (real meters) at which a brush has its size in pixels when it is picked up. */
 static constexpr float tool_window_brush_distance = 0.3f;
+/** Size of the bundled grease pencil brushes in the hand, relative to their size on the desktop.
+ */
+static constexpr float tool_window_pen_size_factor = 0.15f;
 /** Smallest radius (real meters) of the circle around the tip of a pen. */
 static constexpr float tool_window_dot_circle_radius = 0.004f;
 /** Updates the view stays frozen after a click or key, until the started operator is running. */
@@ -466,6 +469,18 @@ static void wm_xr_tool_window_brush_update(const bContext *C_tool,
                                           1.0f;
   if (BKE_brush_use_locked_size(paint, brush)) {
     wm_xr_tool_window_brush_restore(C_tool, tw);
+    if (adjust_size && state->tools.ctx_mode == CTX_MODE_PAINT_GREASE_PENCIL &&
+        brush->gpencil_brush_type == GPAINT_BRUSH_TYPE_DRAW && ID_IS_LINKED(brush) &&
+        !brush->has_unsaved_changes && !BKE_brush_use_unified_size(paint, brush))
+    {
+      /* The bundled brushes draw lines that are 6 cm thick or more, which fits a drawing that is
+       * seen from some meters away. Start with a pen for the hand, until the size is changed. */
+      BKE_brush_unprojected_size_set(paint,
+                                     brush,
+                                     brush->unprojected_size * tool_window_pen_size_factor *
+                                         max_ff(state->viewer_scale, 1e-4f));
+      WM_main_add_notifier(NC_BRUSH | NA_EDITED, brush);
+    }
     if (size_factor != 1.0f) {
       BKE_brush_unprojected_size_set(
           paint, brush, BKE_brush_unprojected_size_get(paint, brush) * size_factor);
@@ -766,6 +781,15 @@ static void wm_xr_tool_window_brush_type_update(
   wm_xr_tool_window_context_restore(C, prev);
 }
 
+/**
+ * The brush needs #WM_xr_brush_point_get from the first to the last event of a stroke: grease
+ * pencil draws there, and hair brushes move the hair by the distance to where the stroke started.
+ */
+static bool wm_xr_tool_window_brush_starts_at_point(const wmXrSessionState *state)
+{
+  return state->tool_window.brush.is_in_space || state->tools.ctx_mode == CTX_MODE_SCULPT_CURVES;
+}
+
 /** Press a mouse button at the cursor and freeze the view. */
 static void wm_xr_tool_window_press_send(wmXrSessionState *state,
                                          const wmXrController &controller,
@@ -780,8 +804,7 @@ static void wm_xr_tool_window_press_send(wmXrSessionState *state,
   tw.is_frozen = true;
   if (type == LEFTMOUSE) {
     wm_xr_tool_window_pressure_set(tw.win, pressure);
-    if (tw.brush.is_in_space) {
-      /* The stroke starts at the hand, not on the surface behind it. */
+    if (wm_xr_tool_window_brush_starts_at_point(state)) {
       copy_v3_v3(tw.brush.point, tw.overlay_location);
       tw.brush.has_point = true;
     }
@@ -893,7 +916,8 @@ void wm_xr_tool_window_update(bContext *C, wmXrSessionState *state)
   wmWindow *win = wm_xr_tool_window_get(wm, state);
 
   /* A stroke in space also ends there: the window may handle the press and release later. */
-  tw.brush.has_point = tw.brush.has_point && tw.brush.is_in_space && tw.hold_updates > 0;
+  tw.brush.has_point = tw.brush.has_point && wm_xr_tool_window_brush_starts_at_point(state) &&
+                       tw.hold_updates > 0;
   for (wmXrController &controller : state->controllers) {
     if (controller.aim_active && controller.ui_ray_target == XR_UI_RAY_TARGET_NONE) {
       copy_m4_m4(controller.aim_mat_scene, controller.aim_mat);

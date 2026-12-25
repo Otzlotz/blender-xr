@@ -278,7 +278,7 @@ struct AddOperationExecutor {
                         const float3 &ray_start_su,
                         const float3 &ray_end_su)
   {
-    const float3 ray_direction_su = ray_end_su - ray_start_su;
+    const float3 ray_direction_su = math::normalize(ray_end_su - ray_start_su);
     const bke::bvh::Ray ray(ray_start_su, ray_direction_su);
     const std::optional<bke::bvh::RayHit> ray_hit = surface_bvh_eval_->ray_intersect(ray);
     if (!ray_hit) {

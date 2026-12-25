@@ -10,11 +10,11 @@ SHOT=1 saves screenshots.
 See README.md.
 """
 import os
-P = os.environ.get("PART", "add,modes,draw,surface,sculpt,weight,vertex,hair").split(",")
+parts = os.environ.get("PART", "add,modes,draw,surface,sculpt,weight,vertex,hair").split(",")
 os.environ["PART"] = "none"
 src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "test_workflow.py")).read()
 exec(src.split('if "model" in P:')[0])  # Helpers and the start of the session.
-
+P = parts
 V = {}
 FWD = Vector((0, 1, 0))
 AWAY = dict(hand=0, loc=(-3, -3, 1), dir=(-1, 0, 0))
@@ -201,7 +201,7 @@ if "modes" in P:
         def names(st, modes=modes):
             found = {x.lstrip("*") for x in st["labels"]} - {"Back", "More..."}
             return found == modes, sorted(found)
-        choose("Tools...", "Mode...")
+        choose("Hand Tools...", "Mode...")
         expect("modes_" + name, names)
         if name in {"Mesh", "Grease Pencil"}:
             shot("draw_modes_" + name.replace(" ", "_"))
@@ -286,7 +286,7 @@ if "draw" in P:
     choose("Brushes...")
     shot("draw_brushes")
     close_menu()
-    pick_brush("Pen")
+    pick_brush("Ink Pen")
     stroke([at(p) for p in SPIRAL], pressure=[0.2 + 0.03 * i for i in range(len(SPIRAL))])
 
     def c_spiral():
@@ -387,7 +387,8 @@ if "surface" in P:
         bpy.context.scene.tool_settings.gpencil_stroke_placement_view3d == 'ORIGIN',
         bpy.context.scene.tool_settings.gpencil_stroke_placement_view3d))
     # Blender's layer menu, in the tool window.
-    choose("Layer...")
+    then(lambda: push_label("Layer..."))
+    then(lambda: bpy.ops.wm.xr_debug_gesture(stick_on=True, stick=(0, 0)))
     settle()
     expect("layer_menu", lambda st: (True, st["title"]))
     shot("draw_layer")
@@ -430,16 +431,17 @@ if "sculpt" in P:
 
 if "weight" in P:
     def weights():
-        dg = drawing()
-        out = [0.0] * len(dg.attributes["position"].data)
-        a = dg.attributes.get("G")
-        if a:
-            a.data.foreach_get("value", out)
-        return out
+        # Python can't read the weights, but a modifier can use them.
+        ev = ob().evaluated_get(bpy.context.evaluated_depsgraph_get())
+        d = ev.data.layers[0].frames[0].drawing
+        return [p.radius / 0.004 - 1.0 for x in d.strokes for p in x.points]
 
     def add_group():
         gp_line(2)
         ob().vertex_groups.new(name="G")
+        m = ob().modifiers.new("T", 'GREASE_PENCIL_THICKNESS')
+        m.vertex_group_name = "G"
+        m.thickness_factor = 2.0
         bpy.ops.object.mode_set(mode='EDIT')
         bpy.ops.object.mode_set(mode='OBJECT')
     step(add_group, 1.0)
@@ -451,7 +453,7 @@ if "weight" in P:
         w = weights()
         V["w"] = w
         check("gp_weight", max(w[:31]) > 0.2, max(w[:31]))
-        check("gp_weight_not_behind", max(w[31:]) == 0.0, max(w[31:]))
+        check("gp_weight_not_behind", max(w[31:]) < 1e-4, max(w[31:]))
     then(c_weight)
     stroke([at(CEN + Vector((0.01 * i - 0.05, 0, 0))) for i in range(11)], which=0)
 
@@ -563,12 +565,11 @@ if "hair" in P:
     undo()
     then(lambda: check("hair_comb_undo", max((y[-1] - x[-1]).length for x, y in zip(
         V["h"], curves())) < 1e-5))
-    # In depth: the hand pulls the hair along the ray.
-    stroke([FRONT + Vector((0, 0.01 * i, 0.03)) for i in range(11)])
+    # In depth: the hand pushes the hair on top along the ray.
+    stroke([FRONT + Vector((0, 0.01 * i, 0.125)) for i in range(11)])
 
     def c_depth():
-        front, rear = split(V["h"], curves())
-        d = max((y[-1] - x[-1] for x, y in front), key=lambda v: v.length)
+        d = max((y[-1] - x[-1] for x, y in zip(V["h"], curves())), key=lambda v: v.length)
         check("hair_comb_depth", d.y > 0.01, d[:])
     then(c_depth)
     undo()

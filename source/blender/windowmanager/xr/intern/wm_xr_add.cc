@@ -111,7 +111,7 @@ static const XrAddItem add_items[] = {
      0.5f},
     {XR_ADD_GROUP_CURVE, "Path", "CURVE_OT_primitive_nurbs_path_add", nullptr, RADIUS, 0.25f},
     {XR_ADD_GROUP_CURVE, "Hair", "OBJECT_OT_curves_empty_hair_add"},
-    {XR_ADD_GROUP_CURVE, "Text", "OBJECT_OT_text_add", nullptr, RADIUS, 0.5f},
+    {XR_ADD_GROUP_CURVE, "Text", "OBJECT_OT_text_add", nullptr, "size", 0.5f},
 
     {XR_ADD_GROUP_SURFACE,
      "Sphere",

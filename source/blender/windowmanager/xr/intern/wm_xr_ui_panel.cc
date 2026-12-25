@@ -2241,7 +2241,7 @@ static bool wm_xr_ui_menu_item_exec(wmXrSessionState *state,
       mul_v3_m4v3(location, nav_mat, location_base);
     }
     wm_xr_tools_command_add(state, id, location_base ? location : nullptr);
-    return false;
+    return wm_xr_menu_command_keeps_menu(id);
   }
   if (id >= XR_UI_MENU_ITEM_OPERATOR) {
     const int command = XR_UI_COMMAND_OPERATOR_FIRST + (id - XR_UI_MENU_ITEM_OPERATOR);
