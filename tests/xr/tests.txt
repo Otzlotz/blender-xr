@@ -102,9 +102,9 @@ v_pan|170|test_editors.py|PART=pan GPU=vulkan|
 v_text|170|test_editors.py|PART=text GPU=vulkan|
 v_windows|170|test_interplay.py|PART=windows GPU=vulkan|
 v_layout|170|test_interplay.py|PART=layout GPU=vulkan|
-e_shape|250|test_reach.py|PART=shape|
-e_draw|170|test_reach.py|PART=draw|
-e_scrub|170|test_animation.py|PART=scrub|
-e_slide|250|test_animation.py|PART=slide|
-e_path|120|test_animation.py|PART=path|
-e_pose|170|test_editors.py|PART=pose|
+k_shape|250|test_reach.py|PART=shape|
+k_draw|170|test_reach.py|PART=draw|
+k_scrub|170|test_animation.py|PART=scrub|
+k_slide|250|test_animation.py|PART=slide|
+k_path|120|test_animation.py|PART=path|
+k_pose|170|test_editors.py|PART=pose|
