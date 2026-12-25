@@ -402,6 +402,18 @@ void data_xform_container_update_all(XFormObjectData_Container *xds,
   }
 }
 
+void data_xform_container_restore_all(XFormObjectData_Container *xds)
+{
+  for (const auto &item : xds->obdata_in_obmode_map.items()) {
+    XFormObjectData_Extra *xf = item.value.get();
+    if (!xf->xod) {
+      continue;
+    }
+    data_xform_restore(*xf->xod);
+    DEG_id_tag_update(item.key, (xf->ob->type == OB_ARMATURE) ? 0 : ID_RECALC_GEOMETRY);
+  }
+}
+
 XFormObjectData_Container *data_xform_container_create()
 {
   return MEM_new<XFormObjectData_Container>(__func__);

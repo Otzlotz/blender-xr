@@ -293,9 +293,10 @@ if "camera" in PART:
     expect("preview_shown", lambda st: ("camera" in st["panels"], list(st["panels"])))
 
     def persp(st):
-        w = win_of('VIEW_3D')
-        s = w.screen.areas[0].spaces[0]
-        return s.region_3d.view_perspective == 'CAMERA' and s.camera == scene_().camera, (s.region_3d.view_perspective, s.region_3d.view_camera_zoom)
+        # The tool window is open as well, for the gizmos of the selected camera.
+        views = [w.screen.areas[0].spaces[0] for w in bpy.context.window_manager.windows[1:]
+                 if w.screen.areas[0].type == 'VIEW_3D']
+        return any(s.region_3d.view_perspective == 'CAMERA' and s.camera == scene_().camera for s in views), [s.region_3d.view_perspective for s in views]
     expect("preview_through_camera", persp)
     cmd("MENU_ITEM_TOOL_WINDOW", 2.0)
     expect("tool_window_separate", lambda st: ("camera" in st["panels"] and "tool" in st["panels"], list(st["panels"])))
@@ -585,7 +586,8 @@ if "exit" in PART:
     cmd("COMMAND_ANIM_TIMELINE", 1.5)
     cmd("COMMAND_CAMERA_VIEW", 1.5)
     cmd("COMMAND_ANIM_PLAY", 1.0)
-    step(lambda: check("three_windows", len(bpy.context.window_manager.windows) == 3))
+    # Also the tool window, for the gizmos of the selected camera.
+    step(lambda: check("four_windows", len(bpy.context.window_manager.windows) == 4))
     step(in_window(lambda: bpy.ops.wm.xr_session_toggle()), 3.0)
     step(lambda: None, 3.0)
     step(lambda: check("windows_closed", len(bpy.context.window_manager.windows) == 1, len(bpy.context.window_manager.windows)))

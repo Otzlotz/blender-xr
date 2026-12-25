@@ -196,18 +196,21 @@ if(WITH_XR_OPENXR)
     xr/intern/wm_xr.cc
     xr/intern/wm_xr_action.cc
     xr/intern/wm_xr_actionmap.cc
+    xr/intern/wm_xr_affect.cc
     xr/intern/wm_xr_animation.cc
     xr/intern/wm_xr_brush.cc
     xr/intern/wm_xr_draw.cc
     xr/intern/wm_xr_direct.cc
     xr/intern/wm_xr_editors.cc
     xr/intern/wm_xr_gestures.cc
+    xr/intern/wm_xr_gizmos.cc
     xr/intern/wm_xr_hints.cc
     xr/intern/wm_xr_location_scouting.cc
     xr/intern/wm_xr_menu_commands.cc
     xr/intern/wm_xr_message.cc
     xr/intern/wm_xr_model.cc
     xr/intern/wm_xr_motion.cc
+    xr/intern/wm_xr_object_commands.cc
     xr/intern/wm_xr_operators.cc
     xr/intern/wm_xr_points.cc
     xr/intern/wm_xr_ray_cast.cc

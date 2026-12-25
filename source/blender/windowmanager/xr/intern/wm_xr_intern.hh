@@ -10,6 +10,8 @@
 
 #include <functional>
 #include <optional>
+#include <string>
+#include <utility>
 
 #include "CLG_log.h"
 
@@ -38,10 +40,13 @@ struct ARegion;
 struct Brush;
 struct Camera;
 struct GPUOffScreen;
+struct Main;
 struct Mesh;
 struct Object;
+struct ObjectTfmProtectedChannels;
 struct Paint;
 struct ReportList;
+struct wmGizmoMap;
 struct wmWindow;
 struct wmWindowManager;
 struct wmXrActionSet;
@@ -53,6 +58,11 @@ struct wmXrMotion;
 namespace gpu {
 class Texture;
 }
+
+namespace ed::object {
+struct XFormObjectData_Container;
+struct XFormObjectSkipChild_Container;
+}  // namespace ed::object
 
 struct wmXrViewfinderState {
   /** Internal Runtime values. */
@@ -316,6 +326,21 @@ struct wmXrMenuState {
   int xray;
   int object_extras;
   int floor;
+  /** #ToolSettings::transform_pivot_point. */
+  int pivot;
+  /** "Affect Only" of the tool settings, only in object mode. */
+  int affect_origins;
+  int affect_locations;
+  int affect_parents;
+  /** The active object, see #wm_xr_object_menu_state_update(). Rigid body: 1 active, 2 passive. */
+  int is_armature;
+  int rigid_body;
+  int rigid_body_animated;
+  int use_cloth;
+  int use_collision;
+  int use_soft_body;
+  int physics_baked;
+  int physics_outdated;
 };
 
 /** State of all VR UI panels. */
@@ -549,6 +574,38 @@ enum eXrUiCommand {
   XR_UI_COMMAND_MOTION_PATH_UPDATE,
   XR_UI_COMMAND_MOTION_PATH_CLEAR,
 
+  /* Pivot, "Affect Only", 3D cursor, parenting and physics (5500 to 5999), see
+   * `wm_xr_object_commands.cc`. */
+  XR_UI_COMMAND_AFFECT_ORIGINS = 5500,
+  XR_UI_COMMAND_AFFECT_LOCATIONS,
+  XR_UI_COMMAND_AFFECT_PARENTS,
+  XR_UI_COMMAND_PIVOT_BOUNDS,
+  XR_UI_COMMAND_PIVOT_CURSOR,
+  XR_UI_COMMAND_PIVOT_INDIVIDUAL,
+  XR_UI_COMMAND_PIVOT_MEDIAN,
+  XR_UI_COMMAND_PIVOT_ACTIVE,
+  /** Show or hide the 3D cursor in VR. */
+  XR_UI_COMMAND_CURSOR_SHOW,
+  XR_UI_COMMAND_CURSOR_TO_HAND,
+  XR_UI_COMMAND_CURSOR_TO_SELECTION,
+  XR_UI_COMMAND_SELECTION_TO_CURSOR,
+  /** The active object becomes the parent of the other selected ones. */
+  XR_UI_COMMAND_PARENT_SET,
+  XR_UI_COMMAND_PARENT_SET_WEIGHTS,
+  XR_UI_COMMAND_PARENT_CLEAR,
+  /** Add, change or remove (if it is on already). */
+  XR_UI_COMMAND_RIGID_BODY_ACTIVE,
+  XR_UI_COMMAND_RIGID_BODY_PASSIVE,
+  XR_UI_COMMAND_RIGID_BODY_ANIMATED,
+  XR_UI_COMMAND_PHYSICS_CLOTH,
+  XR_UI_COMMAND_PHYSICS_COLLISION,
+  XR_UI_COMMAND_PHYSICS_SOFT_BODY,
+  /** The selected vertices hold the cloth. */
+  XR_UI_COMMAND_PHYSICS_PIN,
+  XR_UI_COMMAND_PHYSICS_BAKE,
+  XR_UI_COMMAND_PHYSICS_BAKE_DELETE,
+  /** The objects stay where the simulation moved them. */
+  XR_UI_COMMAND_PHYSICS_APPLY,
   /**
    * Change the snap settings of the scene: the snap element (#eSnapMode) is added to this,
    * #SCE_SNAP_TO_NONE turns snapping off.
@@ -612,6 +669,8 @@ enum eXrHoverType {
   XR_HOVER_BONE,
   /** A point (or bone) of an object that is not a mesh in edit mode, see `wm_xr_points.hh`. */
   XR_HOVER_POINT,
+  /** The 3D cursor, if it is shown in VR (#wmXrToolsState::show_cursor). */
+  XR_HOVER_CURSOR,
 };
 
 /** Handles at the selection: for each axis an arrow (move), a ring (rotate) and a cube (scale). */
@@ -635,6 +694,8 @@ struct wmXrHover {
   int handle;
   /** Hit location (world space). */
   float location[3];
+  /** Handle found with the ray: distance of the ray from it (world space). */
+  float ray_miss;
   /** Outline for drawing (world space): a loop for faces and objects, a segment for edges. */
   float points[XR_HOVER_POINTS_MAX][3];
   int points_len;
@@ -727,6 +788,11 @@ struct wmXrToolsState {
   bool proportional_visible;
   float proportional_center[3];
   float proportional_size;
+  /**
+   * Show the 3D cursor in VR, it can be grabbed then. Also set by the commands that use it. It is
+   * always shown while it is the pivot, see #wm_xr_direct_cursor_is_shown().
+   */
+  bool show_cursor;
   /** B/Y was pressed while a grab or hand tool runs: it goes back to the start state. */
   bool gesture_cancel;
   /**
@@ -735,6 +801,8 @@ struct wmXrToolsState {
    */
   char grab_continue_path[64];
   bool grab_continue_cancelled;
+  /** It holds the 3D cursor. */
+  bool grab_continue_cursor;
   /** The active object is an armature (offers pose mode in the mode menu). */
   bool active_is_armature;
   /** Object mode of the context (#eContextObjectMode) at the last update, for the tool menu. */
@@ -817,6 +885,26 @@ struct wmXrBrushState {
   /** Where the hand holds the running stroke (world space). */
   bool has_point;
   float point[3];
+};
+
+/** Blender's gizmos of the active object, used with the empty hand (see `wm_xr_gizmos.cc`). */
+struct wmXrGizmosState {
+  /** The active object has gizmos: the view of the tool window follows a hand to find them. */
+  bool is_active;
+  /** Controller that the view follows. */
+  char path[64];
+  /** Updates since the view follows #path, without a break. */
+  int updates;
+  /** The ray of #path points at a gizmo, the trigger is for this gizmo. */
+  bool is_hovered;
+  /** The gizmo, only compared (for the vibration), never dereferenced. */
+  const void *hover_target;
+  /** Distance along the ray to the gizmo (world space). */
+  float distance;
+  /** The trigger was pressed on a gizmo and is still held, or the drag is just ending. */
+  bool is_dragging;
+  /** What the gizmo changes and the current value, empty if there is nothing to show. */
+  char text[128];
 };
 
 struct wmXrToolWindowState {
@@ -917,6 +1005,7 @@ struct wmXrToolWindowState {
   int brush_size_orig;
 
   wmXrBrushState brush;
+  wmXrGizmosState gizmos;
 
   /** The view moved since the window was last redrawn. */
   bool redraw_pending;
@@ -1412,6 +1501,8 @@ const char *wm_xr_direct_hand_tool_label(int tool);
  * Whether the hand selects and drags instead of using a tool. On bones the modeling tools work
  * like the hand.
  */
+/** Whether the 3D cursor is shown in VR and can be grabbed. */
+bool wm_xr_direct_cursor_is_shown(const wmXrToolsState &tools);
 bool wm_xr_direct_hand_is_empty(const wmXrSessionState *state, const char *subaction_path);
 /**
  * Select what the controller points at or touches, before grabbing it. A selected element keeps
@@ -1434,6 +1525,76 @@ bool wm_xr_direct_tap_select(bContext *C,
                              bool toggle);
 void wm_xr_direct_operatortypes_register();
 
+/* `wm_xr_object_commands.cc` */
+
+/** Add what the menus show of the active object. */
+void wm_xr_object_menu_state_update(const bContext *C, wmXrMenuState &menu);
+/**
+ * \param location: World space location of the menu, for "To Hand".
+ * \return True if \a command was one of these commands.
+ */
+bool wm_xr_object_command_exec(
+    bContext *C, wmOperator *op, wmXrSessionState *state, int command, const float location[3]);
+bool wm_xr_object_command_keeps_menu(int command);
+
+/* `wm_xr_affect.cc` */
+
+/**
+ * "Affect Only" of the tool settings for objects that are moved: "Origins" (the geometry stays in
+ * place) and "Parents" (the children stay in place). "Locations" only concerns the new matrices.
+ */
+class XrAffectOnly {
+  ed::object::XFormObjectData_Container *origins_ = nullptr;
+  ed::object::XFormObjectSkipChild_Container *skip_children_ = nullptr;
+  /** To go back exactly. */
+  Vector<std::pair<Object *, float4x4>> parent_inverses_;
+
+ public:
+  XrAffectOnly() = default;
+  XrAffectOnly(const XrAffectOnly &) = delete;
+  XrAffectOnly &operator=(const XrAffectOnly &) = delete;
+  ~XrAffectOnly();
+
+  /** Whether the origin of \a ob can move on its own. */
+  static bool can_move_origin(const Main *bmain, const Object *ob);
+
+  /** Before \a objects are moved. Does nothing if the settings are off. */
+  void begin(bContext *C, Span<Object *> objects);
+  /** After the objects got new transforms. */
+  void update(bContext *C);
+  /** After the objects got their transforms from before #begin back. */
+  void restore();
+  bool is_used() const
+  {
+    return origins_ || skip_children_;
+  }
+  bool moves_origins() const
+  {
+    return origins_ != nullptr;
+  }
+};
+
+/** What of "Affect Only" is on, e.g. "Affect Only: Origins", empty if nothing. */
+std::string wm_xr_affect_only_text(const wmXrMenuState &menu);
+
+/** While selected objects are grabbed: rigid bodies follow the hand during the simulation. */
+void wm_xr_physics_grab_begin(const Scene *scene, Span<Object *> objects);
+/** The simulation moves the rigid bodies again, from where they are. */
+void wm_xr_physics_grab_end();
+/**
+ * A grab during the simulation was cancelled: the rigid body goes back to \a object_to_world, the
+ * object gets its start transform \a channels back. Does nothing for other objects.
+ */
+void wm_xr_physics_grab_cancel(const Scene *scene,
+                               Object *ob,
+                               const float4x4 &object_to_world,
+                               ObjectTfmProtectedChannels channels);
+/**
+ * The physics that depend on \a ob are simulated again.
+ * \return True if there is a bake, which stays as it is and does not fit anymore.
+ */
+bool wm_xr_physics_caches_reset(Scene *scene, Object *ob);
+
 /* `wm_xr_snap.cc` */
 
 /** Objects to snap to, collected once at the start of a grab. */
@@ -1444,10 +1605,13 @@ bool wm_xr_snap_mode_is_geometry(eSnapMode mode);
  * Collect the visible objects to snap to, following the target options of the snap settings. Left
  * out: \a exclude (moved objects, their children and instances move along) and the elements with
  * selected vertices of the meshes in edit mode (they move).
+ * \param frozen: Objects whose origin moves while the geometry stays: they are targets as they are
+ * now. Their children are left out.
  */
 wmXrSnapTargets *wm_xr_snap_targets_create(bContext *C,
                                            wmXrSessionState *state,
-                                           Span<const Object *> exclude);
+                                           Span<const Object *> exclude,
+                                           Span<const Object *> frozen = {});
 void wm_xr_snap_targets_free(wmXrSnapTargets *targets);
 /**
  * The pair of a moved point (\a sources, world space) and a point on the elements in \a mode that
@@ -1484,6 +1648,8 @@ void wm_xr_tools_snap_settings_change(eSnapMode mode,
                                       bool extend,
                                       bool &r_snap,
                                       eSnapMode &r_snap_mode);
+/** Call \a fn with the 3D viewport of the VR Tool View as context (if it is open). */
+void wm_xr_tools_tool_window_call(bContext *C, FunctionRef<void()> fn);
 /** Queue a command of a VR-only button, \a location is in world space (may be null). */
 void wm_xr_tools_command_add(wmXrSessionState *state, int command, const float location[3]);
 /** Add an event to \a win that runs the queued commands (with a context), if needed. */
@@ -1790,6 +1956,32 @@ bool wm_xr_motion_command_keeps_menu(int command);
 
 /** The line drawn so far (world space). */
 Span<float3> wm_xr_motion_stroke(const wmXrSessionState *state, int hand);
+
+/* `wm_xr_gizmos.cc` */
+
+/** Whether the empty hand can use gizmos of the active object now. */
+bool wm_xr_gizmos_poll(const bContext *C, const wmXrSessionState *state);
+/** The empty hand that points closest to a gizmo, null if no hand can use them. */
+wmXrController *wm_xr_gizmos_controller_find(wmXrSessionState *state, const wmGizmoMap *gzmap);
+/**
+ * Update whether the hand points at the gizmo that is highlighted in the tool window. If so, it
+ * doesn't point at anything else (#wmXrController.hover).
+ */
+void wm_xr_gizmos_hover_update(bContext *C,
+                               wmXrSessionState *state,
+                               const ARegion *region,
+                               wmGizmoMap *gzmap);
+/** While a gizmo is dragged. */
+void wm_xr_gizmos_drag_update(bContext *C, wmXrSessionState *state, wmGizmoMap *gzmap);
+/** Gizmos appear some updates after the view follows the hand, until then the highlight has to be
+ * updated even if the hand doesn't move. */
+bool wm_xr_gizmos_needs_cursor_move(const wmXrSessionState *state);
+/** The trigger of \a controller is for a gizmo, not for the hand tools. */
+bool wm_xr_gizmos_blocks_hand(const wmXrSessionState *state, const wmXrController *controller);
+/** Whether a press of the trigger drags a gizmo. */
+bool wm_xr_gizmos_press_test(const wmXrSessionState *state,
+                             const wmXrController &controller,
+                             wmGizmoMap *gzmap);
 
 /* `wm_xr_tool_window.cc` */
 

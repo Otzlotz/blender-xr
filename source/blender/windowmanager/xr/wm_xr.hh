@@ -74,6 +74,16 @@ wmWindow *wm_xr_ui_panel_eyedropper_window_find(const wmWindow *win,
                                                 const int event_xy[2],
                                                 int r_event_xy[2]);
 
+/* `wm_xr_gizmos.cc` */
+
+/**
+ * Largest distance (pixels) at which gizmos of \a win are found while a hand in VR looks for them,
+ * 0 if this is not the case.
+ */
+int wm_xr_gizmos_select_radius(const wmWindowManager *wm, const wmWindow *win);
+
+/* `wm_xr_ui_panel.cc` */
+
 /** Close all windows that were opened for the session (tool view, editors, ...) when it ends. */
 void wm_xr_session_windows_close(bContext *C, wmWindowManager *wm);
 

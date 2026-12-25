@@ -68,6 +68,9 @@ static void debug_controller_apply(wmXrController &controller)
     copy_m4_m4(controller.aim_mat, debug_pose[hand]);
     /* Panels are hit in base space, the tests don't navigate. */
     copy_m4_m4(controller.aim_mat_base, debug_pose[hand]);
+    /* For the operators that are given the pose of the action. */
+    mat4_to_loc_quat(
+        controller.aim_pose.position, controller.aim_pose.orientation_quat, debug_pose[hand]);
     controller.aim_active = true;
     controller.trigger_value = debug_trigger[hand];
     if (debug_pose_grip) {
@@ -451,7 +454,9 @@ static wmOperatorStatus debug_input_exec(bContext *C, wmOperator *op)
           "\"panel_loc\":[%f,%f,%f],\"panel_z\":[%f,%f,%f],\"press\":\"%s\","
           "\"left_gesture\":\"%s\",\"viewer_scale\":%f,\"mod_once\":%d,\"mod_locked\":%d,"
           "\"prop\":%d,\"prop_size\":%f,\"panels\":%d,\"wrist\":%d,"
-          "\"hand_tool\":%d,\"motion\":\"%s\"}",
+          "\"hand_tool\":%d,\"motion\":\"%s\","
+          "\"gizmo\":%d,\"gizmo_hover\":%d,\"gizmo_drag\":%d,\"gizmo_text\":\"%s\",\"cursor\":%d,"
+          "\"center\":[%f,%f,%f]}",
           state->tools.use_blender_tool,
           state->tools.hand_tools_supported,
           wm_xr_tools_trigger_uses_blender(state),
@@ -491,7 +496,13 @@ static wmOperatorStatus debug_input_exec(bContext *C, wmOperator *op)
           panels,
           state->ui_panel.wrist.buttons_len,
           state->tools.hand_tool[1],
-          motion_label ? motion_label : "");
+          motion_label ? motion_label : "",
+          tw.gizmos.is_active,
+          tw.gizmos.is_hovered,
+          tw.gizmos.is_dragging,
+          tw.gizmos.text,
+          state->tools.show_cursor,
+          UNPACK3(state->tools.handles.center));
   fclose(file);
   if (FILE *f = debug_open("xr_anim.json")) {
     const wmXrAnimationState &an = state->animation;

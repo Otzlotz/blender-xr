@@ -226,12 +226,15 @@ static const wmXrUiPanel *wm_xr_message_panel_find(const wmXrSessionState *state
 
 static const wmXrController *wm_xr_message_hand_find(const wmXrSessionState *state)
 {
+  /* The value of a gizmo is shown where it is changed. */
+  const wmXrGizmosState &gizmos = state->tool_window.gizmos;
+  const char *path = gizmos.text[0] ? gizmos.path : state->ui_panel.message_path;
   const wmXrController *result = nullptr;
   for (const wmXrController &controller : state->controllers) {
     if (!controller.aim_active) {
       continue;
     }
-    if (STREQ(controller.subaction_path, state->ui_panel.message_path)) {
+    if (STREQ(controller.subaction_path, path)) {
       return &controller;
     }
     if (!result || STREQ(controller.subaction_path, "/user/hand/right")) {
@@ -294,6 +297,9 @@ void wm_xr_message_update(const wmWindowManager *wm, wmXrSessionState *state)
           lines, wm_xr_message_status_text(WM_window_get_active_workspace(panel->win)));
     }
   }
+  else if (tw.gizmos.text[0]) {
+    wm_xr_message_lines_add(lines, tw.gizmos.text);
+  }
   else if (tw.is_busy) {
     /* The window can be closed since the last update of the tool window. */
     if (const wmWindow *win = wm_xr_tool_window_get(wm, state)) {
@@ -301,6 +307,14 @@ void wm_xr_message_update(const wmWindowManager *wm, wmXrSessionState *state)
       wm_xr_message_lines_add(lines,
                               wm_xr_message_status_text(WM_window_get_active_workspace(win)));
     }
+  }
+
+  if (lines.is_empty() && !panel && state->tools.hand_tools_supported &&
+      state->tools.ctx_mode == CTX_MODE_OBJECT)
+  {
+    /* Grabbing objects does something else than usual, that has to be seen all the time. */
+    wm_xr_message_lines_add(
+        lines, wm_xr_affect_only_text(state->tools.menu), XR_UI_BUTTON_WARNING);
   }
 
   wmXrUiSurface &surface = ui.message;

@@ -150,8 +150,10 @@ struct XrSnapObject {
   /** Original object, its evaluated mesh is looked up on every use (it may change). */
   const Object *ob = nullptr;
 
-  /** Only for the mesh in edit mode. */
+  /** Only for the mesh in edit mode, and objects that are targets as they were at the start. */
   std::shared_ptr<XrSnapEditMesh> edit;
+  /** Matrix at the start, if the object moves away from its geometry. */
+  std::optional<float4x4> object_to_world;
 
   std::shared_ptr<XrSnapCenters> edge_centers;
   std::shared_ptr<XrSnapCenters> face_centers;
@@ -277,9 +279,39 @@ static void wm_xr_snap_edit_mesh_init(bContext *C,
   }
 }
 
+/** Copy the evaluated mesh of an object whose origin moves, all of it is a target. */
+static bool wm_xr_snap_frozen_mesh_init(bContext *C,
+                                        wmXrSessionState *state,
+                                        XrSnapObject &target,
+                                        const Object &ob_eval)
+{
+  const Mesh *mesh = BKE_object_get_evaluated_mesh(&ob_eval);
+  if (!mesh || mesh->verts_num == 0) {
+    return false;
+  }
+  std::shared_ptr<XrSnapEditMesh> edit = std::make_shared<XrSnapEditMesh>();
+  target.edit = edit;
+  target.object_to_world = ob_eval.object_to_world();
+  edit->mesh = BKE_mesh_copy_for_eval(*mesh);
+  edit->verts_allowed.reinitialize(mesh->verts_num);
+  edit->edges_allowed.reinitialize(mesh->edges_num);
+  edit->faces_allowed.reinitialize(mesh->faces_num);
+  edit->verts_allowed.fill(true);
+  edit->edges_allowed.fill(true);
+  edit->faces_allowed.fill(true);
+  if (std::max(mesh->verts_num, mesh->edges_num) < snap_background_elems_min) {
+    edit->trees_build();
+  }
+  else {
+    wm_xr_scene_background_run(C, state, [edit]() { edit->trees_build(); });
+  }
+  return true;
+}
+
 wmXrSnapTargets *wm_xr_snap_targets_create(bContext *C,
                                            wmXrSessionState *state,
-                                           Span<const Object *> exclude)
+                                           Span<const Object *> exclude,
+                                           Span<const Object *> frozen)
 {
   Main *bmain = CTX_data_main(C);
   Scene *scene = CTX_data_scene(C);
@@ -295,6 +327,15 @@ wmXrSnapTargets *wm_xr_snap_targets_create(bContext *C,
   Set<const Object *> exclude_set;
   for (const Object *ob : exclude) {
     exclude_set.add(ob);
+  }
+  for (const Object *ob : frozen) {
+    exclude_set.add(ob);
+    const Object *ob_eval = DEG_get_evaluated(depsgraph, ob);
+    std::unique_ptr<XrSnapObject> target = std::make_unique<XrSnapObject>();
+    target->ob = ob;
+    if (ob_eval && wm_xr_snap_frozen_mesh_init(C, state, *target, *ob_eval)) {
+      targets->objects.append(std::move(target));
+    }
   }
   targets->exclude = exclude_set;
   for (const Object *ob : edit_objects) {
@@ -599,11 +640,13 @@ static void wm_xr_snap_object_find(bContext *C,
       return;
     }
   }
-  const float4x4 &obmat = ob->object_to_world();
+  const float4x4 obmat = target.object_to_world.value_or(ob->object_to_world());
 
   const bool has_geometry = mesh && mesh->verts_num > 0;
   /* Empties, lights, cameras, ... have only their origin. */
-  if ((mode & SCE_SNAP_TO_ORIGIN) || (!has_geometry && (mode & SCE_SNAP_TO_VERTEX))) {
+  if (((mode & SCE_SNAP_TO_ORIGIN) && !target.object_to_world) ||
+      (!has_geometry && (mode & SCE_SNAP_TO_VERTEX)))
+  {
     for (const int i : sources.index_range()) {
       best.test(i, sources[i], obmat.location());
     }
