@@ -882,6 +882,32 @@ bNodeSocket *node_find_indicated_socket(SpaceNode &snode,
   return best_socket;
 }
 
+bool socket_region_location_near(SpaceNode &snode,
+                                 ARegion &region,
+                                 const int region_xy[2],
+                                 int r_region_xy[2])
+{
+  if (!snode.edittree) {
+    return false;
+  }
+  float2 cursor;
+  ui::view2d_region_to_view(&region.v2d, region_xy[0], region_xy[1], &cursor.x, &cursor.y);
+  const bNodeSocket *socket = node_find_indicated_socket(
+      snode, region, cursor, SOCK_IN | SOCK_OUT);
+  if (!socket) {
+    return false;
+  }
+  float2 location = socket->runtime->location;
+  if ((socket->flag & SOCK_MULTI_INPUT) && !(socket->owner_node().flag & NODE_COLLAPSED)) {
+    /* Multi-input sockets are long, only move the cursor sideways. */
+    const float half_height = node_socket_calculate_height(*socket) * 0.5f;
+    location.y = std::clamp(cursor.y, location.y - half_height, location.y + half_height);
+  }
+  ui::view2d_view_to_region(
+      &region.v2d, location.x, location.y, &r_region_xy[0], &r_region_xy[1]);
+  return true;
+}
+
 /** \} */
 
 /* -------------------------------------------------------------------- */

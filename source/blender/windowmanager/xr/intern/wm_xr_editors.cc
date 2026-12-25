@@ -156,7 +156,7 @@ bool wm_xr_editor_window_is_used(const wmWindowManager *wm, const wmWindow *win)
     return false;
   }
   const wmXrSessionState &state = wm->xr.runtime->session_state;
-  return wm_xr_editor_from_window(state.ui_panel, win) != -1 ||
+  return wm_xr_editor_from_window(state.ui_panel, win) != -1 || wm_xr_ui_bar_window_is_bar(win) ||
          wm_xr_animation_window_identifier(&state, win) != nullptr;
 }
 
@@ -245,7 +245,7 @@ wmWindow *wm_xr_editor_show(bContext *C, wmXrSessionState *state, const int inde
     ui.editors[index] = nullptr;
     wm_xr_editor_window_close(C, wm, win);
     WM_global_reportf(
-        RPT_ERROR, "At most %d windows can be shown in VR, close one first", XR_UI_PANELS_MAX);
+        RPT_ERROR, "At most %d windows can be shown in VR, close one first", XR_UI_WINDOWS_MAX);
     return nullptr;
   }
   ui.panels_hidden = false;

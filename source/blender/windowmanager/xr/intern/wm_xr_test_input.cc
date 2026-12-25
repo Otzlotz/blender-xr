@@ -618,6 +618,14 @@ static wmOperatorStatus debug_brush_exec(bContext *C, wmOperator *op)
     wm_xr_ui_panel_action_handle(
         wm, state, &action, path, button > 0 ? KM_PRESS : KM_RELEASE, false);
   }
+  const int grab = RNA_int_get(op->ptr, "grab");
+  if (grab != 0) {
+    wmXrAction action{};
+    action.type = XR_BOOLEAN_INPUT;
+    action.ot = WM_operatortype_find("WM_OT_xr_ui_grab", false);
+    wm_xr_ui_panel_action_handle(
+        wm, state, &action, path, grab > 0 ? KM_PRESS : KM_RELEASE, false);
+  }
   const wmXrToolWindowState &tw = state->tool_window;
   printf(
       "BRUSH_STATE active=%d name='%s' hit=%d depth=%.4f radius=%.5f strength=%.3f press='%s' "
@@ -650,6 +658,7 @@ static void WM_OT_xr_debug_brush(wmOperatorType *ot)
   srna.add_float_array("dir", 3).range(-1e6f, 1e6f);
   srna.add_float("trigger").range(0.0f, 1.0f);
   srna.add_int("button").default_value(0).range(-2, 2);
+  srna.add_int("grab").default_value(0).range(-1, 1);
 }
 
 static wmOperatorStatus debug_panels_exec(bContext *C, wmOperator * /*op*/)
@@ -701,7 +710,7 @@ static wmOperatorStatus debug_panels_exec(bContext *C, wmOperator * /*op*/)
         "%s{\"index\":%d,\"winid\":%d,\"editor\":%d,\"tool\":%d,\"popup\":%d,\"size\":[%f,%f],"
         "\"win_size\":[%d,%d],\"cursor\":[%d,%d],\"press\":\"%s\",\"press_type\":%d,\"scale\":%f,"
         "\"ui_scale\":%f,\"tb_px\":%f,\"tb_size\":[%d,%d],\"popup_rect\":[%d,%d,%d,%d],"
-        "\"margin\":%d,\"mat\":",
+        "\"margin\":%d,\"bar\":\"%s\",\"anchor\":%d,\"tb_visible\":%d,\"grab\":\"%s\",\"mat\":",
         first ? "" : ",",
         i,
         p.win->winid,
@@ -721,7 +730,11 @@ static wmOperatorStatus debug_panels_exec(bContext *C, wmOperator * /*op*/)
         p.popup_rect.xmax,
         p.popup_rect.ymin,
         p.popup_rect.ymax,
-        p.win->runtime->xr_popup_margin);
+        p.win->runtime->xr_popup_margin,
+        p.win->runtime->xr_panel_idname.c_str(),
+        p.anchor,
+        p.toolbar.is_visible,
+        p.grab_path);
     first = false;
     mat(p.mat_base);
     fprintf(f, ",\"tb_mat\":");
@@ -773,9 +786,18 @@ static wmOperatorStatus debug_panels_exec(bContext *C, wmOperator * /*op*/)
   fprintf(f, ",");
   surface("hints_right", ui.hints[1]);
   const wmXrToolWindowState &tw = state.tool_window;
+  bool touch[2] = {false, false};
+  for (const wmXrController &controller : state.controllers) {
+    touch[STREQ(controller.subaction_path, "/user/hand/right")] = controller.ui_touch.is_touching;
+  }
   fprintf(f,
-          ",\"box\":%d,\"box_dim\":[%f,%f,%f],\"box_loc\":[%f,%f,%f],\"eyedropper\":%d,"
+          ",\"touch\":[%d,%d],\"pinch\":%d,\"haptic\":%d,\"box\":%d,\"box_dim\":[%f,%f,%f],\"box_"
+          "loc\":[%f,%f,%f],\"eyedropper\":%d,"
           "\"eyedropper_target\":%d,\"text_edit\":%d}",
+          touch[0],
+          touch[1],
+          ui.pinch.is_active,
+          haptic_count[0],
           tw.drag_has_box,
           UNPACK3(tw.drag_box_dimensions),
           UNPACK3(tw.drag_box_mat[3]),

@@ -23,6 +23,8 @@ The brush tests need the bundled assets (Git LFS, `assets/`).
 - `JOBS`: tests at the same time, 3 by default. Drawing on the CPU is slow, with too many of them
   the tests run into their time limits.
 - `GPU=vulkan`: Vulkan needs `sysctl -w vm.max_map_count=1000000` with the CPU driver.
+- `test_touch.py` with `PART=rate TIME=200` measures frames per second with and without the floating
+  bars. `SHOT=1` saves pictures of the windows, but can make a run hang.
 - `test_robust.py` with `PART=fuzz SEED=n` does random things, the same ones for the same seed.
 
 `smoke_test.py` needs none of this. It checks that a build starts and that its VR add-on can be used

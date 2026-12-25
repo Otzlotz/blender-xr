@@ -27,6 +27,7 @@
 #include "BKE_lib_remap.hh"
 #include "BKE_modifier.hh"
 #include "BKE_screen.hh"
+#include "BKE_wm_runtime.hh"
 #include "BKE_shader_fx.hh"
 
 #include "BLT_translation.hh"
@@ -739,6 +740,18 @@ static void buttons_area_listener(const wmSpaceTypeListenerParams *params)
   ScrArea *area = params->area;
   const wmNotifier *wmn = params->notifier;
   SpaceProperties *sbuts = area->spacedata.first_as<SpaceProperties>();
+
+  if (params->window && !params->window->runtime->xr_panel_idname.empty() &&
+      ELEM(wmn->category, NC_SCENE, NC_OBJECT, NC_GEOM, NC_BRUSH, NC_WORKSPACE, NC_LAMP, NC_SPACE))
+  {
+    /* The ready-made bars in VR show different kinds of data in one tab. While something moves
+     * only the one with the dimensions changes. */
+    if (!(wmn->category == NC_OBJECT && wmn->data == ND_TRANSFORM) ||
+        params->window->runtime->xr_panel_idname == "VR_PT_bar_object")
+    {
+      ED_area_tag_redraw(area);
+    }
+  }
 
   /* context changes */
   switch (wmn->category) {

@@ -3414,6 +3414,9 @@ static void wm_xr_tools_command_exec(bContext *C,
     return;
   }
   wmXrSessionState *xr_state = wm_xr_tools_state_get(C);
+  if (xr_state && wm_xr_ui_bars_command_exec(C, op, xr_state, command)) {
+    return;
+  }
   if (xr_state && wm_xr_menu_command_exec(C, op, xr_state, command)) {
     return;
   }

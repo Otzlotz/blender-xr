@@ -119,7 +119,11 @@ struct wmXrViewfinderState {
 /** Maximum number of buttons of a #wmXrUiSurface. */
 #define XR_UI_SURFACE_BUTTONS_MAX 80
 /** Maximum number of windows shown in VR at the same time. */
-#define XR_UI_PANELS_MAX 8
+#define XR_UI_WINDOWS_MAX 8
+/** Floating bars (see `wm_xr_ui_bars.cc`) at the same time. They don't count as windows. */
+#define XR_UI_BARS_MAX 8
+/** The windows come first, then the bars. */
+#define XR_UI_PANELS_MAX (XR_UI_WINDOWS_MAX + XR_UI_BARS_MAX)
 /** Maximum number of editors in the "Windows" menu, see `wm_xr_editors.cc`. */
 #define XR_UI_EDITORS_MAX 24
 
@@ -248,6 +252,8 @@ struct wmXrUiPanel {
   bool press_is_pending;
   /** Virtual modifier keys at the time of the press, used until the release. */
   int press_modifier;
+  /** When B/Y was pressed during the drag, a tap cancels it. */
+  double press_shift_time;
   /** Time (seconds) of the last trigger press, to keep double clicks at the same location. */
   double press_time;
   /** Cursor position of the press, the cursor stays there until the ray moved far enough. */
@@ -270,6 +276,39 @@ struct wmXrUiPanel {
 
   /** Buttons below the panel (virtual modifier keys, keyboard, pin, close, ...). */
   wmXrUiSurface toolbar;
+
+  /** A floating bar, see `wm_xr_ui_bars.cc`. */
+  bool is_bar;
+  /** Window height (pixels) for which it was placed, its upper edge stays when that changes. */
+  int bar_height;
+  double bar_resize_time;
+  /** Last time it was pointed at, its buttons are only visible then. */
+  double bar_used_time;
+  /** Letting go of it now attaches it to the other hand. */
+  bool bar_attach_ready;
+  /** The button to pin the data-block was pressed. */
+  bool bar_pin_request;
+};
+
+/** A panel that is pulled out of a Properties editor, see `wm_xr_ui_bars.cc`. */
+struct wmXrUiDetach {
+  /** Controller that holds the header, empty if none. */
+  char path[64];
+  /** It was pulled far enough, open a bar for it. */
+  bool is_open_pending;
+  char panel_idname[64];
+  /** Name of the modifier, constraint, ... */
+  char item[128];
+  /** #SpaceProperties::mainb. */
+  int tab;
+  /** Only compared until it was looked up in the main database. */
+  ID *pin_id;
+  float scale;
+  float ui_scale;
+  /** Transform (base space) of the new bar, relative to the controller, and where it began. */
+  float mat[4][4];
+  float offset[4][4];
+  float start[3];
 };
 
 /** Lists of operators in the radial menu, see `wm_xr_menu_commands.cc`. */
@@ -344,6 +383,31 @@ struct wmXrMenuState {
 };
 
 /** State of all VR UI panels. */
+/** How the tip of a controller touches a window, see `wm_xr_ui_touch.cc`. */
+struct wmXrUiTouch {
+  /** Panel the tip is close to, only valid if #fac is not zero. */
+  int panel_index;
+  /** How much the cursor follows the tip (1) instead of the ray (0). */
+  float fac;
+  /** The tip reached the window. */
+  bool is_touching;
+};
+
+/** Zooming a view inside a window with both hands on it, see `wm_xr_ui_touch.cc`. */
+struct wmXrUiPinch {
+  bool is_active;
+  int panel;
+  /** Controllers, the first one is the #wmXrUiPanel::press_path of the panel. */
+  char path[2][64];
+  /** Location of the hands in the view (#View2D space) at the start. */
+  float start_view[2][2];
+  /** From the first to the second hand at the start (window pixels). */
+  float start_delta[2];
+  rctf start_cur;
+  /** #SpaceImage::zoom. */
+  float start_zoom;
+};
+
 struct wmXrUiPanelState {
   wmXrUiPanel panels[XR_UI_PANELS_MAX];
 
@@ -403,6 +467,13 @@ struct wmXrUiPanelState {
   bool eyedropper_is_pressed;
   /** The view of the VR Tool View follows the controller for the eyedropper. */
   bool eyedropper_in_scene;
+
+  /** Windows of the floating bars, null if unused. They are closed once they are not shown. */
+  wmWindow *bar_windows[XR_UI_BARS_MAX];
+  wmXrUiDetach detach;
+
+  /** Zooming with both hands. */
+  wmXrUiPinch pinch;
 
   /** Reports, hints and values of running operators, see `wm_xr_message.cc`. */
   wmXrUiSurface message;
@@ -606,6 +677,11 @@ enum eXrUiCommand {
   XR_UI_COMMAND_PHYSICS_BAKE_DELETE,
   /** The objects stay where the simulation moved them. */
   XR_UI_COMMAND_PHYSICS_APPLY,
+
+  /** Floating bars: open, close and pin what #wm_xr_ui_bars_update() asked for. */
+  XR_UI_COMMAND_BARS_UPDATE = 6500,
+  /** Show or hide a ready-made bar: its #wm_xr_ui_bar_count() index is added to this. */
+  XR_UI_COMMAND_BAR_FIRST = 6501,
   /**
    * Change the snap settings of the scene: the snap element (#eSnapMode) is added to this,
    * #SCE_SNAP_TO_NONE turns snapping off.
@@ -1255,6 +1331,15 @@ struct wmXrController {
   /** Hit location in world space. */
   float ui_panel_hit_loc[3];
 
+  /** Touching a window with the tip. */
+  wmXrUiTouch ui_touch;
+  /** The vibration for the touch was given. */
+  bool ui_touch_felt;
+  /** Center of the touched button (window pixels), to notice changes. */
+  bool ui_touch_has_button;
+  int ui_touch_button[2];
+  double ui_touch_haptic_time;
+
   /**
    * Modal XR action that is running for this controller (e.g. navigation grab). While a gesture
    * runs, no other action of this controller starts, see #wm_xr_session_events_dispatch().
@@ -1474,6 +1559,8 @@ void wm_xr_direct_update(bContext *C, wmXrSessionState *state);
 float wm_xr_direct_scale(const wmWindowManager *wm, const wmXrSessionState *state);
 void wm_xr_direct_draw(const bContext *C, wmXrSessionState *state);
 void wm_xr_direct_free(wmXrSessionState *state);
+/** Distance of the tip to the aim pose in meters. */
+float wm_xr_direct_tool_length_get();
 /**
  * The hand tools work in object mode, in the edit modes with points (all but text) and in pose
  * mode.
@@ -1805,7 +1892,7 @@ void wm_xr_scene_instances_foreach(bContext *C,
 void wm_xr_ui_panel_operatortypes_register();
 void wm_xr_ui_panel_free(wmXrSessionState *state);
 /** Update which controllers point at the panel and move the window's cursor accordingly. */
-void wm_xr_ui_panel_actions_update(const wmWindowManager *wm, wmXrSessionState *state);
+void wm_xr_ui_panel_actions_update(wmWindowManager *wm, wmXrSessionState *state);
 /**
  * Handle an event of the panel's own XR actions (click, grab, scroll), which are processed
  * directly instead of running their operators. Returns false if \a action is not one of them.
@@ -1860,6 +1947,103 @@ int wm_xr_tools_toolbar_count(int ctx_mode);
  * #XR_UI_COMMAND_TOOL_SET_FIRST command), -1 if out of range.
  */
 int wm_xr_tools_toolbar_get(int ctx_mode, int index, const char **r_idname, const char **r_label);
+
+/* `wm_xr_ui_bars.cc` */
+
+/** The ready-made bars. */
+int wm_xr_ui_bar_count();
+const char *wm_xr_ui_bar_label(int index);
+bool wm_xr_ui_bar_is_shown(const wmWindowManager *wm, const wmXrUiPanelState &ui, int index);
+
+bool wm_xr_ui_bar_window_is_bar(const wmWindow *win);
+/** A panel pulled out of the Properties editor, not a ready-made bar. */
+bool wm_xr_ui_bar_is_detached(const wmXrUiPanel &panel);
+/** Shows always the same data-block, not the active one. */
+bool wm_xr_ui_bar_is_pinned(const wmXrUiPanel &panel);
+bool wm_xr_ui_bar_toolbar_is_visible(const wmXrUiPanel &panel);
+
+/** Before the panels are placed. */
+void wm_xr_ui_bars_update(wmWindowManager *wm, wmXrSessionState *state);
+/** \return True if it was a command for the bars. */
+bool wm_xr_ui_bars_command_exec(bContext *C,
+                                wmOperator *op,
+                                wmXrSessionState *state,
+                                int command);
+/** Close the windows of the bars that are not shown anymore. */
+void wm_xr_ui_bars_close_hidden(bContext *C, wmXrSessionState *state);
+void wm_xr_ui_bars_close(bContext *C, wmWindowManager *wm);
+
+/**
+ * Grabbed a window at \a hit_base (base space): if that is the header of a panel of the Properties
+ * editor, the panel is pulled out instead of moving the window.
+ */
+bool wm_xr_ui_bar_detach_begin(wmXrUiPanelState &ui,
+                               const wmXrController &controller,
+                               const float hit_base[3]);
+bool wm_xr_ui_bar_detach_uses(const wmXrUiPanelState &ui, const char *subaction_path);
+void wm_xr_ui_bar_detach_end(wmXrUiPanelState &ui, const char *subaction_path);
+/** Attach the bar to the other hand if that is close, or take it off. */
+void wm_xr_ui_bar_released(wmXrSessionState *state,
+                           wmXrUiPanel &panel,
+                           const wmXrController &controller);
+
+/** What the bar shows, for VR window layouts. */
+std::string wm_xr_ui_bar_identifier_get(const wmXrUiPanel &panel);
+/** Open the bar again. \return The index of its panel, -1 if that failed. */
+int wm_xr_ui_bar_from_identifier(bContext *C,
+                                 wmXrSessionState *state,
+                                 ReportList *reports,
+                                 const char *identifier,
+                                 float ui_scale);
+/**
+ * Layouts store the place of the upper edge of a bar (like a new bar has it, before its height is
+ * known): change the origin from the center to that or back.
+ */
+void wm_xr_ui_bar_origin_top(wmXrUiPanel &panel, bool use_top);
+
+void WM_OT_xr_ui_bar(wmOperatorType *ot);
+
+/* `wm_xr_ui_touch.cc` */
+
+/**
+ * Let the tip of the controller take over from the ray if it is close to the window.
+ *
+ * \param is_forced: The controller holds a button on this panel.
+ * \param has_ray: The ray hits the plane of the panel at \a local.
+ * \param local: Location on the panel in meters from its center.
+ * \return True if there is a location at all.
+ */
+bool wm_xr_ui_touch_hit(const wmXrController &controller,
+                        const wmXrUiPanel &panel,
+                        int panel_index,
+                        bool is_forced,
+                        bool has_ray,
+                        float local[3],
+                        wmXrUiTouch *r_touch);
+/** Vibrate when the tip reaches the window or another button. */
+void wm_xr_ui_touch_feedback(wmWindowManager *wm,
+                             const wmXrSessionState *state,
+                             wmXrController &controller,
+                             const wmXrUiPanel &panel,
+                             const int xy[2]);
+/** Move the location of a new menu in front of the window the controller is at. */
+void wm_xr_ui_touch_menu_location(const wmXrUiPanelState &ui,
+                                  const wmXrController &controller,
+                                  float location[3]);
+/** Node socket close to the cursor. \return The distance in pixels, #FLT_MAX if there is none. */
+float wm_xr_ui_touch_socket_snap(const wmWindow *win, const int xy[2], int r_xy[2]);
+/** Whether a press at \a xy can turn into zooming, because the other hand touches it too. */
+bool wm_xr_ui_touch_pinch_is_possible(const wmXrSessionState *state,
+                                      const wmXrController &controller,
+                                      int panel_index,
+                                      const int xy[2]);
+/** The second hand pressed its trigger. \return True if both hands zoom from now on. */
+bool wm_xr_ui_touch_pinch_begin(wmXrSessionState *state,
+                                wmXrController &controller,
+                                int panel_index);
+bool wm_xr_ui_touch_pinch_uses(const wmXrUiPanelState &ui, const char *subaction_path);
+void wm_xr_ui_touch_pinch_update(wmWindowManager *wm, wmXrSessionState *state);
+void wm_xr_ui_touch_pinch_end(wmXrUiPanelState &ui);
 
 /* `wm_xr_message.cc` */
 

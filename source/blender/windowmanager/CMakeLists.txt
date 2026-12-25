@@ -216,10 +216,12 @@ if(WITH_XR_OPENXR)
     xr/intern/wm_xr_ray_cast.cc
     xr/intern/wm_xr_session.cc
     xr/intern/wm_xr_snap.cc
+    xr/intern/wm_xr_ui_bars.cc
     xr/intern/wm_xr_ui_panel.cc
     xr/intern/wm_xr_tool_window.cc
     xr/intern/wm_xr_tools.cc
     xr/intern/wm_xr_ui_surface.cc
+    xr/intern/wm_xr_ui_touch.cc
 
     xr/wm_xr.hh
     xr/intern/wm_xr_intern.hh
