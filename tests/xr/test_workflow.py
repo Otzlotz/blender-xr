@@ -207,6 +207,7 @@ if "modifiers" in P:
     choose("Subdivision")
     cmd("COMMAND_UNDO", 1.0)
     expect("undo_modifier", lambda st: (('SUBSURF', False) in mods(), mods()))
+    close_menu()
     choose("Modify...", "Material...")
     settle()
 
