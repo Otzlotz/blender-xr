@@ -182,6 +182,8 @@ void wm_xr_menu_state_update(const bContext *C, wmXrSessionState *state)
   const Object *ob = CTX_data_active_object(C);
   const wmWindowManager *wm = CTX_wm_manager(C);
   if (ob) {
+    menu.object_mode = ob->mode;
+    menu.object_modes = wm_xr_modes_get(ob);
     menu.has_edit_mode = OB_TYPE_SUPPORT_EDITMODE(ob->type);
     menu.is_mesh = ob->type == OB_MESH;
     menu.has_modifiers = BKE_object_support_modifier_type_check(ob, eModifierType_Subsurf);
@@ -205,6 +207,7 @@ void wm_xr_menu_state_update(const bContext *C, wmXrSessionState *state)
                             ts.proportional_objects != 0 :
                             (ts.proportional_edit & PROP_EDIT_USE) != 0;
     menu.proportional_connected = (ts.proportional_edit & PROP_EDIT_CONNECTED) != 0;
+    menu.stroke_on_surface = (ts.gpencil_v3d_align & GP_PROJECT_DEPTH_VIEW) != 0;
   }
   const XrSessionSettings &settings = wm->xr.session_settings;
   menu.shading = settings.shading.type;
@@ -553,6 +556,16 @@ bool wm_xr_menu_command_exec(bContext *C,
       ts->proportional_edit ^= PROP_EDIT_CONNECTED;
       WM_event_add_notifier(C, NC_SCENE | ND_TOOLSETTINGS, nullptr);
       return true;
+    case XR_UI_COMMAND_STROKE_ON_SURFACE:
+      /* "Stroke Placement" of the header: surface, or the origin of the object. */
+      ts->gpencil_v3d_align = menu.stroke_on_surface ?
+                                  GP_PROJECT_VIEWSPACE :
+                                  (GP_PROJECT_VIEWSPACE | GP_PROJECT_DEPTH_VIEW);
+      WM_event_add_notifier(C, NC_SCENE | ND_TOOLSETTINGS, nullptr);
+      return true;
+    case XR_UI_COMMAND_LAYER_MENU:
+      wm_xr_tool_window_key_send(state, EVT_YKEY, 0);
+      return true;
     case XR_UI_COMMAND_MESH_MIRROR_X: {
       Object *ob = CTX_data_active_object(C);
       if (ob && ob->type == OB_MESH) {
@@ -598,7 +611,8 @@ bool wm_xr_menu_command_keeps_menu(const int command)
     return menu_operators[command - XR_UI_COMMAND_OPERATOR_FIRST].keeps_menu;
   }
   return (command >= XR_UI_COMMAND_SUBDIVISION && command <= XR_UI_COMMAND_SHADE_SMOOTH) ||
-         (command >= XR_UI_COMMAND_PROPORTIONAL && command <= XR_UI_COMMAND_VIEW_FLOOR);
+         (command >= XR_UI_COMMAND_PROPORTIONAL && command <= XR_UI_COMMAND_VIEW_FLOOR) ||
+         command == XR_UI_COMMAND_STROKE_ON_SURFACE;
 }
 
 /** \} */

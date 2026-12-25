@@ -270,11 +270,30 @@ enum eXrMenuOperators {
   XR_MENU_OPERATORS_OBJECT,
 };
 
+/** Submenus of the "Add" radial menu, see `wm_xr_add.cc`. */
+enum eXrAddGroup {
+  /** Items of the "Add" menu itself. */
+  XR_ADD_GROUP_NONE = 0,
+  XR_ADD_GROUP_MESH,
+  XR_ADD_GROUP_CURVE,
+  XR_ADD_GROUP_SURFACE,
+  XR_ADD_GROUP_METABALL,
+  XR_ADD_GROUP_GREASE_PENCIL,
+  XR_ADD_GROUP_LIGHT,
+  XR_ADD_GROUP_EMPTY,
+  XR_ADD_GROUP_FORCE,
+  XR_ADD_GROUP_OTHER,
+};
+#define XR_ADD_GROUP_COUNT 10
+
 /**
  * Copies of settings that the radial menu shows, updated by #wm_xr_menu_state_update(). Only
  * integers, so that two states can be compared as memory.
  */
 struct wmXrMenuState {
+  /** Mode of the active object and all that it has besides object mode (#eObjectMode). */
+  int object_mode;
+  int object_modes;
   /** The active object has an edit mode. */
   int has_edit_mode;
   /** The active object is a mesh. */
@@ -296,6 +315,8 @@ struct wmXrMenuState {
   int proportional;
   int proportional_connected;
   int mesh_mirror_x;
+  /** Grease pencil strokes are drawn on surfaces and not in space. */
+  int stroke_on_surface;
   /** #eDrawType of the VR view. */
   int shading;
   int xray;
@@ -432,32 +453,13 @@ enum eXrUiCommand {
   XR_UI_COMMAND_NAV_RESET_SCALE,
   XR_UI_COMMAND_DELETE,
   XR_UI_COMMAND_DUPLICATE,
-  XR_UI_COMMAND_ADD_CUBE,
-  XR_UI_COMMAND_ADD_SPHERE,
-  XR_UI_COMMAND_ADD_CYLINDER,
-  XR_UI_COMMAND_ADD_PLANE,
-  XR_UI_COMMAND_ADD_CONE,
-  XR_UI_COMMAND_ADD_TORUS,
-  XR_UI_COMMAND_ADD_MONKEY,
-  XR_UI_COMMAND_ADD_LIGHT_POINT,
-  XR_UI_COMMAND_ADD_LIGHT_AREA,
-  XR_UI_COMMAND_ADD_LIGHT_SUN,
-  XR_UI_COMMAND_ADD_CAMERA,
-  XR_UI_COMMAND_ADD_EMPTY,
   /** Open the VR Tool View window (see `wm_xr_tool_window.cc`). */
   XR_UI_COMMAND_TOOL_WINDOW_OPEN,
-  XR_UI_COMMAND_MODE_OBJECT,
-  XR_UI_COMMAND_MODE_EDIT,
-  XR_UI_COMMAND_MODE_SCULPT,
-  XR_UI_COMMAND_MODE_VERTEX_PAINT,
-  XR_UI_COMMAND_MODE_WEIGHT_PAINT,
-  XR_UI_COMMAND_MODE_TEXTURE_PAINT,
   XR_UI_COMMAND_SELECT_MODE_VERT,
   XR_UI_COMMAND_SELECT_MODE_EDGE,
   XR_UI_COMMAND_SELECT_MODE_FACE,
   /** Leave VR: save the window layout and stop the session (`wm.xr_mode_switch`). */
   XR_UI_COMMAND_DESKTOP,
-  XR_UI_COMMAND_MODE_POSE,
   /** Toggle "Align Rotation to Target" of the snap settings. */
   XR_UI_COMMAND_SNAP_ALIGN_ROTATION,
   /* Animation and camera, see `wm_xr_animation.cc`. */
@@ -515,6 +517,22 @@ enum eXrUiCommand {
   XR_UI_COMMAND_EDITOR_FIRST = 3000,
   /** Run an operator of the menus: the #wm_xr_menu_operator_get() index is added to this. */
   XR_UI_COMMAND_OPERATOR_FIRST = 4000,
+
+  /**
+   * From here on, the button of a menu has the number of its command (see
+   * `wm_xr_ui_menu_item_exec`). Every group of features has its own range, up to
+   * #XR_UI_COMMAND_SNAP_SET_FIRST.
+   */
+  XR_UI_COMMAND_DIRECT_FIRST = 5000,
+  /** Add an object: the #wm_xr_add_item_get() index is added to this. */
+  XR_UI_COMMAND_ADD_FIRST = 5000,
+  /** Change the mode: the index into #rna_enum_object_mode_items is added to this. */
+  XR_UI_COMMAND_MODE_SET_FIRST = 5300,
+  /** Draw grease pencil strokes on surfaces, or in space. */
+  XR_UI_COMMAND_STROKE_ON_SURFACE = 5400,
+  /** Blender's menu to choose the active grease pencil layer, or to add one. */
+  XR_UI_COMMAND_LAYER_MENU = 5401,
+
   /**
    * Change the snap settings of the scene: the snap element (#eSnapMode) is added to this,
    * #SCE_SNAP_TO_NONE turns snapping off.
@@ -678,8 +696,6 @@ struct wmXrToolsState {
    */
   char grab_continue_path[64];
   bool grab_continue_cancelled;
-  /** The active object is an armature (offers pose mode in the mode menu). */
-  bool active_is_armature;
   /** Object mode of the context (#eContextObjectMode) at the last update, for the tool menu. */
   int ctx_mode;
 
@@ -1436,6 +1452,8 @@ void wm_xr_tools_snap_settings_change(eSnapMode mode,
                                       bool extend,
                                       bool &r_snap,
                                       eSnapMode &r_snap_mode);
+/** Call \a fn with the 3D viewport of the VR Tool View as context (if it is open). */
+void wm_xr_tools_tool_window_call(bContext *C, FunctionRef<void()> fn);
 /** Queue a command of a VR-only button, \a location is in world space (may be null). */
 void wm_xr_tools_command_add(wmXrSessionState *state, int command, const float location[3]);
 /** Add an event to \a win that runs the queued commands (with a context), if needed. */
@@ -1693,6 +1711,30 @@ int wm_xr_menu_operator_get(eXrMenuOperators type, int index, const char **r_lab
 bool wm_xr_menu_command_exec(bContext *C, wmOperator *op, wmXrSessionState *state, int command);
 /** The radial menu stays open for the next change after this command. */
 bool wm_xr_menu_command_keeps_menu(int command);
+
+/* `wm_xr_add.cc` */
+
+const char *wm_xr_add_group_label(eXrAddGroup group);
+/** Pages of the submenu. */
+int wm_xr_add_pages(eXrAddGroup group);
+/**
+ * Item \a index on a page of the submenu.
+ * \return Index into the list of all items (for #XR_UI_COMMAND_ADD_FIRST), -1 if out of range.
+ */
+int wm_xr_add_item_get(eXrAddGroup group, int page, int index, const char **r_label);
+/** Modes (#eObjectMode flags) that the object has besides object mode. */
+int wm_xr_modes_get(const Object *ob);
+/**
+ * Item \a index of the menu for these modes, object mode is the first one.
+ * \return Index for #XR_UI_COMMAND_MODE_SET_FIRST, -1 if out of range.
+ */
+int wm_xr_mode_item_get(int modes, int index, int *r_mode, const char **r_label);
+/**
+ * Run a command (#eXrUiCommand) of these menus. New objects are \a size large.
+ * \return False if it is not one of them.
+ */
+bool wm_xr_add_command_exec(
+    bContext *C, wmOperator *op, int command, const float location[3], float size);
 
 /* `wm_xr_hints.cc` */
 

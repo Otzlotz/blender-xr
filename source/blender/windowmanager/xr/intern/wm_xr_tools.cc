@@ -195,8 +195,6 @@ static const char *wm_xr_tools_active_tool_get(const WorkSpace *workspace, const
 void wm_xr_tools_update(bContext *C, wmXrSessionState *state)
 {
   wmXrToolsState &tools = state->tools;
-  const Object *obact = CTX_data_active_object(C);
-  tools.active_is_armature = obact && obact->type == OB_ARMATURE;
   tools.hand_tools_supported = wm_xr_direct_mode_supported(C);
   if (const Scene *scene = CTX_data_scene(C)) {
     tools.snap = (scene->toolsettings->snap_flag & SCE_SNAP) != 0;
@@ -2732,7 +2730,23 @@ enum eXrToolGroup {
   XR_TOOL_GROUP_EDIT_MESH = 1 << 1,
   XR_TOOL_GROUP_SCULPT = 1 << 2,
   XR_TOOL_GROUP_PAINT = 1 << 3,
+  /** Edit modes without own tools. */
   XR_TOOL_GROUP_OTHER = 1 << 4,
+  /** Curves, and the newer curves (hair). */
+  XR_TOOL_GROUP_EDIT_CURVE = 1 << 5,
+  XR_TOOL_GROUP_EDIT_CURVES = 1 << 6,
+  /** Surfaces, metaballs and lattices. */
+  XR_TOOL_GROUP_EDIT_SHEAR = 1 << 7,
+  XR_TOOL_GROUP_EDIT_TEXT = 1 << 8,
+  XR_TOOL_GROUP_EDIT_ARMATURE = 1 << 9,
+  XR_TOOL_GROUP_POSE = 1 << 10,
+  XR_TOOL_GROUP_SCULPT_CURVES = 1 << 11,
+  XR_TOOL_GROUP_PARTICLE = 1 << 12,
+  XR_TOOL_GROUP_GP_DRAW = 1 << 13,
+  XR_TOOL_GROUP_GP_EDIT = 1 << 14,
+  XR_TOOL_GROUP_GP_SCULPT = 1 << 15,
+  XR_TOOL_GROUP_GP_WEIGHT = 1 << 16,
+  XR_TOOL_GROUP_GP_VERTEX = 1 << 17,
 };
 
 struct XrToolDef {
@@ -2747,10 +2761,25 @@ static constexpr int G_EM = XR_TOOL_GROUP_EDIT_MESH;
 static constexpr int G_SC = XR_TOOL_GROUP_SCULPT;
 static constexpr int G_PT = XR_TOOL_GROUP_PAINT;
 static constexpr int G_OT = XR_TOOL_GROUP_OTHER;
+static constexpr int G_CU = XR_TOOL_GROUP_EDIT_CURVE;
+static constexpr int G_CS = XR_TOOL_GROUP_EDIT_CURVES;
+static constexpr int G_SH = XR_TOOL_GROUP_EDIT_SHEAR;
+static constexpr int G_TX = XR_TOOL_GROUP_EDIT_TEXT;
+static constexpr int G_AR = XR_TOOL_GROUP_EDIT_ARMATURE;
+static constexpr int G_PO = XR_TOOL_GROUP_POSE;
+static constexpr int G_HA = XR_TOOL_GROUP_SCULPT_CURVES;
+static constexpr int G_PA = XR_TOOL_GROUP_PARTICLE;
+static constexpr int G_GD = XR_TOOL_GROUP_GP_DRAW;
+static constexpr int G_GE = XR_TOOL_GROUP_GP_EDIT;
+static constexpr int G_GS = XR_TOOL_GROUP_GP_SCULPT;
+static constexpr int G_GW = XR_TOOL_GROUP_GP_WEIGHT;
+static constexpr int G_GV = XR_TOOL_GROUP_GP_VERTEX;
+/** Modes in which elements are selected and moved. */
+static constexpr int G_MOVE = G_OB | G_EM | G_OT | G_CU | G_CS | G_SH | G_AR | G_PO | G_GE;
 
 static const XrToolDef xr_toolbar_tools[] = {
     /* Sculpt and paint: brushes first. */
-    {G_SC | G_PT, "builtin.brush", "Brush"},
+    {G_SC | G_PT | G_HA | G_GD | G_GS | G_GW | G_GV, "builtin.brush", "Brush"},
     {G_SC, "builtin_brush.mask", "Mask"},
     {G_SC, "builtin_brush.draw_face_sets", "Face Sets"},
     {G_SC, "builtin.box_mask", "Box Mask"},
@@ -2762,13 +2791,58 @@ static const XrToolDef xr_toolbar_tools[] = {
     {G_SC, "builtin.line_project", "Line Project"},
     {G_SC, "builtin.mesh_filter", "Mesh Filter"},
     {G_SC, "builtin.face_set_edit", "Edit Face Set"},
+    /* Grease Pencil and hair. */
+    {G_HA, "builtin_brush.selection_paint", "Select Hair"},
+    {G_HA, "builtin_brush.density", "Density"},
+    {G_HA, "builtin_brush.add", "Add"},
+    {G_HA, "builtin_brush.delete", "Delete"},
+    {G_GD, "builtin_brush.Erase", "Erase"},
+    {G_GD, "builtin.line", "Line"},
+    {G_GD, "builtin.polyline", "Polyline"},
+    {G_GD, "builtin.arc", "Arc"},
+    {G_GD, "builtin.curve", "Curve"},
+    {G_GD, "builtin.box", "Box"},
+    {G_GD, "builtin.circle", "Circle"},
+    {G_GD, "builtin.trim", "Trim"},
+    {G_GD, "builtin.eyedropper", "Eyedropper"},
+    {G_GS, "builtin_brush.clone", "Clone"},
+    {G_GW | G_GV, "builtin_brush.blur", "Blur"},
+    {G_GW | G_GV, "builtin_brush.average", "Average"},
+    {G_GW | G_GV, "builtin_brush.smear", "Smear"},
+    {G_GV, "builtin_brush.replace", "Replace"},
+    /* Particle edit. */
+    {G_PA, "builtin_brush.Comb", "Comb"},
+    {G_PA, "builtin_brush.Smooth", "Smooth"},
+    {G_PA, "builtin_brush.Add", "Add"},
+    {G_PA, "builtin_brush.Length", "Length"},
+    {G_PA, "builtin_brush.Puff", "Puff"},
+    {G_PA, "builtin_brush.Cut", "Cut"},
+    {G_PA, "builtin_brush.Weight", "Weight"},
     /* Common tools. */
-    {G_OB | G_EM | G_OT, "builtin.select_box", "Select Box"},
-    {G_OB | G_EM | G_OT, "builtin.cursor", "Cursor"},
-    {G_OB | G_EM | G_SC | G_OT, "builtin.move", "Move"},
-    {G_OB | G_EM | G_SC | G_OT, "builtin.rotate", "Rotate"},
-    {G_OB | G_EM | G_SC | G_OT, "builtin.scale", "Scale"},
-    {G_OB | G_EM | G_OT, "builtin.transform", "Transform"},
+    {G_TX, "builtin.select_text", "Select Text"},
+    {G_MOVE | G_PA, "builtin.select_box", "Select Box"},
+    {G_MOVE | G_PA | G_TX | G_GD, "builtin.cursor", "Cursor"},
+    {G_MOVE | G_SC, "builtin.move", "Move"},
+    {G_MOVE | G_SC, "builtin.rotate", "Rotate"},
+    {G_MOVE | G_SC, "builtin.scale", "Scale"},
+    {G_MOVE, "builtin.transform", "Transform"},
+    /* Curves, armatures and Grease Pencil strokes. */
+    {G_CU | G_CS, "builtin.draw", "Draw"},
+    {G_CU | G_CS | G_GE, "builtin.pen", "Pen"},
+    {G_CU | G_AR, "builtin.extrude", "Extrude"},
+    {G_CU | G_CS | G_GE, "builtin.radius", "Radius"},
+    {G_CU | G_CS, "builtin.tilt", "Tilt"},
+    {G_CU, "builtin.randomize", "Randomize"},
+    {G_AR, "builtin.roll", "Roll"},
+    {G_AR, "builtin.bone_size", "B-Bone Size"},
+    {G_AR, "builtin.bone_envelope", "Envelope"},
+    {G_PO, "builtin.breakdowner", "Breakdowner"},
+    {G_PO, "builtin.push", "Push"},
+    {G_PO, "builtin.relax", "Relax"},
+    {G_GE, "builtin.bend", "Bend"},
+    {G_GE, "builtin.to_sphere", "To Sphere"},
+    {G_GE, "builtin.texture_gradient", "Gradient"},
+    {G_GD | G_GE, "builtin.interpolate", "Interpolate"},
     /* Mesh editing. */
     {G_EM, "builtin.extrude_region", "Extrude"},
     {G_EM, "builtin.extrude_along_normals", "Extrude Normals"},
@@ -2786,7 +2860,7 @@ static const XrToolDef xr_toolbar_tools[] = {
     {G_EM, "builtin.vertex_slide", "Vertex Slide"},
     {G_EM, "builtin.shrink_fatten", "Shrink/Fatten"},
     {G_EM, "builtin.push_pull", "Push/Pull"},
-    {G_EM, "builtin.shear", "Shear"},
+    {G_EM | G_CU | G_SH | G_AR | G_GE, "builtin.shear", "Shear"},
     {G_EM, "builtin.to_sphere", "To Sphere"},
     {G_EM, "builtin.rip_region", "Rip"},
     {G_EM, "builtin.rip_edge", "Rip Edge"},
@@ -2795,8 +2869,8 @@ static const XrToolDef xr_toolbar_tools[] = {
     {G_OB | G_EM, "builtin.primitive_cylinder_add", "Add Cylinder"},
     {G_OB | G_EM, "builtin.primitive_uv_sphere_add", "Add Sphere"},
     /* Annotations and measuring. */
-    {G_OB | G_EM | G_SC | G_PT | G_OT, "builtin.annotate", "Annotate"},
-    {G_OB | G_EM | G_OT, "builtin.measure", "Measure"},
+    {G_MOVE | G_SC | G_PT | G_TX | G_HA | G_GS | G_GW | G_GV, "builtin.annotate", "Annotate"},
+    {(G_MOVE & ~G_GE) | G_TX, "builtin.measure", "Measure"},
 };
 
 static int wm_xr_tools_group_from_mode(const int ctx_mode)
@@ -2812,6 +2886,34 @@ static int wm_xr_tools_group_from_mode(const int ctx_mode)
     case CTX_MODE_PAINT_WEIGHT:
     case CTX_MODE_PAINT_TEXTURE:
       return XR_TOOL_GROUP_PAINT;
+    case CTX_MODE_EDIT_CURVE:
+      return XR_TOOL_GROUP_EDIT_CURVE;
+    case CTX_MODE_EDIT_CURVES:
+      return XR_TOOL_GROUP_EDIT_CURVES;
+    case CTX_MODE_EDIT_SURFACE:
+    case CTX_MODE_EDIT_METABALL:
+    case CTX_MODE_EDIT_LATTICE:
+      return XR_TOOL_GROUP_EDIT_SHEAR;
+    case CTX_MODE_EDIT_TEXT:
+      return XR_TOOL_GROUP_EDIT_TEXT;
+    case CTX_MODE_EDIT_ARMATURE:
+      return XR_TOOL_GROUP_EDIT_ARMATURE;
+    case CTX_MODE_POSE:
+      return XR_TOOL_GROUP_POSE;
+    case CTX_MODE_SCULPT_CURVES:
+      return XR_TOOL_GROUP_SCULPT_CURVES;
+    case CTX_MODE_PARTICLE:
+      return XR_TOOL_GROUP_PARTICLE;
+    case CTX_MODE_PAINT_GREASE_PENCIL:
+      return XR_TOOL_GROUP_GP_DRAW;
+    case CTX_MODE_EDIT_GREASE_PENCIL:
+      return XR_TOOL_GROUP_GP_EDIT;
+    case CTX_MODE_SCULPT_GREASE_PENCIL:
+      return XR_TOOL_GROUP_GP_SCULPT;
+    case CTX_MODE_WEIGHT_GREASE_PENCIL:
+      return XR_TOOL_GROUP_GP_WEIGHT;
+    case CTX_MODE_VERTEX_GREASE_PENCIL:
+      return XR_TOOL_GROUP_GP_VERTEX;
     default:
       return XR_TOOL_GROUP_OTHER;
   }
@@ -2965,22 +3067,7 @@ static void wm_xr_tools_points_operator_call(bContext *C,
   }
 }
 
-static void wm_xr_tools_add_object(bContext *C,
-                                   const char *idname,
-                                   const float location[3],
-                                   FunctionRef<void(PointerRNA &ptr)> set_props)
-{
-  wm_xr_tools_operator_call(C, idname, [&](PointerRNA &ptr) {
-    RNA_float_set_array(&ptr, "location", location);
-    RNA_enum_set_identifier(C, &ptr, "align", "WORLD");
-    if (set_props) {
-      set_props(ptr);
-    }
-  });
-}
-
-/** Call \a fn with the 3D viewport of the VR Tool View as context (if it is open). */
-static void wm_xr_tools_tool_window_call(bContext *C, FunctionRef<void()> fn)
+void wm_xr_tools_tool_window_call(bContext *C, FunctionRef<void()> fn)
 {
   wmXrSessionState *state = wm_xr_tools_state_get(C);
   wmWindow *tool_win = state ? wm_xr_tool_window_get(CTX_wm_manager(C), state) : nullptr;
@@ -3107,7 +3194,6 @@ static void wm_xr_tools_command_exec(bContext *C,
                                      const int command,
                                      const float location[3])
 {
-  const float size = wm_xr_tools_add_size(C);
   Object *obedit = CTX_data_edit_object(C);
 
   if (wm_xr_animation_command_exec(C, op, command)) {
@@ -3115,6 +3201,10 @@ static void wm_xr_tools_command_exec(bContext *C,
   }
   wmXrSessionState *xr_state = wm_xr_tools_state_get(C);
   if (xr_state && wm_xr_menu_command_exec(C, op, xr_state, command)) {
+    return;
+  }
+
+  if (wm_xr_add_command_exec(C, op, command, location, wm_xr_tools_add_size(C))) {
     return;
   }
 
@@ -3183,84 +3273,6 @@ static void wm_xr_tools_command_exec(bContext *C,
         wm_xr_tools_operator_call(C, "OBJECT_OT_duplicate", nullptr);
       }
       break;
-    case XR_UI_COMMAND_ADD_CUBE:
-      wm_xr_tools_add_object(C, "MESH_OT_primitive_cube_add", location, [&](PointerRNA &ptr) {
-        RNA_float_set(&ptr, "size", size);
-      });
-      break;
-    case XR_UI_COMMAND_ADD_SPHERE:
-      wm_xr_tools_add_object(C, "MESH_OT_primitive_uv_sphere_add", location, [&](PointerRNA &ptr) {
-        RNA_float_set(&ptr, "radius", size * 0.5f);
-      });
-      break;
-    case XR_UI_COMMAND_ADD_CYLINDER:
-      wm_xr_tools_add_object(C, "MESH_OT_primitive_cylinder_add", location, [&](PointerRNA &ptr) {
-        RNA_float_set(&ptr, "radius", size * 0.5f);
-        RNA_float_set(&ptr, "depth", size);
-      });
-      break;
-    case XR_UI_COMMAND_ADD_PLANE:
-      wm_xr_tools_add_object(C, "MESH_OT_primitive_plane_add", location, [&](PointerRNA &ptr) {
-        RNA_float_set(&ptr, "size", size);
-      });
-      break;
-    case XR_UI_COMMAND_ADD_CONE:
-      wm_xr_tools_add_object(C, "MESH_OT_primitive_cone_add", location, [&](PointerRNA &ptr) {
-        RNA_float_set(&ptr, "radius1", size * 0.5f);
-        RNA_float_set(&ptr, "depth", size);
-      });
-      break;
-    case XR_UI_COMMAND_ADD_TORUS:
-      wm_xr_tools_add_object(C, "MESH_OT_primitive_torus_add", location, [&](PointerRNA &ptr) {
-        RNA_float_set(&ptr, "major_radius", size * 0.5f);
-        RNA_float_set(&ptr, "minor_radius", size * 0.15f);
-      });
-      break;
-    case XR_UI_COMMAND_ADD_MONKEY:
-      wm_xr_tools_add_object(C, "MESH_OT_primitive_monkey_add", location, [&](PointerRNA &ptr) {
-        RNA_float_set(&ptr, "size", size);
-      });
-      break;
-    case XR_UI_COMMAND_ADD_LIGHT_POINT:
-    case XR_UI_COMMAND_ADD_LIGHT_AREA:
-    case XR_UI_COMMAND_ADD_LIGHT_SUN:
-      if (!obedit) {
-        const char *type = (command == XR_UI_COMMAND_ADD_LIGHT_POINT) ? "POINT" :
-                           (command == XR_UI_COMMAND_ADD_LIGHT_SUN)   ? "SUN" :
-                                                                        "AREA";
-        wm_xr_tools_add_object(C, "OBJECT_OT_light_add", location, [&](PointerRNA &ptr) {
-          RNA_enum_set_identifier(C, &ptr, "type", type);
-        });
-      }
-      break;
-    case XR_UI_COMMAND_ADD_CAMERA:
-      if (!obedit) {
-        wm_xr_animation_camera_add(C, op, location);
-      }
-      break;
-    case XR_UI_COMMAND_MODE_OBJECT:
-    case XR_UI_COMMAND_MODE_EDIT:
-    case XR_UI_COMMAND_MODE_SCULPT:
-    case XR_UI_COMMAND_MODE_VERTEX_PAINT:
-    case XR_UI_COMMAND_MODE_WEIGHT_PAINT:
-    case XR_UI_COMMAND_MODE_TEXTURE_PAINT:
-    case XR_UI_COMMAND_MODE_POSE: {
-      if (!CTX_data_active_object(C)) {
-        BKE_report(op->reports, RPT_WARNING, "No active object to change the mode of");
-        break;
-      }
-      const char *mode = (command == XR_UI_COMMAND_MODE_OBJECT)       ? "OBJECT" :
-                         (command == XR_UI_COMMAND_MODE_EDIT)         ? "EDIT" :
-                         (command == XR_UI_COMMAND_MODE_SCULPT)       ? "SCULPT" :
-                         (command == XR_UI_COMMAND_MODE_VERTEX_PAINT) ? "VERTEX_PAINT" :
-                         (command == XR_UI_COMMAND_MODE_WEIGHT_PAINT) ? "WEIGHT_PAINT" :
-                         (command == XR_UI_COMMAND_MODE_POSE)         ? "POSE" :
-                                                                        "TEXTURE_PAINT";
-      wm_xr_tools_operator_call(C, "OBJECT_OT_mode_set", [&](PointerRNA &ptr) {
-        RNA_enum_set_identifier(C, &ptr, "mode", mode);
-      });
-      break;
-    }
     case XR_UI_COMMAND_SELECT_MODE_VERT:
     case XR_UI_COMMAND_SELECT_MODE_EDGE:
     case XR_UI_COMMAND_SELECT_MODE_FACE:
@@ -3287,13 +3299,6 @@ static void wm_xr_tools_command_exec(bContext *C,
     case XR_UI_COMMAND_SNAP_ALIGN_ROTATION:
       CTX_data_scene(C)->toolsettings->snap_flag ^= SCE_SNAP_ROTATE;
       WM_event_add_notifier(C, NC_SCENE | ND_TOOLSETTINGS, nullptr);
-      break;
-    case XR_UI_COMMAND_ADD_EMPTY:
-      if (!obedit) {
-        wm_xr_tools_add_object(C, "OBJECT_OT_empty_add", location, [&](PointerRNA &ptr) {
-          RNA_float_set(&ptr, "radius", size * 0.5f);
-        });
-      }
       break;
     default:
       if (command >= XR_UI_COMMAND_SNAP_SET_FIRST) {
