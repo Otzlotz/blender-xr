@@ -55,7 +55,8 @@ struct VertSlideData {
   {
     ARegion *region = t->region;
 
-    if (region == nullptr) [[unlikely]] {
+    /* The region of the VR session has no size and is never drawn. */
+    if (region == nullptr || region->winx == 0) [[unlikely]] {
       this->win_half = {1.0f, 1.0f};
       this->proj_mat = float4x4::identity();
       return;

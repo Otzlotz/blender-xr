@@ -101,7 +101,7 @@ def to_ray():
 
 if "model" in P:
     step(empty, 1.0)
-    choose("Add...", "Cube")
+    choose("Add...", "Mesh...", "Cube")
     expect("cube_added", lambda st: (ob() and ob().type == 'MESH' and abs(max(ob().dimensions) - 0.2) < 1e-3, ob() and ob().dimensions[:]))
     expect("add_closes_menu", lambda st: (not st["radial"], st["title"]))
     step(to_ray, 1.0)
@@ -185,7 +185,7 @@ if "model" in P:
 
 if "modifiers" in P:
     step(empty, 1.0)
-    choose("Add...", "Cube")
+    choose("Add...", "Mesh...", "Cube")
     step(to_ray, 1.0)
     choose("Modify...")
     shot("work_modify")
@@ -207,6 +207,7 @@ if "modifiers" in P:
     choose("Subdivision")
     cmd("COMMAND_UNDO", 1.0)
     expect("undo_modifier", lambda st: (('SUBSURF', False) in mods(), mods()))
+    close_menu()
     choose("Modify...", "Material...")
     settle()
 

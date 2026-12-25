@@ -5,7 +5,7 @@
 """Runtime test of the editors in VR: windows menu, panning, scrolling, drag and drop between
 windows and into the scene, double clicks, toolbar, file menu, layouts, loading files.
 
-PART=open|pan|drag|cross|text|popup|report|textedit|eyedrop|menu|layout|load|end (several with comma), see README.md.
+PART=open|pan|drag|cross|pose|text|popup|report|textedit|eyedrop|menu|layout|load|end (several with comma), see README.md.
 """
 import json
 import os
@@ -263,6 +263,58 @@ if "text" in PARTS:
     step(f, 0.1)
     step(lambda: (button(1), button(-1)), 1.5)
     step(lambda: check("double click renames", state()["keyboard"] == 1, (CTX["cursor"], panel(O)["cursor"])))
+
+if "pose" in PARTS:
+    # Dragging a pose in the Asset Browser blends it on the selected bones.
+    def f():
+        bpy.ops.preferences.addon_enable(module="pose_library")
+        bpy.ops.object.armature_add(location=(0.5, 0, 0))
+        ob = bpy.context.object
+        ob.name = "PoseRig"
+        bpy.ops.object.mode_set(mode='POSE')
+        pb = ob.pose.bones[0]
+        pb.rotation_mode = 'XYZ'
+        pb.rotation_euler.x = 1.0
+        pb.keyframe_insert("rotation_euler", frame=1)
+        action = ob.animation_data.action
+        action.name = "VRPose"
+        action.asset_mark()
+        ob.animation_data_clear()
+        pb.rotation_euler.x = 0.0
+        pb.select = True
+        bpy.ops.ed.undo_push(message="setup")
+    step(f, 1.0)
+    menu(MENU_EDITOR + A, 3.0)
+
+    def f():
+        w, a = area_of(A)
+        a.spaces.active.params.asset_library_reference = 'LOCAL'
+        a.tag_redraw()
+    step(f, 3.0)
+
+    def pose_tile():
+        r = region_of(area_of(A)[1])
+        return r.x + 70, r.y + r.height - 70
+
+    def pose_angle():
+        return bpy.data.objects["PoseRig"].pose.bones[0].rotation_euler.x
+
+    for cancelled in (False, True):
+        step(lambda: aim(panel(A), *pose_tile()), 1.0)
+        step(lambda: button(1), 0.8)
+        for dx in (20, 60, 120):
+            step(lambda dx=dx: aim(panel(A), pose_tile()[0] + dx, pose_tile()[1]), 0.8)
+        step(lambda c=cancelled: check("pose blends while dragging %d" % c, pose_angle() > 0.05 and state()["drag"] == 0, (pose_angle(), state()["drag"])))
+        if cancelled:
+            # Only a tap, holding B/Y is Shift.
+            step(lambda: button(2), 0.2)
+            step(lambda: button(-2), 1.0)
+            step(lambda: button(-1), 1.0)
+            step(lambda: check("pose blend cancelled", abs(pose_angle() - CTX["angle"]) < 1e-4, (pose_angle(), CTX["angle"])))
+        else:
+            step(lambda: button(-1), 1.0)
+            step(lambda: check("pose blended", pose_angle() > 0.05, pose_angle()))
+            step(lambda: CTX.update(angle=pose_angle()))
 
 if "drag" in PARTS or "cross" in PARTS:
     def f():

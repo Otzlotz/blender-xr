@@ -137,6 +137,8 @@ void data_xform_container_destroy(XFormObjectData_Container *xds);
 void data_xform_container_update_all(XFormObjectData_Container *xds,
                                      Main *bmain,
                                      Depsgraph *depsgraph);
+/** Go back to the data before the first #data_xform_container_update_all. */
+void data_xform_container_restore_all(XFormObjectData_Container *xds);
 void data_xform_container_item_ensure(XFormObjectData_Container *xds, Object *ob);
 
 /** Object Skip-Child Container helper API. */

@@ -37,6 +37,9 @@
 #include "DEG_depsgraph.hh"
 #include "DEG_depsgraph_build.hh"
 
+#include "DNA_action_types.h"
+#include "DNA_armature_types.h"
+#include "DNA_curve_types.h"
 #include "DNA_material_types.h"
 #include "DNA_mesh_types.h"
 #include "DNA_modifier_types.h"
@@ -106,6 +109,33 @@ static const XrMenuOperator menu_operators[] = {
     {XR_MENU_OPERATORS_OBJECT, "Join", "OBJECT_OT_join"},
     {XR_MENU_OPERATORS_OBJECT, "Apply Scale", "OBJECT_OT_transform_apply"},
     {XR_MENU_OPERATORS_OBJECT, "Center Origin", "OBJECT_OT_origin_set", "type", "ORIGIN_GEOMETRY"},
+
+    {XR_MENU_OPERATORS_CURVE, "Auto", "CURVE_OT_handle_type_set", "type", "AUTOMATIC"},
+    {XR_MENU_OPERATORS_CURVE, "Vector", "CURVE_OT_handle_type_set", "type", "VECTOR"},
+    {XR_MENU_OPERATORS_CURVE, "Aligned", "CURVE_OT_handle_type_set", "type", "ALIGNED"},
+    {XR_MENU_OPERATORS_CURVE, "Free", "CURVE_OT_handle_type_set", "type", "FREE_ALIGN"},
+    {XR_MENU_OPERATORS_CURVE, "Close Curve", "CURVE_OT_cyclic_toggle"},
+    {XR_MENU_OPERATORS_CURVE, "Reverse", "CURVE_OT_switch_direction"},
+
+    {XR_MENU_OPERATORS_CURVES, "Auto", "CURVES_OT_handle_type_set", "type", "AUTO"},
+    {XR_MENU_OPERATORS_CURVES, "Vector", "CURVES_OT_handle_type_set", "type", "VECTOR"},
+    {XR_MENU_OPERATORS_CURVES, "Aligned", "CURVES_OT_handle_type_set", "type", "ALIGN"},
+    {XR_MENU_OPERATORS_CURVES, "Free", "CURVES_OT_handle_type_set", "type", "FREE_ALIGN"},
+    {XR_MENU_OPERATORS_CURVES, "Close Curve", "CURVES_OT_cyclic_toggle"},
+    {XR_MENU_OPERATORS_CURVES, "Reverse", "CURVES_OT_switch_direction"},
+
+    {XR_MENU_OPERATORS_ARMATURE, "Parent", "ARMATURE_OT_parent_set", "type", "OFFSET"},
+    {XR_MENU_OPERATORS_ARMATURE, "Connect", "ARMATURE_OT_parent_set", "type", "CONNECTED"},
+    {XR_MENU_OPERATORS_ARMATURE, "Clear Parent", "ARMATURE_OT_parent_clear", "type", "CLEAR"},
+    {XR_MENU_OPERATORS_ARMATURE, "Symmetrize", "ARMATURE_OT_symmetrize"},
+    {XR_MENU_OPERATORS_ARMATURE,
+     "Recalc Roll",
+     "ARMATURE_OT_calculate_roll",
+     "type",
+     "GLOBAL_POS_Z"},
+
+    {XR_MENU_OPERATORS_POSE, "Copy Pose", "POSE_OT_copy"},
+    {XR_MENU_OPERATORS_POSE, "Paste Pose", "POSE_OT_paste"},
 };
 
 int wm_xr_menu_operator_get(const eXrMenuOperators type, const int index, const char **r_label)
@@ -182,6 +212,8 @@ void wm_xr_menu_state_update(const bContext *C, wmXrSessionState *state)
   const Object *ob = CTX_data_active_object(C);
   const wmWindowManager *wm = CTX_wm_manager(C);
   if (ob) {
+    menu.object_mode = ob->mode;
+    menu.object_modes = wm_xr_modes_get(ob);
     menu.has_edit_mode = OB_TYPE_SUPPORT_EDITMODE(ob->type);
     menu.is_mesh = ob->type == OB_MESH;
     menu.has_modifiers = BKE_object_support_modifier_type_check(ob, eModifierType_Subsurf);
@@ -197,7 +229,17 @@ void wm_xr_menu_state_update(const bContext *C, wmXrSessionState *state)
         menu.is_smooth = wm_xr_menu_mesh_is_smooth(mesh);
       }
     }
+    if (ob->type == OB_ARMATURE) {
+      menu.armature_mirror_x = (ob->mode == OB_MODE_POSE && ob->pose) ?
+                                   (ob->pose->flag & POSE_MIRROR_EDIT) != 0 :
+                                   (id_cast<const bArmature *>(ob->data)->flag &
+                                    ARM_MIRROR_EDIT) != 0;
+    }
+    if (ob->type == OB_CURVES_LEGACY) {
+      menu.curve_thickness = id_cast<const Curve *>(ob->data)->bevel_radius > 0.0f;
+    }
   }
+  menu.transform_size = state->tools.transform_size;
   if (scene) {
     const ToolSettings &ts = *scene->toolsettings;
     menu.select_mode = ts.selectmode;
@@ -205,6 +247,12 @@ void wm_xr_menu_state_update(const bContext *C, wmXrSessionState *state)
                             ts.proportional_objects != 0 :
                             (ts.proportional_edit & PROP_EDIT_USE) != 0;
     menu.proportional_connected = (ts.proportional_edit & PROP_EDIT_CONNECTED) != 0;
+    menu.pivot = ts.transform_pivot_point;
+    menu.affect_origins = (ts.transform_flag & SCE_XFORM_DATA_ORIGIN) != 0;
+    menu.affect_locations = (ts.transform_flag & SCE_XFORM_AXIS_ALIGN) != 0;
+    menu.affect_parents = (ts.transform_flag & SCE_XFORM_SKIP_CHILDREN) != 0;
+    menu.uv_live_unwrap = ts.edge_mode_live_unwrap;
+    menu.stroke_on_surface = (ts.gpencil_v3d_align & GP_PROJECT_DEPTH_VIEW) != 0;
   }
   const XrSessionSettings &settings = wm->xr.session_settings;
   menu.shading = settings.shading.type;
@@ -215,6 +263,10 @@ void wm_xr_menu_state_update(const bContext *C, wmXrSessionState *state)
                   0;
   menu.object_extras = (settings.draw_flags & V3D_OFSDRAW_SHOW_OBJECT_EXTRAS) != 0;
   menu.floor = (settings.draw_flags & V3D_OFSDRAW_SHOW_GRIDFLOOR) != 0;
+  wm_xr_object_menu_state_update(C, menu);
+  menu.uv_grid = (settings.flag & XR_SESSION_SHOW_UV_GRID) != 0;
+  menu.bisect_fill = state->tools.bisect_fill;
+  menu.bisect_clear = state->tools.bisect_clear;
   state->tools.menu = menu;
 }
 
@@ -415,7 +467,7 @@ static void wm_xr_menu_material_ensure(bContext *C, wmOperator *op)
  * Settings of the VR view. It copies the shading of the viewport the session was started from
  * (#ED_view3d_xr_shading_update), so that one has to change if it is still there.
  */
-static void wm_xr_menu_shading_change(bContext *C, FunctionRef<void(PointerRNA &ptr)> fn)
+void wm_xr_menu_shading_change(bContext *C, FunctionRef<void(PointerRNA &ptr)> fn)
 {
   PointerRNA ptr{};
   for (bScreen &screen : CTX_data_main(C)->screens) {
@@ -505,6 +557,10 @@ bool wm_xr_menu_command_exec(bContext *C,
 
   /* The menu may be a few updates old. */
   wm_xr_menu_state_update(C, state);
+  if (command >= XR_UI_COMMAND_UV_FIRST && command <= XR_UI_COMMAND_UV_LAST) {
+    wm_xr_uv_action(C, op, state, eXrUvAction(command - XR_UI_COMMAND_UV_FIRST));
+    return true;
+  }
   const wmXrMenuState &menu = state->tools.menu;
   ToolSettings *ts = CTX_data_scene(C)->toolsettings;
   wmWindowManager *wm = CTX_wm_manager(C);
@@ -553,6 +609,16 @@ bool wm_xr_menu_command_exec(bContext *C,
       ts->proportional_edit ^= PROP_EDIT_CONNECTED;
       WM_event_add_notifier(C, NC_SCENE | ND_TOOLSETTINGS, nullptr);
       return true;
+    case XR_UI_COMMAND_STROKE_ON_SURFACE:
+      /* "Stroke Placement" of the header: surface, or the origin of the object. */
+      ts->gpencil_v3d_align = menu.stroke_on_surface ?
+                                  GP_PROJECT_VIEWSPACE :
+                                  (GP_PROJECT_VIEWSPACE | GP_PROJECT_DEPTH_VIEW);
+      WM_event_add_notifier(C, NC_SCENE | ND_TOOLSETTINGS, nullptr);
+      return true;
+    case XR_UI_COMMAND_LAYER_MENU:
+      wm_xr_tool_window_key_send(state, EVT_YKEY, 0);
+      return true;
     case XR_UI_COMMAND_MESH_MIRROR_X: {
       Object *ob = CTX_data_active_object(C);
       if (ob && ob->type == OB_MESH) {
@@ -585,6 +651,12 @@ bool wm_xr_menu_command_exec(bContext *C,
       wm->xr.session_settings.draw_flags ^= V3D_OFSDRAW_SHOW_GRIDFLOOR;
       WM_event_add_notifier(C, NC_WM | ND_XR_DATA_CHANGED, nullptr);
       return true;
+    case XR_UI_COMMAND_BISECT_FILL:
+      state->tools.bisect_fill = !state->tools.bisect_fill;
+      return true;
+    case XR_UI_COMMAND_BISECT_CLEAR:
+      state->tools.bisect_clear = !state->tools.bisect_clear;
+      return true;
     default:
       return false;
   }
@@ -597,8 +669,20 @@ bool wm_xr_menu_command_keeps_menu(const int command)
   {
     return menu_operators[command - XR_UI_COMMAND_OPERATOR_FIRST].keeps_menu;
   }
+  if (wm_xr_object_command_keeps_menu(command)) {
+    return true;
+  }
+  if (ELEM(command,
+           XR_UI_COMMAND_UV_LIVE_UNWRAP,
+           XR_UI_COMMAND_UV_GRID,
+           XR_UI_COMMAND_BISECT_FILL,
+           XR_UI_COMMAND_BISECT_CLEAR))
+  {
+    return true;
+  }
   return (command >= XR_UI_COMMAND_SUBDIVISION && command <= XR_UI_COMMAND_SHADE_SMOOTH) ||
-         (command >= XR_UI_COMMAND_PROPORTIONAL && command <= XR_UI_COMMAND_VIEW_FLOOR);
+         (command >= XR_UI_COMMAND_PROPORTIONAL && command <= XR_UI_COMMAND_VIEW_FLOOR) ||
+         command == XR_UI_COMMAND_STROKE_ON_SURFACE;
 }
 
 /** \} */

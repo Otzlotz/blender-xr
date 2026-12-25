@@ -79,7 +79,7 @@ class BlurWeightPaintOperation : public WeightPaintOperation {
   {
     using namespace blender::ed::greasepencil;
 
-    this->get_mouse_input_sample(extension_sample, 1.3f);
+    this->get_mouse_input_sample(C, extension_sample, 1.3f);
 
     /* Iterate over the drawings grouped per frame number. Collect all stroke points under the
      * brush and blur them. */

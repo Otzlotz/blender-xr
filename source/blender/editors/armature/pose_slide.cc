@@ -62,6 +62,7 @@
 #include "UI_interface.hh"
 
 #include "ED_anim_transformable.hh"
+#include "ED_armature.hh"
 #include "ED_keyframes_edit.hh"
 #include "ED_keyframes_keylist.hh"
 #include "ED_markers.hh"
@@ -226,11 +227,12 @@ static Vector<FCurve *> fcurves_filtered_by_path(const Span<FCurve *> input_fcur
   return fcurves;
 }
 
-/** Operator custom-data initialization. */
-static int pose_slide_init(bContext *C, wmOperator *op, ePoseSlide_Modes mode)
+/** \param op_ptr: Properties of the operator. */
+static tPoseSlideOp *pose_slide_data_create(bContext *C,
+                                            PointerRNA *op_ptr,
+                                            const ePoseSlide_Modes mode)
 {
   tPoseSlideOp *pso = MEM_new<tPoseSlideOp>(__func__);
-  op->customdata = pso;
 
   /* Get info from context. */
   pso->scene = CTX_data_scene(C);
@@ -241,15 +243,15 @@ static int pose_slide_init(bContext *C, wmOperator *op, ePoseSlide_Modes mode)
   pso->mode = mode;
 
   /* Set range info from property values - these may get overridden for the invoke(). */
-  pso->prev_frame = RNA_int_get(op->ptr, "prev_frame");
-  pso->next_frame = RNA_int_get(op->ptr, "next_frame");
+  pso->prev_frame = RNA_int_get(op_ptr, "prev_frame");
+  pso->next_frame = RNA_int_get(op_ptr, "next_frame");
 
   /* Get the set of properties/axes that can be operated on. */
-  pso->channels = RNA_enum_get<ePoseSlide_Channels>(op->ptr, "channels");
-  pso->axis_mutability = RNA_enum_get<ed::AxisMutable>(op->ptr, "axis_lock");
+  pso->channels = RNA_enum_get<ePoseSlide_Channels>(op_ptr, "channels");
+  pso->axis_mutability = RNA_enum_get<ed::AxisMutable>(op_ptr, "axis_lock");
 
   pso->slider = ED_slider_create(C);
-  ED_slider_factor_set(pso->slider, RNA_float_get(op->ptr, "factor"));
+  ED_slider_factor_set(pso->slider, RNA_float_get(op_ptr, "factor"));
 
   /* For each Pose-Channel which gets affected, get the F-Curves for that channel
    * and set the relevant transform flags. */
@@ -286,17 +288,20 @@ static int pose_slide_init(bContext *C, wmOperator *op, ePoseSlide_Modes mode)
     pso->overlay_flag = v3d->overlay.flag;
   }
 
+  return pso;
+}
+
+/** Operator custom-data initialization. */
+static int pose_slide_init(bContext *C, wmOperator *op, ePoseSlide_Modes mode)
+{
+  op->customdata = pose_slide_data_create(C, op->ptr, mode);
+
   /* Return status is whether we've got all the data we were requested to get. */
   return 1;
 }
 
-/**
- * Exiting the operator (free data).
- */
-static void pose_slide_exit(bContext *C, wmOperator *op)
+static void pose_slide_data_free(bContext *C, tPoseSlideOp *pso)
 {
-  tPoseSlideOp *pso = static_cast<tPoseSlideOp *>(op->customdata);
-
   ED_slider_destroy(C, pso->slider);
 
   /* Hide Bone Overlay. */
@@ -313,6 +318,14 @@ static void pose_slide_exit(bContext *C, wmOperator *op)
 
   /* Free data itself. */
   MEM_delete(pso);
+}
+
+/**
+ * Exiting the operator (free data).
+ */
+static void pose_slide_exit(bContext *C, wmOperator *op)
+{
+  pose_slide_data_free(C, static_cast<tPoseSlideOp *>(op->customdata));
 
   /* Cleanup. */
   op->customdata = nullptr;
@@ -808,16 +821,11 @@ static void pose_slide_draw_status(bContext *C, tPoseSlideOp *pso)
 }
 
 /**
- * Common code for invoke() methods.
+ * Find the keyframes on both sides of the current frame.
+ * \return False if there are no keyframes.
  */
-static wmOperatorStatus pose_slide_invoke_common(bContext *C, wmOperator *op, const wmEvent *event)
+static bool pose_slide_frame_range_from_keyframes(tPoseSlideOp *pso)
 {
-  wmWindow *win = CTX_wm_window(C);
-
-  tPoseSlideOp *pso = static_cast<tPoseSlideOp *>(op->customdata);
-
-  ED_slider_init(pso->slider, event);
-
   /* For each link, add all its keyframes to the search tree. */
   for (SlideSubject &slide_subject : pso->slide_subjects) {
     /* Do this for each F-Curve. */
@@ -827,12 +835,9 @@ static wmOperatorStatus pose_slide_invoke_common(bContext *C, wmOperator *op, co
     }
   }
 
-  /* Cancel if no keyframes found. */
   ED_keylist_prepare_for_direct_access(pso->keylist);
   if (ED_keylist_is_empty(pso->keylist)) {
-    BKE_report(op->reports, RPT_ERROR, "No keyframes to slide between");
-    pose_slide_exit(C, op);
-    return OPERATOR_CANCELLED;
+    return false;
   }
 
   float current_frame = float(pso->current_frame);
@@ -848,19 +853,15 @@ static wmOperatorStatus pose_slide_invoke_common(bContext *C, wmOperator *op, co
     /* New set the frames. */
     /* Previous frame. */
     pso->prev_frame = (pk) ? (pk->cfra) : (pso->current_frame - 1);
-    RNA_int_set(op->ptr, "prev_frame", pso->prev_frame);
     /* Next frame. */
     pso->next_frame = (nk) ? (nk->cfra) : (pso->current_frame + 1);
-    RNA_int_set(op->ptr, "next_frame", pso->next_frame);
   }
   else {
     /* Current frame itself is a keyframe, so just take keyframes on either side. */
     /* Previous frame. */
     pso->prev_frame = (ak->prev) ? (ak->prev->cfra) : (pso->current_frame - 1);
-    RNA_int_set(op->ptr, "prev_frame", pso->prev_frame);
     /* Next frame. */
     pso->next_frame = (ak->next) ? (ak->next->cfra) : (pso->current_frame + 1);
-    RNA_int_set(op->ptr, "next_frame", pso->next_frame);
   }
 
   /* Apply NLA mapping corrections so the frame look-ups work. */
@@ -869,6 +870,28 @@ static wmOperatorStatus pose_slide_invoke_common(bContext *C, wmOperator *op, co
     object_range.prev_frame = BKE_nla_tweakedit_remap(adt, pso->prev_frame, NLATIME_CONVERT_UNMAP);
     object_range.next_frame = BKE_nla_tweakedit_remap(adt, pso->next_frame, NLATIME_CONVERT_UNMAP);
   }
+  return true;
+}
+
+/**
+ * Common code for invoke() methods.
+ */
+static wmOperatorStatus pose_slide_invoke_common(bContext *C, wmOperator *op, const wmEvent *event)
+{
+  wmWindow *win = CTX_wm_window(C);
+
+  tPoseSlideOp *pso = static_cast<tPoseSlideOp *>(op->customdata);
+
+  ED_slider_init(pso->slider, event);
+
+  /* Cancel if no keyframes found. */
+  if (!pose_slide_frame_range_from_keyframes(pso)) {
+    BKE_report(op->reports, RPT_ERROR, "No keyframes to slide between");
+    pose_slide_exit(C, op);
+    return OPERATOR_CANCELLED;
+  }
+  RNA_int_set(op->ptr, "prev_frame", pso->prev_frame);
+  RNA_int_set(op->ptr, "next_frame", pso->next_frame);
 
   /* Initial apply for operator. */
   /* TODO: need to calculate factor for initial round too. */
@@ -1156,6 +1179,91 @@ static wmOperatorStatus pose_slide_exec_common(bContext *C, wmOperator *op, tPos
   pose_slide_exit(C, op);
 
   return OPERATOR_FINISHED;
+}
+
+/** Sliding with something else than the mouse, see #ED_pose_slide_begin. */
+struct PoseSlideSession {
+  tPoseSlideOp *pso;
+  /** The pose was changed, the factor of the slider is the one it shows. */
+  bool is_changed = false;
+};
+
+PoseSlideSession *ED_pose_slide_begin(bContext *C, const PoseSlideType type, ReportList *reports)
+{
+  if (!pose_slide_poll(C)) {
+    return nullptr;
+  }
+  const char *idname = "";
+  ePoseSlide_Modes mode = POSESLIDE_BREAKDOWN;
+  switch (type) {
+    case PoseSlideType::Breakdown:
+      idname = "POSE_OT_breakdown";
+      mode = POSESLIDE_BREAKDOWN;
+      break;
+    case PoseSlideType::Push:
+      idname = "POSE_OT_push";
+      mode = POSESLIDE_PUSH;
+      break;
+    case PoseSlideType::Relax:
+      idname = "POSE_OT_relax";
+      mode = POSESLIDE_RELAX;
+      break;
+    case PoseSlideType::BlendToNeighbor:
+      idname = "POSE_OT_blend_to_neighbor";
+      mode = POSESLIDE_BLEND;
+      break;
+  }
+  PointerRNA ptr = WM_operator_properties_create(idname);
+  /* Without an area nothing is drawn into its header, and it may close while sliding. */
+  ScrArea *area = CTX_wm_area(C);
+  ARegion *region = CTX_wm_region(C);
+  CTX_wm_area_set(C, nullptr);
+  tPoseSlideOp *pso = pose_slide_data_create(C, &ptr, mode);
+  CTX_wm_area_set(C, area);
+  CTX_wm_region_set(C, region);
+  WM_operator_properties_free(&ptr);
+  if (!pose_slide_frame_range_from_keyframes(pso)) {
+    BKE_report(reports, RPT_WARNING, "No keyframes to slide between");
+    pose_slide_data_free(C, pso);
+    return nullptr;
+  }
+  ED_slider_allow_overshoot_set(pso->slider, false, false);
+  PoseSlideSession *session = MEM_new<PoseSlideSession>(__func__);
+  session->pso = pso;
+  return session;
+}
+
+void ED_pose_slide_update(bContext *C, PoseSlideSession *session, const float factor)
+{
+  tPoseSlideOp *pso = session->pso;
+  if (session->is_changed && ED_slider_factor_get(pso->slider) == factor) {
+    return;
+  }
+  ED_slider_factor_set(pso->slider, factor);
+  pose_slide_reset(pso);
+  pose_slide_apply(C, pso);
+  session->is_changed = true;
+}
+
+void ED_pose_slide_end(bContext *C, PoseSlideSession *session, const PoseSlideEnd end)
+{
+  tPoseSlideOp *pso = session->pso;
+  if (session->is_changed && end != PoseSlideEnd::Discard) {
+    if (end == PoseSlideEnd::Confirm) {
+      /* Without a keyframe the new pose would be lost with the next change of the frame. */
+      ToolSettings *ts = pso->scene->toolsettings;
+      const auto autokey_mode = ts->autokey_mode;
+      ts->autokey_mode = AUTOKEY_MODE_NORMAL;
+      pose_slide_autoKeyframe(C, pso);
+      ts->autokey_mode = autokey_mode;
+    }
+    else {
+      pose_slide_reset(pso);
+      pose_slide_refresh(C, pso);
+    }
+  }
+  pose_slide_data_free(C, pso);
+  MEM_delete(session);
 }
 
 /**

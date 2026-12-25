@@ -222,6 +222,19 @@ class PaintOperation : public GreasePencilStrokeOperation {
   /** Point index of the last valid stroke placement. */
   std::optional<int> last_stroke_placement_point_;
 
+  /**
+   * Drawing in space in VR: the points are where the hand was, instead of on a plane or surface
+   * the screen space coordinates are projected to (see #InputSample::world_position). The screen
+   * space coordinates are only used for the direction of the stroke in the view then.
+   */
+  bool is_in_space_ = false;
+  /** Positions of all points in layer space, before smoothing. */
+  Vector<float3> space_coords_orig_;
+  /** Location of the first point: the size of the brush doesn't change with the depth. */
+  float3 space_start_location_ = float3(0.0f);
+  /** Size of a pixel at the start of the stroke, in layer space. */
+  float space_pixel_size_ = 1.0f;
+
   /** Direction the pen is moving in smoothed over time. */
   float2 smoothed_pen_direction_ = float2(0.0f);
 
@@ -327,7 +340,19 @@ struct PaintOperationExecutor {
     const ARegion *region = CTX_wm_region(&C);
 
     float3 start_location;
-    if (self.placement_.use_project_to_stroke() || self.placement_.use_project_to_surface()) {
+    if (self.is_in_space_) {
+      start_location = math::transform_point(math::invert(self.placement_.to_world_space()),
+                                             *start_sample.world_position);
+      self.space_coords_orig_.append(start_location);
+      self.space_start_location_ = start_location;
+      const float pixel_size_world = ED_view3d_pixel_size_no_ui_scale(
+          rv3d, *start_sample.world_position);
+      self.space_pixel_size_ = math::max(
+          pixel_size_world /
+              math::max(math::average(math::to_scale(self.placement_.to_world_space())), 1e-8f),
+          1e-8f);
+    }
+    else if (self.placement_.use_project_to_stroke() || self.placement_.use_project_to_surface()) {
       const std::optional<float> depth = self.placement_.get_depth(start_coords);
       if (depth) {
         start_location = self.placement_.place(start_coords, *depth);
@@ -633,6 +658,72 @@ struct PaintOperationExecutor {
     }
   }
 
+  /**
+   * The same as #active_smoothing and #active_jitter, but for the positions in space. Fitting a
+   * curve is only possible in two dimensions, so this only blurs the last part of the stroke.
+   */
+  void smoothing_and_jitter_in_space(PaintOperation &self,
+                                     const RegionView3D &rv3d,
+                                     const int new_points_num,
+                                     const float brush_radius_px,
+                                     const float pressure,
+                                     MutableSpan<float3> curve_positions)
+  {
+    const Span<float3> coords = self.space_coords_orig_;
+    BLI_assert(coords.size() == curve_positions.size());
+
+    /* Jitter to the side of the stroke in the plane of the view, as offset in layer space. */
+    const bool use_jitter = use_settings_random_ && settings_->draw_jitter > 0.0f;
+    float2 cotangent(0.0f);
+    float jitter_radius_px = 0.0f;
+    if (use_jitter) {
+      const float jitter_factor = (settings_->flag & GP_BRUSH_USE_JITTER_PRESSURE) ?
+                                      BKE_curvemapping_evaluateF(
+                                          settings_->curve_jitter, 0, pressure) :
+                                      1.0f;
+      const float2 tangent = math::normalize(self.smoothed_pen_direction_);
+      cotangent = float2(-tangent.y, tangent.x);
+      jitter_radius_px = settings_->draw_jitter * jitter_factor * brush_radius_px;
+    }
+    for ([[maybe_unused]] const int _ : IndexRange(new_points_num)) {
+      const float rand = use_jitter ? self.rng_.get_float() * 2.0f - 1.0f : 0.0f;
+      self.screen_space_jitter_offsets_.append(cotangent * rand * jitter_radius_px);
+    }
+
+    /* Smooth over a fixed length of the stroke, however far the points are apart. The points in
+     * front of the window don't change any more. */
+    constexpr float smooth_length_px = 12.0f;
+    constexpr int max_iterations = 24;
+    const float spacing_px = math::max(math::distance(coords.last(), coords.last(new_points_num)) /
+                                           (float(new_points_num) * self.space_pixel_size_),
+                                       0.5f);
+    const int iterations = math::clamp(
+        int(math::round(smooth_length_px / spacing_px)), 2, max_iterations);
+    const IndexRange all = coords.index_range();
+    const IndexRange window = all.take_back(new_points_num + max_iterations);
+    /* Everything the points in the window depend on. */
+    const IndexRange context = all.take_back(new_points_num + 2 * max_iterations);
+    Array<float3> smoothed(coords.slice(context));
+    if (settings_->active_smooth > 0.0f && context.size() > 2) {
+      geometry::gaussian_blur_1D(
+          coords.slice(context),
+          iterations,
+          VArray<float>::from_single(settings_->active_smooth, context.size()),
+          false,
+          true,
+          false,
+          smoothed.as_mutable_span());
+    }
+
+    const float3x3 world_to_layer = float3x3(math::invert(self.placement_.to_world_space()));
+    const float3 view_x = math::normalize(world_to_layer * float3(rv3d.viewinv[0]));
+    const float3 view_y = math::normalize(world_to_layer * float3(rv3d.viewinv[1]));
+    for (const int i : window) {
+      const float2 jitter = self.screen_space_jitter_offsets_[i] * self.space_pixel_size_;
+      curve_positions[i] = smoothed[i - context.start()] + view_x * jitter.x + view_y * jitter.y;
+    }
+  }
+
   void active_jitter(PaintOperation &self,
                      const int new_points_num,
                      const float brush_radius_px,
@@ -689,7 +780,11 @@ struct PaintOperationExecutor {
 
     const float2 coords = extension_sample.mouse_position;
     float3 position;
-    if (self.placement_.use_project_to_stroke() || self.placement_.use_project_to_surface()) {
+    if (self.is_in_space_) {
+      position = math::transform_point(math::invert(self.placement_.to_world_space()),
+                                       *extension_sample.world_position);
+    }
+    else if (self.placement_.use_project_to_stroke() || self.placement_.use_project_to_surface()) {
       const std::optional<float> depth = self.stroke_placement_depths_.is_empty() ?
                                              std::nullopt :
                                              self.stroke_placement_depths_.last();
@@ -704,19 +799,24 @@ struct PaintOperationExecutor {
       position = self.placement_.project(coords);
     }
 
+    /* In space the size stays the same when the hand moves towards the view or away from it. */
+    const float3 size_position = self.is_in_space_ ? self.space_start_location_ : position;
     float radius = ed::greasepencil::radius_from_input_sample(rv3d,
                                                               region,
                                                               paint,
                                                               brush_,
                                                               extension_sample.pressure,
-                                                              position,
+                                                              size_position,
                                                               self.placement_.to_world_space(),
                                                               settings_);
     float opacity = ed::greasepencil::opacity_from_input_sample(
         extension_sample.pressure, paint, brush_, settings_);
 
     const float brush_radius_px = brush_radius_to_pixel_radius(
-        rv3d, &paint, brush_, math::transform_point(self.placement_.to_world_space(), position));
+        rv3d,
+        &paint,
+        brush_,
+        math::transform_point(self.placement_.to_world_space(), size_position));
 
     bke::CurvesGeometry &curves = self.drawing_->strokes_for_write();
     OffsetIndices<int> points_by_curve = curves.points_by_curve();
@@ -785,8 +885,12 @@ struct PaintOperationExecutor {
     }
 
     /* Overwrite last point if it's very close. */
-    const float distance_px = math::distance(coords, prev_coords);
-    constexpr float point_override_threshold_px = 2.0f;
+    const float distance_px = self.is_in_space_ ?
+                                  math::distance(position, self.space_coords_orig_.last()) /
+                                      self.space_pixel_size_ :
+                                  math::distance(coords, prev_coords);
+    /* The view is further away from the tip than eyes are from what the hand draws. */
+    const float point_override_threshold_px = self.is_in_space_ ? 1.0f : 2.0f;
     if (distance_px < point_override_threshold_px) {
       self.accum_distance_ += distance_px;
       /* Don't move the first point of the stroke. */
@@ -926,6 +1030,13 @@ struct PaintOperationExecutor {
     for (float2 new_position : new_screen_space_coords) {
       self.screen_space_curve_fitted_coords_.append(Vector<float2>({new_position}));
     }
+    if (self.is_in_space_) {
+      Array<float3> new_space_coords(new_points_num);
+      linear_interpolation<float3>(
+          float3(self.space_coords_orig_.last()), position, new_space_coords);
+      self.space_coords_orig_.extend(new_space_coords);
+      new_positions.copy_from(new_space_coords);
+    }
     if (self.placement_.use_project_to_stroke() || self.placement_.use_project_to_surface()) {
       const std::optional<float> last_depth = self.stroke_placement_depths_.is_empty() ?
                                                   std::nullopt :
@@ -937,7 +1048,15 @@ struct PaintOperationExecutor {
     constexpr int64_t min_active_smoothing_points_num = 8;
     const IndexRange smooth_window = self.screen_space_coords_orig_.index_range().drop_front(
         self.active_smooth_start_index_);
-    if (smooth_window.size() < min_active_smoothing_points_num) {
+    if (self.is_in_space_) {
+      this->smoothing_and_jitter_in_space(self,
+                                          *rv3d,
+                                          new_points_num,
+                                          brush_radius_px,
+                                          extension_sample.pressure,
+                                          positions.slice(curves.points_by_curve()[active_curve]));
+    }
+    else if (smooth_window.size() < min_active_smoothing_points_num) {
       if (self.placement_.use_project_to_stroke() || self.placement_.use_project_to_surface()) {
         const Span<std::optional<float>> new_depths =
             self.stroke_placement_depths_.as_mutable_span().take_back(new_points_num);
@@ -964,7 +1083,10 @@ struct PaintOperationExecutor {
     /* Jitter uses smoothed coordinates as input. In case smoothing is not applied these are the
      * unsmoothed original coordinates. */
     MutableSpan<float3> curve_positions = positions.slice(curves.points_by_curve()[active_curve]);
-    if (use_settings_random_ && settings_->draw_jitter > 0.0f) {
+    if (self.is_in_space_) {
+      /* Done already. */
+    }
+    else if (use_settings_random_ && settings_->draw_jitter > 0.0f) {
       this->active_jitter(self,
                           new_points_num,
                           brush_radius_px,
@@ -1257,6 +1379,10 @@ void PaintOperation::on_stroke_begin(const bContext &C, const InputSample &start
   /* Delta time starts at 0. */
   delta_time_ = 0.0f;
 
+  /* Drawing on a surface or on other strokes in VR works along the ray instead. */
+  is_in_space_ = start_sample.world_position.has_value() && !placement_.use_project_to_stroke() &&
+                 !placement_.use_project_to_surface();
+
   PaintOperationExecutor executor{*scene_};
   executor.process_start_sample(*this, C, start_sample, material_index, use_stroke, use_fill);
 
@@ -1267,6 +1393,11 @@ void PaintOperation::on_stroke_begin(const bContext &C, const InputSample &start
 void PaintOperation::on_stroke_extended(const bContext &C, const InputSample &extension_sample)
 {
   GreasePencil *grease_pencil = id_cast<GreasePencil *>(object_->data);
+
+  if (is_in_space_ && !extension_sample.world_position) {
+    /* The hand is not tracked or doesn't draw any more. */
+    return;
+  }
 
   PaintOperationExecutor executor{*scene_};
   executor.execute(*this, C, extension_sample);
@@ -1344,9 +1475,11 @@ static void subdivide_stroke(bke::greasepencil::Drawing &drawing,
   curves = geometry::subdivide_curves(curves, stroke, cuts);
 }
 
+/** \param is_in_space: \a epsilon is a distance in layer space instead of pixels. */
 static void simplify_stroke(bke::greasepencil::Drawing &drawing,
                             const float epsilon,
-                            const int active_curve)
+                            const int active_curve,
+                            const bool is_in_space)
 {
   const bke::CurvesGeometry &curves = drawing.strokes();
   const bke::AttributeAccessor attributes = curves.attributes();
@@ -1360,11 +1493,20 @@ static void simplify_stroke(bke::greasepencil::Drawing &drawing,
 
   Array<bool> points_to_delete_arr(drawing.strokes().points_num(), false);
   points_to_delete_arr.as_mutable_span().slice(points).fill(true);
-  geometry::curve_simplify(curves.positions().slice(points),
-                           curves.cyclic()[active_curve],
-                           epsilon,
-                           screen_space_positions,
-                           points_to_delete_arr.as_mutable_span().slice(points));
+  if (is_in_space) {
+    geometry::curve_simplify(curves.positions().slice(points),
+                             curves.cyclic()[active_curve],
+                             epsilon,
+                             curves.positions().slice(points),
+                             points_to_delete_arr.as_mutable_span().slice(points));
+  }
+  else {
+    geometry::curve_simplify(curves.positions().slice(points),
+                             curves.cyclic()[active_curve],
+                             epsilon,
+                             screen_space_positions,
+                             points_to_delete_arr.as_mutable_span().slice(points));
+  }
 
   IndexMaskMemory memory;
   const IndexMask points_to_delete = IndexMask::from_bools(points_to_delete_arr, memory);
@@ -1433,7 +1575,8 @@ static void outline_stroke(bke::greasepencil::Drawing &drawing,
                            const ed::greasepencil::DrawingPlacement &placement,
                            const float outline_radius,
                            const int material_index,
-                           const bool on_back)
+                           const bool on_back,
+                           const bool reproject)
 {
   /* Get the outline stroke (single curve). */
   bke::CurvesGeometry outline = ed::greasepencil::create_curves_outline(
@@ -1446,7 +1589,9 @@ static void outline_stroke(bke::greasepencil::Drawing &drawing,
       material_index);
 
   /* Reproject the outline onto the drawing placement. */
-  placement.reproject(outline.positions(), outline.positions_for_write());
+  if (reproject) {
+    placement.reproject(outline.positions(), outline.positions_for_write());
+  }
 
   /* Remove the original stroke. */
   drawing.strokes_for_write().remove_curves(IndexRange::from_single(active_curve), {});
@@ -1714,8 +1859,10 @@ void PaintOperation::on_stroke_done(const bContext &C)
   BrushGpencilSettings *settings = brush->gpencil_settings;
   const bool on_back = (scene_->toolsettings->gpencil_flags & GP_TOOL_FLAG_PAINT_ONBACK) != 0;
   const bool do_post_processing = (settings->flag & GP_BRUSH_GROUP_SETTINGS) != 0;
+  /* End points are only close to each other in the view, not in space. */
   const bool do_automerge_endpoints = (scene_->toolsettings->gpencil_flags &
-                                       GP_TOOL_FLAG_AUTOMERGE_STROKE) != 0;
+                                       GP_TOOL_FLAG_AUTOMERGE_STROKE) != 0 &&
+                                      !is_in_space_;
   const bool use_fill = (settings->flag2 & GP_BRUSH_USE_FILL) != 0;
   const bool hide_fill_while_drawing = (settings->flag & GP_BRUSH_DISSABLE_LASSO) != 0;
 
@@ -1759,9 +1906,14 @@ void PaintOperation::on_stroke_done(const bContext &C)
       smooth_stroke(drawing, settings->draw_smoothfac, settings->draw_smoothlvl, active_curve);
     }
     if (settings->simplify_px > 0.0f) {
-      simplify_stroke(drawing, settings->simplify_px, active_curve);
+      simplify_stroke(drawing,
+                      is_in_space_ ? settings->simplify_px * space_pixel_size_ :
+                                     settings->simplify_px,
+                      active_curve,
+                      is_in_space_);
     }
-    if ((settings->flag & GP_BRUSH_TRIM_STROKE) != 0) {
+    /* Strokes in space only cross themselves in the view, but don't touch. */
+    if ((settings->flag & GP_BRUSH_TRIM_STROKE) != 0 && !is_in_space_) {
       trim_stroke_ends(drawing, active_curve, on_back);
     }
     if ((scene_->toolsettings->gpencil_flags & GP_TOOL_FLAG_CREATE_WEIGHTS) != 0) {
@@ -1781,7 +1933,8 @@ void PaintOperation::on_stroke_done(const bContext &C)
                      placement_,
                      outline_radius,
                      material_index,
-                     on_back);
+                     on_back,
+                     !is_in_space_);
     }
     if (settings->curve_type != CURVE_TYPE_POLY) {
       convert_stroke_type(

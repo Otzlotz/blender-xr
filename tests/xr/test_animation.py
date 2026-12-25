@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 
 """
-Animation and camera in VR. PART=base,anim,record,timeline,camera,radial,exit
+Animation and camera in VR. PART=base,anim,record,timeline,camera,radial,scrub,slide,path,exit
 
 See README.md.
 """
@@ -12,7 +12,7 @@ from mathutils import Vector, Quaternion, Matrix
 
 SRC = os.environ["BLENDER_SRC"] + "/source/blender/windowmanager/xr/intern/"
 D = os.environ["XR_STATE_DIR"]
-PART = os.environ.get("PART", "base,anim,record,timeline,camera,radial,exit").split(",")
+PART = os.environ.get("PART", "base,anim,record,timeline,camera,radial,scrub,slide,path,exit").split(",")
 STEPS, RES, CTX = [], {}, {}
 INP = {"trigger": False, "grip": False, "context": False, "offset": (0.0, 0.0, 0.0)}
 
@@ -293,9 +293,10 @@ if "camera" in PART:
     expect("preview_shown", lambda st: ("camera" in st["panels"], list(st["panels"])))
 
     def persp(st):
-        w = win_of('VIEW_3D')
-        s = w.screen.areas[0].spaces[0]
-        return s.region_3d.view_perspective == 'CAMERA' and s.camera == scene_().camera, (s.region_3d.view_perspective, s.region_3d.view_camera_zoom)
+        # The tool window is open as well, for the gizmos of the selected camera.
+        views = [w.screen.areas[0].spaces[0] for w in bpy.context.window_manager.windows[1:]
+                 if w.screen.areas[0].type == 'VIEW_3D']
+        return any(s.region_3d.view_perspective == 'CAMERA' and s.camera == scene_().camera for s in views), [s.region_3d.view_perspective for s in views]
     expect("preview_through_camera", persp)
     cmd("MENU_ITEM_TOOL_WINDOW", 2.0)
     expect("tool_window_separate", lambda st: ("camera" in st["panels"] and "tool" in st["panels"], list(st["panels"])))
@@ -373,13 +374,220 @@ if "radial" in PART:
     expect("radial_insert_closes", lambda st: (not st["radial"] and len(keys()) == 1, keys()))
     step(lambda: bpy.ops.wm.xr_debug_gesture(stick_on=False))
 
+# --- Time and poses with the movement of the hand -------------------------------------------------
+
+TOOL_SCRUB, TOOL_BREAKDOWN, TOOL_PUSH, TOOL_RELAX, TOOL_BLEND = 101, 102, 103, 104, 105
+FRAME, RANGE = 0.005, 0.3  # Meters for one frame, and for 0 to 100 %.
+THRESHOLD = 0.016
+
+
+def hand_tool(tool):
+    bpy.ops.wm.xr_debug_action(idname="", user_path="/user/hand/right", hand_tool=tool)
+
+
+def pull(*meters, wait=0.7):
+    """Press and pull to the right as seen by the viewer, the first centimeters only start it."""
+    def move(m):
+        return lambda: inp(offset=tuple(CTX["right"] * m))
+    step(lambda: CTX.update(right=Quaternion(inp()["viewer_quat"]) @ Vector((1, 0, 0))), 0.05)
+    do(trigger=True)
+    for m in (THRESHOLD, *(THRESHOLD + m for m in meters)):
+        step(move(m), wait)
+
+
+def let_go():
+    do(trigger=False)
+    do(offset=(0.0, 0.0, 0.0))
+
+
+def cancel():
+    do(context=True)
+    do(context=False)
+
+
+def undo():
+    with bpy.context.temp_override(window=bpy.context.window_manager.windows[0]):
+        bpy.ops.ed.undo()
+
+
+def new_rig():
+    """A bone that turns from 0 to 90 degrees between the frames 1 and 21."""
+    pose()
+    if bpy.context.object and bpy.context.object.mode != 'OBJECT':
+        bpy.ops.object.mode_set(mode='OBJECT')
+    for ob in list(bpy.data.objects):
+        bpy.data.objects.remove(ob)
+    bpy.ops.object.armature_add(location=CTX["loc"] + CTX["dir"] * 0.8 - Vector((0, 0, 0.15)))
+    ob = bpy.context.object
+    ob.name = "Rig"
+    ob.scale = (0.3, 0.3, 0.3)
+    bpy.ops.object.mode_set(mode='POSE')
+    bone().rotation_mode = 'XYZ'
+    bone().select = True
+    for frame, angle in ((1, 0.0), (21, 90.0)):
+        bone().rotation_euler.x = math.radians(angle)
+        bone().keyframe_insert("rotation_euler", frame=frame)
+    for f in rig_curves():
+        for k in f.keyframe_points:
+            k.interpolation = 'LINEAR'
+    scene_().frame_start, scene_().frame_end = 1, 40
+    scene_().frame_set(11)
+    hand_tool(0)
+    bpy.ops.ed.undo_push(message="setup")
+
+
+def bone():
+    return bpy.data.objects["Rig"].pose.bones[0]
+
+
+def angle():
+    return math.degrees(bone().rotation_euler.x)
+
+
+def rig_curves():
+    return [f for f in bpy.data.objects["Rig"].animation_data.action.layers[0].strips[0].channelbags[0].fcurves]
+
+
+def rig_keys():
+    return [(k.co[0], round(math.degrees(k.co[1]), 1)) for k in [f for f in rig_curves() if f.data_path.endswith("rotation_euler")][0].keyframe_points]
+
+
+if "scrub" in PART:
+    step(new_rig, 1.0)
+    step(lambda: hand_tool(TOOL_SCRUB))
+    pull(FRAME * 5)
+    expect("air_scrub", lambda st: (st["frame"] == 16 and abs(angle() - 67.5) < 0.1 and st["motion"] == "Frame 16", (st["frame"], angle(), st["motion"])))
+    step(lambda: inp(offset=tuple(CTX["right"] * 1.0)))
+    expect("air_scrub_stops_at_end", lambda st: (st["frame"] == 40, st["frame"]))
+    step(lambda: inp(offset=tuple(CTX["right"] * -1.0)))
+    expect("air_scrub_stops_at_start", lambda st: (st["frame"] == 1, st["frame"]))
+    cancel()
+    expect("air_scrub_cancel", lambda st: (st["frame"] == 11 and abs(angle() - 45.0) < 0.1 and st["motion"] == "", (st["frame"], angle(), st["motion"])))
+    let_go()
+    pull(FRAME * 3)
+    let_go()
+    expect("air_scrub_stays", lambda st: (st["frame"] == 14, st["frame"]))
+    step(undo, 1.0)
+    expect("air_scrub_undo", lambda st: (st["frame"] == 11, st["frame"]))
+    # Passing the keyframe at 21 is felt.
+    pull(FRAME * 8)
+    step(lambda: CTX.update(haptic=sum(inp()["haptic"])), 0.05)
+    step(lambda: inp(offset=tuple(CTX["right"] * (THRESHOLD + FRAME * 12))))
+    expect("air_scrub_keyframe_felt", lambda st: (sum(st["haptic"]) > CTX["haptic"] and st["frame"] == 23, (st["frame"], st["haptic"], CTX["haptic"])))
+    let_go()
+    # B/Y held is Shift: only the keyframes.
+    step(new_rig, 1.0)
+    step(lambda: hand_tool(TOOL_SCRUB))
+    do(context=True, wait=1.0)
+    pull(FRAME * 7)
+    expect("air_scrub_shift_keyframes", lambda st: (st["frame"] == 21, (st["frame"], st["motion"])))
+    let_go()
+    do(context=False)
+    # The playback stops.
+    step(new_rig, 1.0)
+    step(lambda: hand_tool(TOOL_SCRUB))
+    cmd("COMMAND_ANIM_PLAY", 1.0)
+    pull(FRAME * 3)
+    expect("air_scrub_stops_playback", lambda st: (not st["playing"], st["frame"]))
+    let_go()
+    # A tap still selects.
+    step(new_rig, 1.0)
+
+    def deselect():
+        scene_().frame_set(1)  # The ray hits the bone.
+        bone().select = False
+    step(deselect, 1.0)
+    step(lambda: hand_tool(TOOL_SCRUB))
+    do(trigger=True)
+    do(trigger=False)
+    expect("air_scrub_tap_selects", lambda st: (bone().select and st["frame"] == 1, (bone().select, st["frame"])))
+
+if "slide" in PART:
+    # (tool, distance, angle, label). At 11 the pose is 45 degrees, between 0 and 90.
+    for name, tool, dist, want in (
+            ("breakdown_next", TOOL_BREAKDOWN, RANGE * 0.25, 67.5),
+            ("breakdown_previous", TOOL_BREAKDOWN, -RANGE * 0.25, 22.5),
+            ("breakdown_end", TOOL_BREAKDOWN, RANGE * 0.7, 90.0),
+            ("blend_next", TOOL_BLEND, RANGE * 0.25, 67.5),
+            ("blend_previous", TOOL_BLEND, -RANGE * 0.25, 22.5)):
+        step(new_rig, 1.0)
+        step(lambda tool=tool: hand_tool(tool))
+        if dist > 0:
+            pull(dist)
+        else:
+            # The threshold is passed to the left.
+            step(lambda: CTX.update(right=Quaternion(inp()["viewer_quat"]) @ Vector((1, 0, 0))), 0.05)
+            do(trigger=True)
+            step(lambda: inp(offset=tuple(CTX["right"] * -THRESHOLD)))
+            step(lambda d=dist: inp(offset=tuple(CTX["right"] * (d - THRESHOLD))))
+        expect("%s_pose" % name, lambda st, want=want: (abs(angle() - want) < 1.0 and "%" in st["motion"] and len(rig_keys()) == 2, (angle(), st["motion"], rig_keys())))
+        let_go()
+        expect("%s_key" % name, lambda st, want=want: (len(rig_keys()) == 3 and rig_keys()[1][0] == 11.0 and abs(rig_keys()[1][1] - want) < 1.0 and not scene_().tool_settings.use_keyframe_insert_auto, rig_keys()))
+        step(undo, 1.0)
+        expect("%s_undo" % name, lambda st: (len(rig_keys()) == 2 and abs(angle() - 45.0) < 0.1, (rig_keys(), angle())))
+    step(lambda: hand_tool(TOOL_BREAKDOWN))
+    pull(RANGE * 0.25)
+    cancel()
+    expect("breakdown_cancel", lambda st: (len(rig_keys()) == 2 and abs(angle() - 45.0) < 0.1 and st["motion"] == "", (rig_keys(), angle(), st["motion"])))
+    let_go()
+    expect("breakdown_cancel_no_key", lambda st: (len(rig_keys()) == 2, rig_keys()))
+
+    # Push away from the breakdown, relax towards it: the pose of 11 is changed to 60.
+    for name, tool, test in (("push", TOOL_PUSH, lambda a: a > 62.0), ("relax", TOOL_RELAX, lambda a: 45.0 <= a < 58.0)):
+        def off(tool=tool):
+            new_rig()
+            bone().rotation_euler.x = math.radians(60.0)
+            bone().keyframe_insert("rotation_euler", frame=11)
+            scene_().frame_set(11)
+            hand_tool(tool)
+            bpy.ops.ed.undo_push(message="setup")
+        step(off, 1.0)
+        pull(RANGE * 0.5)
+        expect("%s_pose" % name, lambda st, test=test: (test(angle()), (angle(), st["motion"])))
+        let_go()
+        expect("%s_key" % name, lambda st, test=test: (test(rig_keys()[1][1]), rig_keys()))
+
+    # Without keyframes there is nothing to mix.
+    def no_keys():
+        new_rig()
+        bpy.data.objects["Rig"].animation_data_clear()
+        hand_tool(TOOL_BREAKDOWN)
+    step(no_keys, 1.0)
+    pull(RANGE * 0.25)
+    expect("breakdown_without_keys", lambda st: (st["motion"] == "", st["motion"]))
+    let_go()
+    # The tool goes away with the mode.
+    step(new_rig, 1.0)
+    cmd("MENU_ITEM_MOTION_BREAKDOWN")
+    expect("menu_breakdown", lambda st: (st["hand_tool"] == TOOL_BREAKDOWN, st["hand_tool"]))
+    cmd("MENU_ITEM_MOTION_BREAKDOWN")
+    expect("menu_breakdown_again_puts_away", lambda st: (st["hand_tool"] == 0, st["hand_tool"]))
+
+if "path" in PART:
+    step(new_rig, 1.0)
+    cmd("COMMAND_MOTION_PATH_CALCULATE", 1.5)
+    expect("path_calculated", lambda st: (bone().motion_path is not None and len(bone().motion_path.points) >= 20, bone().motion_path and len(bone().motion_path.points)))
+    shot("motion_path")
+    step(lambda: scene_().frame_set(5), 1.0)
+    cmd("COMMAND_MOTION_PATH_UPDATE", 1.5)
+    expect("path_updated", lambda st: (bone().motion_path is not None, ""))
+    cmd("COMMAND_MOTION_PATH_CLEAR", 1.5)
+    expect("path_cleared", lambda st: (bone().motion_path is None, ""))
+    # Mirror X and pasting the flipped pose.
+    cmd("COMMAND_ARMATURE_MIRROR_X")
+    expect("mirror_x_on", lambda st: (bpy.data.objects["Rig"].pose.use_mirror_x, ""))
+    cmd("COMMAND_ARMATURE_MIRROR_X")
+    expect("mirror_x_off", lambda st: (not bpy.data.objects["Rig"].pose.use_mirror_x, ""))
+
+
 if "exit" in PART:
     step(new_cube, 1.0)
     cmd("COMMAND_CAMERA_ADD_AT_VIEW", 1.0)
     cmd("COMMAND_ANIM_TIMELINE", 1.5)
     cmd("COMMAND_CAMERA_VIEW", 1.5)
     cmd("COMMAND_ANIM_PLAY", 1.0)
-    step(lambda: check("three_windows", len(bpy.context.window_manager.windows) == 3))
+    # Also the tool window, for the gizmos of the selected camera.
+    step(lambda: check("four_windows", len(bpy.context.window_manager.windows) == 4))
     step(in_window(lambda: bpy.ops.wm.xr_session_toggle()), 3.0)
     step(lambda: None, 3.0)
     step(lambda: check("windows_closed", len(bpy.context.window_manager.windows) == 1, len(bpy.context.window_manager.windows)))

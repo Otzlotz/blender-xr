@@ -145,7 +145,7 @@ struct AddOperationExecutor {
     brush_pos_re_ = stroke_extension.mouse_position;
 
     use_front_face_ = brush_->flag & BRUSH_FRONTFACE;
-    const eBrushFalloffShape falloff_shape = eBrushFalloffShape(brush_->falloff_shape);
+    const eBrushFalloffShape falloff_shape = brush_falloff_shape(*brush_, *ctx_.region);
     add_amount_ = std::max(0, brush_settings_->add_amount);
 
     if (add_amount_ == 0) {
@@ -278,7 +278,7 @@ struct AddOperationExecutor {
                         const float3 &ray_start_su,
                         const float3 &ray_end_su)
   {
-    const float3 ray_direction_su = ray_end_su - ray_start_su;
+    const float3 ray_direction_su = math::normalize(ray_end_su - ray_start_su);
     const bke::bvh::Ray ray(ray_start_su, ray_direction_su);
     const std::optional<bke::bvh::RayHit> ray_hit = surface_bvh_eval_->ray_intersect(ray);
     if (!ray_hit) {

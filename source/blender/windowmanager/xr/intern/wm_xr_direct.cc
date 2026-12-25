@@ -16,8 +16,9 @@
  * - Handles at the selection move along, rotate around and scale along an axis when dragged.
  * - With another tool in the hand (#eXrHandTool) the trigger uses it, see #WM_OT_xr_hand_tool:
  *   the brush paints a selection, the chisel cuts loops, the puller extrudes, the plane
- *   bevels and the stamp insets. They run Blender's own operators on the real mesh while the
- *   trigger is held (see `wm_xr_model.cc`). The tools are drawn as simple line models.
+ *   bevels and the stamp insets. More of them are in `wm_xr_mesh_tools.cc`. They run Blender's
+ *   own operators on the real mesh while the trigger is held (see `wm_xr_model.cc`). The tools
+ *   are drawn as simple line models.
  *
  * All other Blender tools are used through the VR Tool View (`wm_xr_tool_window.cc`), the trigger
  * is their mouse button then, see #wm_xr_tools_trigger_uses_blender().
@@ -76,6 +77,7 @@
 #include "bmesh.hh"
 
 #include "wm_xr_intern.hh"
+#include "wm_xr_mesh_tools.hh"
 #include "wm_xr_model.hh"
 #include "wm_xr_points.hh"
 
@@ -106,6 +108,8 @@ static constexpr float direct_handle_extent_max = 3.0f;
 static constexpr float direct_handle_pick = 0.2f;
 /** Length of the tools in the hand (the tip is this far in front of the aim pose). */
 static constexpr float direct_tool_length = 0.08f;
+/** Half size of the shown cutting plane of the bisect tool. */
+static constexpr float direct_bisect_size = 0.12f;
 /** Default and range of the selection brush radius. */
 static constexpr float direct_brush_radius_default = 0.04f;
 static constexpr float direct_brush_radius_min = 0.005f;
@@ -140,6 +144,9 @@ int wm_xr_direct_hand_index(const char *subaction_path)
 
 const char *wm_xr_direct_hand_tool_label(const int tool)
 {
+  if (wm_xr_motion_tool_is(tool)) {
+    return wm_xr_motion_tool_label(tool);
+  }
   switch (eXrHandTool(tool)) {
     case XR_HAND_TOOL_HAND:
       return "Select & Move";
@@ -153,6 +160,18 @@ const char *wm_xr_direct_hand_tool_label(const int tool)
       return "Bevel";
     case XR_HAND_TOOL_STAMP:
       return "Inset";
+    case XR_HAND_TOOL_MESH_SLIDE:
+      return "Slide";
+    case XR_HAND_TOOL_SHRINK_FATTEN:
+      return "Shrink/Fatten";
+    case XR_HAND_TOOL_BISECT:
+      return "Bisect";
+    case XR_HAND_TOOL_SPIN:
+      return "Spin";
+    case XR_HAND_TOOL_RIP:
+      return "Rip";
+    case XR_HAND_TOOL_KNIFE:
+      return "Knife";
   }
   return "";
 }
@@ -160,12 +179,18 @@ const char *wm_xr_direct_hand_tool_label(const int tool)
 static int wm_xr_direct_hand_tool_get(const wmXrSessionState *state, const char *subaction_path)
 {
   const int tool = state->tools.hand_tool[wm_xr_direct_hand_index(subaction_path)];
+  if (wm_xr_motion_tool_is(tool)) {
+    return wm_xr_motion_tool_supported(state, tool) ? tool : int(XR_HAND_TOOL_HAND);
+  }
   return (tool >= 0 && tool < XR_HAND_TOOL_COUNT) ? tool : XR_HAND_TOOL_HAND;
 }
 
 bool wm_xr_direct_hand_is_empty(const wmXrSessionState *state, const char *subaction_path)
 {
   const int tool = wm_xr_direct_hand_tool_get(state, subaction_path);
+  if (wm_xr_motion_tool_is(tool)) {
+    return false;
+  }
   /* The modeling tools are for meshes. */
   return tool == XR_HAND_TOOL_HAND ||
          (!ELEM(state->tools.ctx_mode, CTX_MODE_OBJECT, CTX_MODE_EDIT_MESH) &&
@@ -197,14 +222,16 @@ static void wm_xr_direct_aim_axes(const wmXrController &controller,
   normalize_v3_v3(r_right, controller.aim_mat[0]);
 }
 
-/** Tip of the controller: the end of the tool in the hand, a bit in front of the aim pose. */
-static void wm_xr_direct_tip_get(const wmXrController &controller,
-                                 const float scale,
-                                 float r_tip[3])
+void wm_xr_direct_tip_get(const wmXrController &controller, const float scale, float r_tip[3])
 {
   float forward[3], up[3], right[3];
   wm_xr_direct_aim_axes(controller, forward, up, right);
   madd_v3_v3v3fl(r_tip, controller.aim_mat[3], forward, direct_tool_length * scale);
+}
+
+float wm_xr_direct_tool_length_get()
+{
+  return direct_tool_length;
 }
 
 /** Pose mode of an armature: the direct tools work on its bones. */
@@ -328,9 +355,16 @@ static char wm_xr_direct_tool_elem_type(const int tool, const short selectmode)
       return BM_EDGE;
     case XR_HAND_TOOL_PULL:
     case XR_HAND_TOOL_STAMP:
+    case XR_HAND_TOOL_KNIFE:
       return BM_FACE;
+    case XR_HAND_TOOL_MESH_SLIDE:
+    case XR_HAND_TOOL_RIP:
+      return (selectmode & SCE_SELECT_VERTEX) ? BM_VERT : BM_EDGE;
     case XR_HAND_TOOL_HAND:
     case XR_HAND_TOOL_BRUSH:
+    case XR_HAND_TOOL_SHRINK_FATTEN:
+    case XR_HAND_TOOL_BISECT:
+    case XR_HAND_TOOL_SPIN:
       break;
   }
   /* The most precise active selection mode, like clicking. */
@@ -365,6 +399,7 @@ static bool wm_xr_direct_hover_handle(const wmXrDirectHandles &handles,
   float best = FLT_MAX;
   int best_handle = -1;
   bool best_touch = false;
+  float best_miss = 0.0f;
   float best_loc[3];
 
   for (int axis = 0; axis < 3; axis++) {
@@ -397,6 +432,7 @@ static bool wm_xr_direct_hover_handle(const wmXrDirectHandles &handles,
           best = d_ray + touch;
           best_handle = type * 3 + axis;
           best_touch = false;
+          best_miss = d_ray;
           copy_v3_v3(best_loc, co);
         }
       }
@@ -431,6 +467,7 @@ static bool wm_xr_direct_hover_handle(const wmXrDirectHandles &handles,
         best = d;
         best_handle = XR_HANDLE_ROTATE * 3 + axis;
         best_touch = false;
+        best_miss = d_ray;
         copy_v3_v3(best_loc, hit);
       }
     }
@@ -442,8 +479,39 @@ static bool wm_xr_direct_hover_handle(const wmXrDirectHandles &handles,
   r_result.hover.type = XR_HOVER_HANDLE;
   r_result.hover.handle = best_handle;
   r_result.hover.by_touch = best_touch;
+  r_result.hover.ray_miss = best_miss;
   r_result.hover.is_selected = true;
   copy_v3_v3(r_result.hover.location, best_loc);
+  return true;
+}
+
+bool wm_xr_direct_cursor_is_shown(const wmXrToolsState &tools)
+{
+  return tools.show_cursor || tools.menu.pivot == V3D_AROUND_CURSOR;
+}
+
+/** The 3D cursor: touch or ray. \return True if it was found. */
+static bool wm_xr_direct_hover_cursor(const float location[3],
+                                      const float tip[3],
+                                      const float origin[3],
+                                      const float dir[3],
+                                      const float scale,
+                                      XrHoverResult &r_result)
+{
+  const bool by_touch = len_v3v3(location, tip) < direct_touch_radius * scale;
+  if (!by_touch) {
+    float rel[3], closest[3];
+    sub_v3_v3v3(rel, location, origin);
+    const float t = dot_v3v3(rel, dir);
+    madd_v3_v3v3fl(closest, origin, dir, t);
+    if (t <= 0.0f || len_v3v3(closest, location) > direct_point_pick * scale) {
+      return false;
+    }
+  }
+  r_result.hover.type = XR_HOVER_CURSOR;
+  r_result.hover.by_touch = by_touch;
+  r_result.hover.is_selected = true;
+  copy_v3_v3(r_result.hover.location, location);
   return true;
 }
 
@@ -933,6 +1001,12 @@ static void wm_xr_direct_hover_find(bContext *C,
   {
     return;
   }
+  if (with_handles && wm_xr_direct_cursor_is_shown(state->tools) &&
+      wm_xr_direct_hover_cursor(
+          CTX_data_scene(C)->cursor.location, tip, origin, dir, scale, r_result))
+  {
+    return;
+  }
   if (wm_xr_direct_pose_mode(C)) {
     wm_xr_direct_hover_bone(C, tip, origin, dir, scale, r_result);
     return;
@@ -955,6 +1029,36 @@ static void wm_xr_direct_hover_find(bContext *C,
     return;
   }
   wm_xr_direct_hover_object(C, state, tip, origin, dir, scale, lookup_type, r_result);
+}
+
+BMFace *wm_xr_direct_face_pick(bContext *C,
+                               const float4x4 &aim,
+                               Object **r_obedit,
+                               float3 &r_location)
+{
+  wmXrSessionState *state = wm_xr_direct_state_get(C);
+  if (!state || !wm_xr_direct_edit_mesh_get(C)) {
+    return nullptr;
+  }
+  const float scale = wm_xr_direct_scale(CTX_wm_manager(C), state);
+  const float3 dir = -math::normalize(aim.z_axis());
+  const float3 origin = aim.location();
+  XrHoverResult result;
+  if (!wm_xr_direct_hover_edit_mesh(C,
+                                    state,
+                                    BM_FACE,
+                                    origin + dir * (direct_tool_length * scale),
+                                    origin,
+                                    dir,
+                                    scale,
+                                    XR_LOOKUP_EXACT,
+                                    result))
+  {
+    return nullptr;
+  }
+  *r_obedit = result.ob;
+  r_location = float3(result.hover.location);
+  return reinterpret_cast<BMFace *>(result.elem);
 }
 
 /** \} */
@@ -1114,7 +1218,12 @@ int wm_xr_direct_grab_select(bContext *C,
   XrHoverResult result;
   wm_xr_direct_hover_find(C, state, *controller, XR_HAND_TOOL_HAND, true, XR_LOOKUP_EXACT, result);
   controller->hover = result.hover;
-  if (result.hover.type == XR_HOVER_NONE || result.hover.type == XR_HOVER_HANDLE) {
+  if (ELEM(result.hover.type, XR_HOVER_NONE, XR_HOVER_HANDLE)) {
+    return result.hover.type;
+  }
+  if (result.hover.type == XR_HOVER_CURSOR) {
+    /* A tap selects what is behind it. */
+    *r_was_selected = true;
     return result.hover.type;
   }
   /* Grabbing something unselected grabs only it (or adds it with the virtual Shift key). */
@@ -1256,6 +1365,8 @@ static void wm_xr_direct_handles_update(bContext *C, wmXrSessionState *state, co
 
   float center[3] = {0.0f, 0.0f, 0.0f};
   int count = 0;
+  /* Bounds of what #center is the median of, for the pivot "Bounding Box Center". */
+  float3 points_min(FLT_MAX), points_max(-FLT_MAX);
   /* Extent of the selection along the axes. */
   float extent_min[3], extent_max[3];
   copy_v3_fl(extent_min, FLT_MAX);
@@ -1275,6 +1386,7 @@ static void wm_xr_direct_handles_update(bContext *C, wmXrSessionState *state, co
           float head[3], tail[3];
           wm_xr_direct_bone_world(ob, &pchan, head, tail);
           add_v3_v3(center, head);
+          minmax_v3v3_v3(points_min, points_max, head);
           extent_add(head);
           extent_add(tail);
           count++;
@@ -1303,6 +1415,7 @@ static void wm_xr_direct_handles_update(bContext *C, wmXrSessionState *state, co
             if (point.select && !point.is_follower) {
               const float3 co = math::transform_point(obmat, point.co);
               add_v3_v3(center, co);
+              minmax_v3v3_v3(points_min, points_max, co);
               extent_add(co);
               count++;
             }
@@ -1315,6 +1428,7 @@ static void wm_xr_direct_handles_update(bContext *C, wmXrSessionState *state, co
     for (PointerRNA &ptr : selected) {
       const Object *ob = static_cast<const Object *>(ptr.data);
       add_v3_v3(center, ob->object_to_world().location());
+      minmax_v3v3_v3(points_min, points_max, ob->object_to_world().location());
       extent_add(ob->object_to_world().location());
       float corners[8][3];
       if (wm_xr_direct_object_corners(ob, corners)) {
@@ -1329,6 +1443,35 @@ static void wm_xr_direct_handles_update(bContext *C, wmXrSessionState *state, co
     return;
   }
   mul_v3_v3fl(handles.center, center, 1.0f / float(count));
+  switch (CTX_data_scene(C)->toolsettings->transform_pivot_point) {
+    case V3D_AROUND_CENTER_BOUNDS:
+      if (points_min.x <= points_max.x) {
+        copy_v3_v3(handles.center, math::midpoint(points_min, points_max));
+      }
+      else {
+        /* Meshes in edit mode, the extent is the one of the selected vertices. */
+        zero_v3(handles.center);
+        for (int axis = 0; axis < 3; axis++) {
+          madd_v3_v3fl(
+              handles.center, handles.axes[axis], (extent_min[axis] + extent_max[axis]) * 0.5f);
+        }
+      }
+      break;
+    case V3D_AROUND_CURSOR:
+      copy_v3_v3(handles.center, CTX_data_scene(C)->cursor.location);
+      break;
+    case V3D_AROUND_ACTIVE:
+      if (Object *ob_active = CTX_data_active_object(C)) {
+        float location[3];
+        if (ed::object::calc_active_center(ob_active, false, location)) {
+          copy_v3_v3(handles.center, location);
+        }
+      }
+      break;
+    default:
+      /* Median. Also for "Individual Origins": there is one set of handles for all of them. */
+      break;
+  }
   for (int axis = 0; axis < 3; axis++) {
     const float center_axis = dot_v3v3(handles.center, handles.axes[axis]);
     extent_min[axis] -= center_axis;
@@ -1376,6 +1519,9 @@ static void wm_xr_direct_hover_haptic(bContext *C,
     case XR_HOVER_POINT:
       target = POINTER_FROM_INT(result.point.index * 2 + (result.point.index_head != -1) + 1);
       break;
+    case XR_HOVER_CURSOR:
+      target = &CTX_data_scene(C)->cursor;
+      break;
   }
   const void *target_prev = controller.hover_target;
   controller.hover_target = target;
@@ -1417,6 +1563,10 @@ void wm_xr_direct_update(bContext *C, wmXrSessionState *state)
       continue;
     }
     const int tool = wm_xr_direct_hand_tool_get(state, controller.subaction_path);
+    if (tool == XR_HAND_TOOL_BISECT && wm_xr_direct_edit_mesh_get(C)) {
+      /* It cuts at its plane, no matter what it points at. */
+      continue;
+    }
     XrHoverResult result;
     /* The handles would be in the way of the other tools, e.g. when extruding a face again. */
     const bool with_handles = wm_xr_direct_hand_is_empty(state, controller.subaction_path);
@@ -1486,6 +1636,19 @@ struct XrHandToolData {
     XrMeshDeform deform;
   };
   Vector<std::unique_ptr<Pull>> pulls;
+
+  /** One of the tools of #eXrMotionTool. */
+  wmXrMotion *motion = nullptr;
+  /** Shift was held at the start: a tap adds to the selection. */
+  bool motion_toggle = false;
+
+  /** Tools of `wm_xr_mesh_tools.cc`, null for the others. */
+  std::unique_ptr<XrMeshTool> mesh_tool;
+  XrMeshToolInput input;
+  /** Bisect: nothing was selected, so everything was. */
+  bool deselect_on_cancel = false;
+  /** Pressing the trigger changed the selection. */
+  bool is_selection_changed = false;
 };
 
 static bool wm_xr_hand_tool_test_event(const wmOperator *op, const wmEvent *event)
@@ -1512,6 +1675,26 @@ static void wm_xr_hand_tool_tip(const wmXrSessionState *state,
                  actiondata->controller_loc,
                  forward,
                  direct_tool_length * wm_xr_direct_scale(wm, state));
+}
+
+/** Latest input for the tools of `wm_xr_mesh_tools.cc`. */
+static void wm_xr_hand_tool_input_update(const bContext *C,
+                                         const wmXrSessionState *state,
+                                         const wmXrActionData *actiondata,
+                                         XrHandToolData *data)
+{
+  XrMeshToolInput &input = data->input;
+  const int modifier = wm_xr_ui_panel_modifier_for_hands(state->ui_panel);
+  quat_to_mat4(input.aim.ptr(), actiondata->controller_rot);
+  input.aim.location() = float3(actiondata->controller_loc);
+  input.tip = data->tip;
+  input.tip_start = data->tip_start;
+  input.scale = wm_xr_direct_scale(CTX_wm_manager(C), state);
+  input.precision = (modifier & KM_SHIFT) ? 0.2f : 1.0f;
+  input.snap = (state->tools.snap &&
+                (state->tools.snap_mode & (SCE_SNAP_TO_INCREMENT | SCE_SNAP_TO_GRID)) != 0) !=
+               ((modifier & KM_CTRL) != 0);
+  input.count = data->count;
 }
 
 /** Step a count with the thumbstick (up: more, down: less), with repeat while held. */
@@ -1743,11 +1926,35 @@ static void wm_xr_hand_tool_apply(bContext *C, wmXrSessionState *state, XrHandTo
     case XR_HAND_TOOL_STAMP:
       wm_xr_hand_tool_stamp_apply(C, data, precision, scale);
       break;
+    case XR_HAND_TOOL_MESH_SLIDE:
+    case XR_HAND_TOOL_SHRINK_FATTEN:
+    case XR_HAND_TOOL_BISECT:
+    case XR_HAND_TOOL_SPIN:
+    case XR_HAND_TOOL_RIP:
+    case XR_HAND_TOOL_KNIFE:
+      data->mesh_tool->apply(C, data->input);
+      STRNCPY(state->tools.hand_tool_text, data->mesh_tool->text().c_str());
+      break;
     case XR_HAND_TOOL_HAND:
     case XR_HAND_TOOL_BRUSH:
       break;
   }
   data->rate.end();
+}
+
+static void wm_xr_hand_tool_mesh_tool_clear(bContext *C, XrHandToolData *data)
+{
+  if (!data->mesh_tool) {
+    return;
+  }
+  if (wmXrSessionState *state = wm_xr_direct_state_get(C)) {
+    const int hand = wm_xr_direct_hand_index(data->user_path);
+    if (state->tools.mesh_tool[hand] == data->mesh_tool.get()) {
+      state->tools.mesh_tool[hand] = nullptr;
+      state->tools.hand_tool_text[0] = '\0';
+    }
+  }
+  data->mesh_tool.reset();
 }
 
 /** B/Y: back to the start state. A painted selection stays, it can be undone. */
@@ -1756,16 +1963,105 @@ static void wm_xr_hand_tool_restore(bContext *C, XrHandToolData *data)
   if (data->obedit) {
     data->slide.clear();
     data->pulls.clear();
+    wm_xr_hand_tool_mesh_tool_clear(C, data);
     data->live.restore(C);
+    if (data->deselect_on_cancel) {
+      EDBM_mesh_deselect_all_multi(C);
+    }
     data->is_cancelled = true;
   }
   data->tool = XR_HAND_TOOL_HAND;
 }
 
-static void wm_xr_hand_tool_exit(wmOperator *op)
+static void wm_xr_hand_tool_exit(bContext *C, wmOperator *op)
 {
-  MEM_delete(static_cast<XrHandToolData *>(op->customdata));
+  if (XrHandToolData *data = static_cast<XrHandToolData *>(op->customdata)) {
+    wm_xr_motion_free(C, wm_xr_direct_state_get(C), data->motion);
+    wm_xr_hand_tool_mesh_tool_clear(C, data);
+    MEM_delete(data);
+  }
   op->customdata = nullptr;
+}
+
+/** Start a tool of `wm_xr_mesh_tools.cc`, \a obedit is in edit mode. */
+static bool wm_xr_hand_tool_mesh_tool_begin(bContext *C,
+                                            wmXrSessionState *state,
+                                            const wmXrActionData *actiondata,
+                                            XrHandToolData *data,
+                                            Object *obedit,
+                                            const XrHoverResult &result,
+                                            const bool toggle)
+{
+  if (!result.elem && wm_xr_mesh_tool_needs_element(data->tool)) {
+    return false;
+  }
+  const Vector<Object *> objects = wm_xr_direct_edit_objects(C);
+  switch (data->tool) {
+    case XR_HAND_TOOL_MESH_SLIDE:
+    case XR_HAND_TOOL_RIP:
+      if ((CTX_data_scene(C)->toolsettings->selectmode & (SCE_SELECT_VERTEX | SCE_SELECT_EDGE)) ==
+          0)
+      {
+        /* Faces can't slide or rip. */
+        EDBM_selectmode_set_multi(C, SCE_SELECT_EDGE);
+        data->is_selection_changed = true;
+      }
+      break;
+    case XR_HAND_TOOL_BISECT: {
+      /* It cuts the selected faces, or all if there are none. */
+      const auto count_selected = [&]() {
+        int num = 0;
+        for (Object *ob : objects) {
+          num += BKE_editmesh_from_object(ob)->bm->totfacesel;
+        }
+        return num;
+      };
+      if (count_selected() == 0) {
+        data->deselect_on_cancel = true;
+        for (Object *ob : objects) {
+          EDBM_flag_enable_all(BKE_editmesh_from_object(ob)->bm, BM_ELEM_SELECT);
+        }
+      }
+      break;
+    }
+    case XR_HAND_TOOL_SPIN:
+      /* The hand is in the center of the circle, usually not at the selection. */
+      data->count = 12;
+      if (wm_xr_direct_selected_num(C) == 0) {
+        if (!result.elem) {
+          return false;
+        }
+        wm_xr_direct_select(C, result, toggle, false);
+        data->is_selection_changed = true;
+      }
+      break;
+  }
+  if (ELEM(data->tool,
+           XR_HAND_TOOL_MESH_SLIDE,
+           XR_HAND_TOOL_SHRINK_FATTEN,
+           XR_HAND_TOOL_RIP) &&
+      !BM_elem_flag_test(result.elem, BM_ELEM_SELECT))
+  {
+    /* An unselected element replaces the selection. */
+    wm_xr_direct_select(C, result, toggle, false);
+    data->is_selection_changed = true;
+  }
+
+  data->obedit = obedit;
+  data->live.init(obedit, objects);
+  wm_xr_hand_tool_input_update(C, state, actiondata, data);
+  XrMeshToolTarget target;
+  target.obedit = obedit;
+  target.elem = result.elem;
+  target.location = float3(result.hover.location);
+  data->mesh_tool = wm_xr_mesh_tool_create(C, data->tool, data->live, target, data->input);
+  state->tools.mesh_tool[wm_xr_direct_hand_index(data->user_path)] = data->mesh_tool.get();
+  wm_xr_tools_haptic(&CTX_wm_manager(C)->xr, state, data->user_path, XR_HAPTIC_GRAB);
+  if (data->tool == XR_HAND_TOOL_BISECT) {
+    /* The cut is visible right away. */
+    wm_xr_hand_tool_apply(C, state, data);
+  }
+  return true;
 }
 
 static wmOperatorStatus wm_xr_hand_tool_invoke(bContext *C, wmOperator *op, const wmEvent *event)
@@ -1807,6 +2103,14 @@ static wmOperatorStatus wm_xr_hand_tool_invoke(bContext *C, wmOperator *op, cons
     obedit = result.ob;
   }
 
+  if (wm_xr_motion_tool_is(tool)) {
+    /* Selects on release if it was a tap: pulling works on the selection, wherever it starts. */
+    data->motion_toggle = toggle;
+    data->motion = wm_xr_motion_begin(C, state, tool, data->user_path, data->tip);
+    WM_event_add_modal_handler(C, op);
+    return OPERATOR_RUNNING_MODAL;
+  }
+
   /* Bones and points: only the hand and the selection brush work on them, the modeling tools
    * select like the hand. */
   if ((wm_xr_direct_pose_mode(C) || wm_xr_direct_points_mode(C)) && tool != XR_HAND_TOOL_BRUSH) {
@@ -1827,7 +2131,13 @@ static wmOperatorStatus wm_xr_hand_tool_invoke(bContext *C, wmOperator *op, cons
     case XR_HAND_TOOL_CHISEL:
     case XR_HAND_TOOL_PULL:
     case XR_HAND_TOOL_PLANE:
-    case XR_HAND_TOOL_STAMP: {
+    case XR_HAND_TOOL_STAMP:
+    case XR_HAND_TOOL_MESH_SLIDE:
+    case XR_HAND_TOOL_SHRINK_FATTEN:
+    case XR_HAND_TOOL_BISECT:
+    case XR_HAND_TOOL_SPIN:
+    case XR_HAND_TOOL_RIP:
+    case XR_HAND_TOOL_KNIFE: {
       if (!obedit) {
         /* Object mode: touching a mesh with a modeling tool selects it and enters edit mode. */
         if (result.ob && result.ob->type == OB_MESH) {
@@ -1839,8 +2149,17 @@ static wmOperatorStatus wm_xr_hand_tool_invoke(bContext *C, wmOperator *op, cons
         data->tool = XR_HAND_TOOL_HAND;
         break;
       }
+      if (wm_xr_mesh_tool_is_supported(tool)) {
+        if (!wm_xr_hand_tool_mesh_tool_begin(
+                C, state, actiondata, data, obedit, result, toggle))
+        {
+          wm_xr_hand_tool_exit(C, op);
+          return OPERATOR_CANCELLED;
+        }
+        break;
+      }
       if (!result.elem) {
-        wm_xr_hand_tool_exit(op);
+        wm_xr_hand_tool_exit(C, op);
         return OPERATOR_CANCELLED;
       }
       data->obedit = obedit;
@@ -2020,6 +2339,47 @@ static void wm_xr_hand_tool_brush(bContext *C,
   }
 }
 
+/** The tools of #eXrMotionTool. */
+static wmOperatorStatus wm_xr_hand_tool_modal_motion(bContext *C,
+                                                     wmOperator *op,
+                                                     wmXrSessionState *state,
+                                                     const wmXrActionData *actiondata,
+                                                     const short event_val)
+{
+  XrHandToolData *data = static_cast<XrHandToolData *>(op->customdata);
+  if (state->tools.gesture_cancel) {
+    state->tools.gesture_cancel = false;
+    wm_xr_motion_cancel(C, data->motion);
+    data->is_cancelled = true;
+    wm_xr_tools_haptic(&CTX_wm_manager(C)->xr, state, data->user_path, XR_HAPTIC_SNAP);
+  }
+  if (!data->is_cancelled) {
+    wm_xr_hand_tool_tip(state, CTX_wm_manager(C), actiondata, data->tip);
+    wm_xr_motion_update(C, state, data->motion, data->tip, op->reports);
+  }
+  if (event_val != KM_RELEASE) {
+    return OPERATOR_RUNNING_MODAL;
+  }
+  wm_xr_ui_panel_modifier_once_clear(state->ui_panel);
+  bool use_undo = false;
+  if (!data->is_cancelled) {
+    if (wm_xr_motion_is_tap(data->motion)) {
+      if (const wmXrController *controller = wm_xr_direct_controller_find(state, data->user_path))
+      {
+        XrHoverResult result;
+        wm_xr_direct_hover_find(C, state, *controller, data->tool, false, XR_LOOKUP_EXACT, result);
+        wm_xr_direct_select(C, result, data->motion_toggle, true);
+        use_undo = true;
+      }
+    }
+    else {
+      use_undo = wm_xr_motion_finish(C, data->motion);
+    }
+  }
+  wm_xr_hand_tool_exit(C, op);
+  return use_undo ? OPERATOR_FINISHED : OPERATOR_CANCELLED;
+}
+
 static wmOperatorStatus wm_xr_hand_tool_modal(bContext *C, wmOperator *op, const wmEvent *event)
 {
   if (!wm_xr_hand_tool_test_event(op, event)) {
@@ -2029,8 +2389,11 @@ static wmOperatorStatus wm_xr_hand_tool_modal(bContext *C, wmOperator *op, const
   XrHandToolData *data = static_cast<XrHandToolData *>(op->customdata);
   wmXrSessionState *state = wm_xr_direct_state_get(C);
   if (!state || !data) {
-    wm_xr_hand_tool_exit(op);
+    wm_xr_hand_tool_exit(C, op);
     return OPERATOR_CANCELLED;
+  }
+  if (data->motion) {
+    return wm_xr_hand_tool_modal_motion(C, op, state, actiondata, event->val);
   }
   wmXrController *controller = wm_xr_direct_controller_find(state, data->user_path);
 
@@ -2055,16 +2418,25 @@ static wmOperatorStatus wm_xr_hand_tool_modal(bContext *C, wmOperator *op, const
     if (event->val != KM_RELEASE) {
       return OPERATOR_RUNNING_MODAL;
     }
-    wm_xr_hand_tool_exit(op);
+    wm_xr_hand_tool_exit(C, op);
     return OPERATOR_CANCELLED;
   }
 
+  if (event->val == KM_RELEASE && data->mesh_tool) {
+    const bool is_changed = data->mesh_tool->finish(C, data->input);
+    if (!is_changed && data->deselect_on_cancel) {
+      EDBM_mesh_deselect_all_multi(C);
+    }
+    const bool is_selection_changed = data->is_selection_changed;
+    wm_xr_hand_tool_exit(C, op);
+    return (is_changed || is_selection_changed) ? OPERATOR_FINISHED : OPERATOR_CANCELLED;
+  }
   if (event->val == KM_RELEASE) {
     /* Catch up if the last input was skipped. */
     if (data->is_dirty) {
       wm_xr_hand_tool_apply(C, state, data);
     }
-    wm_xr_hand_tool_exit(op);
+    wm_xr_hand_tool_exit(C, op);
     return OPERATOR_FINISHED;
   }
 
@@ -2102,9 +2474,29 @@ static wmOperatorStatus wm_xr_hand_tool_modal(bContext *C, wmOperator *op, const
       }
       break;
     }
+    case XR_HAND_TOOL_SPIN: {
+      const int count_prev = data->count;
+      wm_xr_hand_tool_stick_count(controller, data, 1, 64);
+      if (data->count != count_prev) {
+        data->is_dirty = true;
+      }
+      break;
+    }
     case XR_HAND_TOOL_PULL:
     case XR_HAND_TOOL_STAMP:
+    case XR_HAND_TOOL_MESH_SLIDE:
+    case XR_HAND_TOOL_SHRINK_FATTEN:
+    case XR_HAND_TOOL_BISECT:
+    case XR_HAND_TOOL_RIP:
+    case XR_HAND_TOOL_KNIFE:
       break;
+  }
+  if (data->mesh_tool) {
+    const float4x4 aim_prev = data->input.aim;
+    wm_xr_hand_tool_input_update(C, state, actiondata, data);
+    data->mesh_tool->track(C, data->input);
+    /* Also turning the hand changes the result. */
+    data->is_dirty |= data->input.aim != aim_prev;
   }
   if (data->is_dirty && data->rate.is_due()) {
     wm_xr_hand_tool_apply(C, state, data);
@@ -2129,7 +2521,10 @@ static void wm_xr_hand_tool_cancel(bContext *C, wmOperator *op)
   {
     wm_xr_hand_tool_restore(C, data);
   }
-  wm_xr_hand_tool_exit(op);
+  if (data && data->motion && CTX_data_scene(C) && CTX_data_view_layer(C)) {
+    wm_xr_motion_cancel(C, data->motion);
+  }
+  wm_xr_hand_tool_exit(C, op);
 }
 
 static bool wm_xr_hand_tool_poll(bContext *C)
@@ -2144,7 +2539,7 @@ static void WM_OT_xr_hand_tool(wmOperatorType *ot)
   ot->idname = ot_idname_hand_tool;
   ot->description =
       "Use the tool held in the VR controller: select by pointing or touching, paint a "
-      "selection, cut loops (chisel), extrude (puller), bevel (plane) or inset (stamp)";
+      "selection or change the mesh, e.g. cut loops, extrude, bevel, inset, slide or bisect";
 
   ot->invoke = wm_xr_hand_tool_invoke;
   ot->exec = wm_xr_hand_tool_exec;
@@ -2311,8 +2706,48 @@ static void wm_xr_direct_handles_draw(const XrLineBatch &batch, const wmXrSessio
   }
 }
 
+/** The plane of the bisect tool, with arrows at the side that is removed. */
+static void wm_xr_direct_bisect_draw(const bContext *C,
+                                     const XrLineBatch &batch,
+                                     const wmXrSessionState *state,
+                                     const wmXrController &controller,
+                                     const float scale)
+{
+  float forward[3], up[3], right[3];
+  wm_xr_direct_aim_axes(controller, forward, up, right);
+  const bool use_magnet = (wm_xr_ui_panel_modifier_for_hands(state->ui_panel) & KM_SHIFT) == 0;
+  const float3 normal = wm_xr_mesh_tool_bisect_normal(C, float3(right), use_magnet);
+  const float3 v = math::normalize(math::cross(normal, float3(forward)));
+  const float3 u = math::cross(v, normal);
+  const float3 tip = float3(controller.tip);
+  const float size = direct_bisect_size * scale;
+  const float *orange = wmXrUiPanelState::accent_color;
+  const float faint[4] = {UNPACK3(orange), 0.35f};
+
+  constexpr int lines = 4;
+  for (int i = -lines; i <= lines; i++) {
+    const float offset = size * float(i) / float(lines);
+    const float *color = (abs(i) == lines || i == 0) ? orange : faint;
+    wm_xr_direct_line(batch, tip + u * offset - v * size, tip + u * offset + v * size, color);
+    wm_xr_direct_line(batch, tip + v * offset - u * size, tip + v * offset + u * size, color);
+  }
+  if (state->tools.bisect_clear) {
+    const float *red = wmXrUiPanelState::hover_color;
+    for (const float side_u : {-1.0f, 1.0f}) {
+      for (const float side_v : {-1.0f, 1.0f}) {
+        const float3 corner = tip + u * (size * side_u) + v * (size * side_v);
+        const float3 end = corner + normal * (size * 0.4f);
+        wm_xr_direct_line(batch, corner, end, red);
+        wm_xr_direct_line(batch, end, end - normal * (size * 0.1f) + u * (size * 0.06f), red);
+        wm_xr_direct_line(batch, end, end - normal * (size * 0.1f) - u * (size * 0.06f), red);
+      }
+    }
+  }
+}
+
 /** Simple line models of the tools, at the aim pose, the working end at the tip. */
-static void wm_xr_direct_tool_draw(const XrLineBatch &batch,
+static void wm_xr_direct_tool_draw(const bContext *C,
+                                   const XrLineBatch &batch,
                                    const wmXrSessionState *state,
                                    const wmXrController &controller,
                                    const int tool,
@@ -2328,6 +2763,38 @@ static void wm_xr_direct_tool_draw(const XrLineBatch &batch,
 
   /* The tip shows how far touching reaches. */
   const float touch = direct_touch_radius * scale;
+  if (tool == XR_MOTION_TOOL_DRAW) {
+    /* A pen. */
+    const float w = len * 0.06f;
+    float back[3];
+    madd_v3_v3v3fl(back, tip, forward, -len * 0.25f);
+    for (const float *side : {right, up}) {
+      for (const float sign : {-1.0f, 1.0f}) {
+        float a[3], b[3];
+        madd_v3_v3v3fl(a, origin, side, sign * w);
+        madd_v3_v3v3fl(b, back, side, sign * w);
+        wm_xr_direct_line(batch, a, b, grey);
+        wm_xr_direct_line(batch, b, tip, orange);
+      }
+    }
+    return;
+  }
+  if (wm_xr_motion_tool_is(tool)) {
+    /* An arrow to both sides. */
+    wm_xr_direct_line(batch, origin, tip, grey);
+    for (const float sign : {-1.0f, 1.0f}) {
+      float end[3];
+      madd_v3_v3v3fl(end, tip, right, sign * len * 0.4f);
+      wm_xr_direct_line(batch, tip, end, orange);
+      for (const float sign_up : {-1.0f, 1.0f}) {
+        float barb[3];
+        madd_v3_v3v3fl(barb, end, right, -sign * len * 0.12f);
+        madd_v3_v3fl(barb, up, sign_up * len * 0.1f);
+        wm_xr_direct_line(batch, end, barb, orange);
+      }
+    }
+    return;
+  }
   switch (eXrHandTool(tool)) {
     case XR_HAND_TOOL_HAND: {
       const float faint[4] = {UNPACK3(orange), 0.5f};
@@ -2391,6 +2858,71 @@ static void wm_xr_direct_tool_draw(const XrLineBatch &batch,
       wm_xr_direct_circle(batch, tip, right, up, len * 0.25f, orange, 24);
       break;
     }
+    case XR_HAND_TOOL_MESH_SLIDE: {
+      /* Shaft with a rail across the tip. */
+      wm_xr_direct_line(batch, origin, tip, grey);
+      float a[3], b[3];
+      madd_v3_v3v3fl(a, tip, right, -len * 0.3f);
+      madd_v3_v3v3fl(b, tip, right, len * 0.3f);
+      wm_xr_direct_line(batch, a, b, orange);
+      for (const float sign : {-1.0f, 1.0f}) {
+        /* Arrow heads. */
+        const float *end = (sign < 0.0f) ? a : b;
+        for (const float side : {-1.0f, 1.0f}) {
+          float c[3];
+          madd_v3_v3v3fl(c, end, right, -sign * len * 0.1f);
+          madd_v3_v3fl(c, up, side * len * 0.07f);
+          wm_xr_direct_line(batch, end, c, orange);
+        }
+      }
+      break;
+    }
+    case XR_HAND_TOOL_SHRINK_FATTEN: {
+      /* Two rings of different size. */
+      wm_xr_direct_line(batch, origin, tip, grey);
+      wm_xr_direct_circle(batch, tip, right, up, len * 0.12f, orange, 24);
+      wm_xr_direct_circle(batch, tip, right, up, len * 0.28f, grey, 24);
+      break;
+    }
+    case XR_HAND_TOOL_BISECT: {
+      wm_xr_direct_line(batch, origin, tip, grey);
+      if (state->tools.ctx_mode == CTX_MODE_EDIT_MESH) {
+        wm_xr_direct_bisect_draw(C, batch, state, controller, scale);
+      }
+      break;
+    }
+    case XR_HAND_TOOL_SPIN: {
+      /* Shaft with a ring around the axis and a mark that turns with the hand. */
+      wm_xr_direct_line(batch, origin, tip, grey);
+      wm_xr_direct_circle(batch, tip, right, up, len * 0.3f, orange, 24);
+      float a[3];
+      madd_v3_v3v3fl(a, tip, up, len * 0.3f);
+      wm_xr_direct_line(batch, tip, a, orange);
+      break;
+    }
+    case XR_HAND_TOOL_RIP: {
+      /* Fork. */
+      wm_xr_direct_line(batch, origin, tip, grey);
+      for (const float side : {-1.0f, 1.0f}) {
+        float a[3];
+        madd_v3_v3v3fl(a, tip, right, side * len * 0.15f);
+        madd_v3_v3fl(a, forward, len * 0.15f);
+        wm_xr_direct_line(batch, tip, a, orange);
+      }
+      break;
+    }
+    case XR_HAND_TOOL_KNIFE: {
+      /* Blade with the point at the tip. */
+      float a[3], b[3], c[3];
+      mid_v3_v3v3(a, origin, tip);
+      madd_v3_v3v3fl(b, a, up, len * 0.1f);
+      madd_v3_v3v3fl(c, a, up, -len * 0.05f);
+      wm_xr_direct_line(batch, origin, a, grey);
+      wm_xr_direct_line(batch, b, c, grey);
+      wm_xr_direct_line(batch, b, tip, grey);
+      wm_xr_direct_line(batch, c, tip, orange);
+      break;
+    }
   }
 }
 
@@ -2434,6 +2966,58 @@ static void wm_xr_direct_proportional_draw(const XrLineBatch &batch, const wmXrT
   }
 }
 
+/** The 3D cursor: a dashed circle facing the viewer and lines along its axes, like the desktop. */
+static void wm_xr_direct_cursor_draw(const bContext *C,
+                                     const XrLineBatch &batch,
+                                     const wmXrSessionState *state,
+                                     const float scale)
+{
+  if (!wm_xr_direct_cursor_is_shown(state->tools)) {
+    return;
+  }
+  bool is_hovered = false;
+  for (const wmXrController &controller : state->controllers) {
+    is_hovered |= controller.hover.type == XR_HOVER_CURSOR;
+  }
+  const View3DCursor &cursor = CTX_data_scene(C)->cursor;
+  const float3 center(cursor.location);
+  float size = 0.025f * scale;
+  float3 view = float3(0.0f, 0.0f, 1.0f);
+  if (state->is_view_data_set) {
+    const float distance = len_v3v3(state->viewer_pose.position, center);
+    size *= max_ff(1.0f, distance / (direct_handle_distance * scale));
+    view = math::normalize(float3(state->viewer_pose.position) - center);
+    if (math::is_zero(view)) {
+      view = float3(0.0f, 0.0f, 1.0f);
+    }
+  }
+  float3 ax_u, ax_v;
+  ortho_basis_v3v3_v3(ax_u, ax_v, view);
+  const float white[4] = {1.0f, 1.0f, 1.0f, 0.9f};
+  const float red[4] = {1.0f, 0.2f, 0.2f, 0.9f};
+  constexpr int segments = 16;
+  auto circle_co = [&](const int i) {
+    const float angle = float(i) / float(segments) * 2.0f * float(M_PI);
+    return center + (ax_u * cosf(angle) + ax_v * sinf(angle)) * size;
+  };
+  for (int i = 0; i < segments; i++) {
+    wm_xr_direct_line(batch,
+                      circle_co(i),
+                      circle_co(i + 1),
+                      is_hovered ? wmXrUiPanelState::hover_color : ((i & 1) ? red : white));
+  }
+  const float3x3 axes = cursor.matrix<float3x3>();
+  for (int axis = 0; axis < 3; axis++) {
+    const float3 dir = math::normalize(axes[axis]);
+    for (const float sign : {-1.0f, 1.0f}) {
+      wm_xr_direct_line(batch,
+                        center + dir * sign * size * 0.6f,
+                        center + dir * sign * size * 1.8f,
+                        is_hovered ? wmXrUiPanelState::hover_color : white);
+    }
+  }
+}
+
 void wm_xr_direct_draw(const bContext *C, wmXrSessionState *state)
 {
   const wmXrToolsState &tools = state->tools;
@@ -2443,22 +3027,38 @@ void wm_xr_direct_draw(const bContext *C, wmXrSessionState *state)
   GPU_blend(GPU_BLEND_ALPHA);
 
   const XrLineBatch batch = wm_xr_direct_lines_begin(3.0f);
+  wm_xr_direct_cursor_draw(C, batch, state, scale);
   wm_xr_direct_snap_draw(batch, tools, scale);
   wm_xr_direct_proportional_draw(batch, tools);
   for (const wmXrController &controller : state->controllers) {
     wm_xr_direct_hover_draw(batch, controller.hover);
   }
   wm_xr_direct_handles_draw(batch, state);
+  for (const int hand : IndexRange(2)) {
+    const Span<float3> stroke = wm_xr_motion_stroke(state, hand);
+    for (const int64_t i : stroke.index_range().drop_front(1)) {
+      wm_xr_direct_line(batch, stroke[i - 1], stroke[i], wmXrUiPanelState::accent_color);
+    }
+  }
   const bool use_blender_tool = wm_xr_tools_trigger_uses_blender(state);
   for (const wmXrController &controller : state->controllers) {
     if (!controller.grip_active || !controller.aim_active || use_blender_tool) {
       continue;
     }
-    wm_xr_direct_tool_draw(batch,
+    wm_xr_direct_tool_draw(C,
+                           batch,
                            state,
                            controller,
                            wm_xr_direct_hand_tool_get(state, controller.subaction_path),
                            scale);
+  }
+  for (const XrMeshTool *mesh_tool : tools.mesh_tool) {
+    if (mesh_tool) {
+      const float grey[4] = {0.8f, 0.8f, 0.82f, 0.9f};
+      mesh_tool->draw([&](const float3 &a, const float3 &b, const bool is_accent) {
+        wm_xr_direct_line(batch, a, b, is_accent ? wmXrUiPanelState::accent_color : grey);
+      });
+    }
   }
   immUnbindProgram();
 

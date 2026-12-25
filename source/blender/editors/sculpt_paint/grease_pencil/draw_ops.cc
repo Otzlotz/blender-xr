@@ -119,6 +119,11 @@ static std::unique_ptr<GreasePencilStrokeOperation> get_stroke_operation(bContex
        * operation. */
       return greasepencil::new_erase_operation(true);
     }
+    if (brush_switch_mode == BrushSwitchMode::Smooth && paint_stroke_is_in_space(&C, mode)) {
+      /* In VR this smooths existing strokes, like in all other modes. The hand doesn't need a
+       * stabilized stroke. */
+      return greasepencil::new_smooth_operation(stroke_mode, true);
+    }
     /* FIXME: Somehow store the unique_ptr in the PaintStroke. */
     switch (brush.gpencil_brush_type) {
       case GPAINT_BRUSH_TYPE_DRAW:
@@ -159,6 +164,9 @@ static std::unique_ptr<GreasePencilStrokeOperation> get_stroke_operation(bContex
     }
   }
   else if (mode == PaintMode::WeightGPencil) {
+    if (brush_switch_mode == BrushSwitchMode::Smooth) {
+      return greasepencil::new_weight_paint_blur_operation();
+    }
     switch (eBrushGPWeightType(brush.gpencil_weight_brush_type)) {
       case GPWEIGHT_BRUSH_TYPE_DRAW:
         return greasepencil::new_weight_paint_draw_operation(stroke_mode);
@@ -171,6 +179,9 @@ static std::unique_ptr<GreasePencilStrokeOperation> get_stroke_operation(bContex
     }
   }
   else if (mode == PaintMode::VertexGPencil) {
+    if (brush_switch_mode == BrushSwitchMode::Smooth) {
+      return greasepencil::new_vertex_blur_operation();
+    }
     switch (eBrushGPVertexType(brush.gpencil_vertex_brush_type)) {
       case GPVERTEX_BRUSH_TYPE_DRAW:
         return greasepencil::new_vertex_paint_operation(stroke_mode);
@@ -204,6 +215,10 @@ void GreasePencilPaintStroke::update_step(wmOperator *op, const StrokeStep &stro
   InputSample sample;
   sample.mouse_position = stroke_step.mouse;
   sample.pressure = stroke_step.pressure;
+  float3 world_position;
+  if (WM_xr_brush_point_get(CTX_wm_region(this->evil_C), world_position)) {
+    sample.world_position = world_position;
+  }
 
   if (!operation) {
     std::unique_ptr<GreasePencilStrokeOperation> new_operation = get_stroke_operation(
@@ -270,6 +285,12 @@ static bool use_duplicate_previous_key(bContext *C, wmOperator *op)
     /* Same for the temporary eraser when using the draw tool. */
     if (brush->gpencil_brush_type == GPAINT_BRUSH_TYPE_DRAW &&
         brush_switch_mode == BrushSwitchMode::Erase)
+    {
+      return true;
+    }
+    /* Smoothing existing strokes in VR. */
+    if (brush->gpencil_brush_type == GPAINT_BRUSH_TYPE_DRAW &&
+        brush_switch_mode == BrushSwitchMode::Smooth && paint_stroke_is_in_space(C, mode))
     {
       return true;
     }

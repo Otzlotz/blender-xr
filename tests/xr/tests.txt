@@ -76,6 +76,13 @@ r_pointcloud|200|test_reach.py|PART=points,pointcloud KIND=pointcloud|
 i_save_image|110|test_interplay.py|PART=save_image|
 i_save_new|110|test_interplay.py|PART=save_image_new|
 i_autosave|130|test_interplay.py|PART=autosave|
+d_add|600|test_draw.py|PART=add|
+d_modes|300|test_draw.py|PART=modes|
+d_draw|400|test_draw.py|PART=draw|
+d_surface|250|test_draw.py|PART=surface|
+d_sculpt|300|test_draw.py|PART=sculpt|
+d_paint|300|test_draw.py|PART=weight,vertex|
+d_hair|500|test_draw.py|PART=hair|
 w_model|290|test_workflow.py|PART=model|
 w_mods|250|test_workflow.py|PART=modifiers|
 w_view|250|test_workflow.py|PART=view,hints|
@@ -102,3 +109,41 @@ v_pan|170|test_editors.py|PART=pan GPU=vulkan|
 v_text|170|test_editors.py|PART=text GPU=vulkan|
 v_windows|170|test_interplay.py|PART=windows GPU=vulkan|
 v_layout|170|test_interplay.py|PART=layout GPU=vulkan|
+k_shape|250|test_reach.py|PART=shape|
+k_draw|170|test_reach.py|PART=draw|
+k_scrub|170|test_animation.py|PART=scrub|
+k_slide|250|test_animation.py|PART=slide|
+k_path|120|test_animation.py|PART=path|
+k_pose|170|test_editors.py|PART=pose|
+o_giz_cam|290|test_object_tools.py|PART=gizmo_camera,gizmo_near|
+o_giz_lights|290|test_object_tools.py|PART=gizmo_light|
+o_giz_misc|290|test_object_tools.py|PART=gizmo_misc,gizmo_nodes|
+o_menus|290|test_object_tools.py|PART=menu_cursor,parent|
+o_origin|290|test_object_tools.py|PART=origin,parents|
+o_physics|290|test_object_tools.py|PART=stack,cloth|
+o_pivot|290|test_object_tools.py|PART=pivot,cursor|
+o_sim|290|test_object_tools.py|PART=grab_sim|
+t_touch|150|test_touch.py|PART=touch|
+t_nodes|150|test_touch.py|PART=nodes|
+t_keys|150|test_touch.py|PART=keys|
+t_pinch|200|test_touch.py|PART=pinch|
+b_bars|200|test_touch.py|PART=bars|
+b_detach|250|test_touch.py|PART=detach|
+b_attach|120|test_touch.py|PART=attach|
+b_layout|150|test_touch.py|PART=layout|
+b_first|100|test_touch.py|PART=first|
+m_slide|290|test_mesh_tools.py|PART=slide|
+m_fatten|250|test_mesh_tools.py|PART=fatten|
+m_bisect|350|test_mesh_tools.py|PART=bisect|
+m_spin|200|test_mesh_tools.py|PART=spin|
+m_rip|200|test_mesh_tools.py|PART=rip|
+m_knife|200|test_mesh_tools.py|PART=knife,menu|
+u_cube|290|test_uv.py|PART=cube|
+u_cup|200|test_uv.py|PART=cup|
+u_grid|200|test_uv.py|PART=grid|
+x_gizmo|290|test_together.py|PART=bar_gizmo|
+x_tool|290|test_together.py|alone PART=bar_tool,both_hands|
+x_brush|290|test_together.py|PART=bar_brush|
+x_modes|290|test_together.py|PART=bar_modes|
+x_undo|290|test_together.py|PART=motion_undo|
+x_menus|290|test_together.py|PART=menus|

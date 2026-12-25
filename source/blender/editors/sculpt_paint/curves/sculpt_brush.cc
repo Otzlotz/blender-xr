@@ -23,6 +23,8 @@
 
 #include "UI_interface.hh"
 
+#include "WM_api.hh"
+
 #include "BLI_length_parameterize.hh"
 #include "BLI_task.hh"
 
@@ -39,6 +41,46 @@
  */
 
 namespace blender::ed::sculpt_paint {
+
+eBrushFalloffShape brush_falloff_shape(const Brush &brush, const ARegion &region)
+{
+  float3 point;
+  return WM_xr_brush_point_get(&region, point) ? PAINT_FALLOFF_SHAPE_SPHERE :
+                                                 eBrushFalloffShape(brush.falloff_shape);
+}
+
+void BrushHandPosition::stroke_begin(const ARegion &region,
+                                     const RegionView3D &rv3d,
+                                     const float3 &brush_position_wo)
+{
+  float3 hand_wo;
+  if (!WM_xr_brush_point_get(&region, hand_wo)) {
+    hand_start_wo_.reset();
+    return;
+  }
+  const float3 view_wo(rv3d.viewinv[3]);
+  hand_start_wo_ = hand_wo;
+  brush_start_wo_ = brush_position_wo;
+  last_wo_ = brush_position_wo;
+  factor_ = math::clamp(math::safe_divide(math::distance(view_wo, brush_position_wo),
+                                          math::distance(view_wo, hand_wo)),
+                        0.1f,
+                        2.0f);
+}
+
+bool BrushHandPosition::stroke_extend(const ARegion &region,
+                                      float3 &r_brush_start_wo,
+                                      float3 &r_brush_end_wo)
+{
+  float3 hand_wo;
+  if (!hand_start_wo_ || !WM_xr_brush_point_get(&region, hand_wo)) {
+    return false;
+  }
+  r_brush_start_wo = *last_wo_;
+  r_brush_end_wo = brush_start_wo_ + (hand_wo - *hand_start_wo_) * factor_;
+  last_wo_ = r_brush_end_wo;
+  return true;
+}
 
 struct BrushPositionCandidate {
   /** 3D position of the brush. */
@@ -280,7 +322,7 @@ std::optional<CurvesBrush3D> sample_curves_surface_3d_brush(
   const float3 brush_ray_end_su = math::transform_point(transforms.world_to_surface,
                                                         brush_ray_end_wo);
 
-  const float3 brush_ray_direction_su = brush_ray_end_su - brush_ray_start_su;
+  const float3 brush_ray_direction_su = math::normalize(brush_ray_end_su - brush_ray_start_su);
 
   const bke::bvh::Ray brush_ray(brush_ray_start_su, brush_ray_direction_su);
   const std::optional<bke::bvh::RayHit> ray_hit = surface_bvh.ray_intersect(brush_ray);

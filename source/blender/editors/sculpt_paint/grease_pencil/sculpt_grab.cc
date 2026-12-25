@@ -150,6 +150,7 @@ void GrabOperation::on_stroke_begin(const bContext &C, const InputSample &start_
   init_auto_masking(C, start_sample);
 
   this->prev_mouse_position = start_sample.mouse_position;
+  this->prev_world_position = start_sample.world_position;
 
   const Vector<MutableDrawingInfo> drawings = get_drawings_with_masking_for_stroke_operation(C);
   this->drawing_data.reinitialize(drawings.size());
@@ -250,11 +251,24 @@ void GrabOperation::on_stroke_extended(const bContext &C, const InputSample &ext
         bke::CurvesGeometry &curves = params.drawing.strokes_for_write();
         bke::crazyspace::GeometryDeformation deformation = get_drawing_deformation(params);
         MutableSpan<float3> positions = curves.positions_for_write();
+        const bool is_in_space = extension_sample.world_position && this->prev_world_position;
+        const float3 delta_layer =
+            is_in_space ? math::transform_direction(
+                              math::invert(params.layer.to_world_space(params.ob_eval)),
+                              *extension_sample.world_position - *this->prev_world_position) :
+                          float3(0.0f);
+        const auto orig_delta = [&](const int point_i, const float weight) {
+          if (is_in_space) {
+            /* The points follow the hand, also in depth. */
+            return deformation.translation_from_deformed_to_original(point_i,
+                                                                     delta_layer * weight);
+          }
+          return compute_orig_delta(projection_fn, deformation, point_i, mouse_delta_win * weight);
+        };
         mask.foreach_index(
             [&](const int point_i, const int index) {
               /* Translate the point with the influence factor. */
-              positions[point_i] += compute_orig_delta(
-                  projection_fn, deformation, point_i, mouse_delta_win * weights[index]);
+              positions[point_i] += orig_delta(point_i, weights[index]);
             },
             exec_mode::grain_size(4096));
 
@@ -264,14 +278,12 @@ void GrabOperation::on_stroke_extended(const bContext &C, const InputSample &ext
 
           mask_left.foreach_index(
               [&](const int64_t point_i, const int index) {
-                handle_positions_left[point_i] += compute_orig_delta(
-                    projection_fn, deformation, point_i, mouse_delta_win * weights_left[index]);
+                handle_positions_left[point_i] += orig_delta(point_i, weights_left[index]);
               },
               exec_mode::grain_size(4096));
           mask_right.foreach_index(
               [&](const int64_t point_i, const int index) {
-                handle_positions_right[point_i] += compute_orig_delta(
-                    projection_fn, deformation, point_i, mouse_delta_win * weights_right[index]);
+                handle_positions_right[point_i] += orig_delta(point_i, weights_right[index]);
               },
               exec_mode::grain_size(4096));
 

@@ -702,6 +702,27 @@ static void rna_XrSessionSettings_use_absolute_tracking_set(PointerRNA *ptr, boo
 #  endif
 }
 
+static bool rna_XrSessionSettings_show_uv_grid_get(PointerRNA *ptr)
+{
+#  ifdef WITH_XR_OPENXR
+  const wmXrData *xr = rna_XrSession_wm_xr_data_get(ptr);
+  return (xr->session_settings.flag & XR_SESSION_SHOW_UV_GRID) != 0;
+#  else
+  UNUSED_VARS(ptr);
+  return false;
+#  endif
+}
+
+static void rna_XrSessionSettings_show_uv_grid_set(PointerRNA *ptr, bool value)
+{
+#  ifdef WITH_XR_OPENXR
+  wmXrData *xr = rna_XrSession_wm_xr_data_get(ptr);
+  SET_FLAG_FROM_TEST(xr->session_settings.flag, value, XR_SESSION_SHOW_UV_GRID);
+#  else
+  UNUSED_VARS(ptr, value);
+#  endif
+}
+
 static int rna_XrSessionSettings_icon_from_show_object_viewport_get(PointerRNA *ptr)
 {
 #  ifdef WITH_XR_OPENXR
@@ -2496,6 +2517,14 @@ static void rna_def_xr_session_settings(BlenderRNA *brna)
       .label("Absolute Tracking")
       .description(
           "Allow the VR tracking origin to be defined independently of the headset location")
+      .update(NC_WM | ND_XR_DATA_CHANGED);
+
+  srna.add_bool("show_uv_grid")
+      .funcs("rna_XrSessionSettings_show_uv_grid_get", "rna_XrSessionSettings_show_uv_grid_set")
+      .label("UV Grid")
+      .description(
+          "Show a color grid on the UV map of selected meshes instead of their materials, in solid "
+          "shading")
       .update(NC_WM | ND_XR_DATA_CHANGED);
 
   rna_def_object_type_visibility_flags_common(srna, NC_WM | ND_XR_DATA_CHANGED, nullptr);

@@ -113,6 +113,9 @@ struct wmGizmoMap {
   /** When set, the event system re-calculates highlight even without cursor motion. */
   bool tag_highlight_pending = false;
 
+  /** Distance from the cursor (pixels) within which the last 3D gizmo was found. */
+  int highlight_radius = 0;
+
   /**
    * \brief Gizmo map runtime context
    *

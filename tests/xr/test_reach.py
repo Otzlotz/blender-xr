@@ -4,7 +4,8 @@
 
 """
 Grabbing what is not a mesh, multi-object editing, proportional objects, snapping.
-PART=pick,points,pull,multi,prop,align,grid,inst,pullall,surface,pointcloud,instcenter
+PART=pick,points,pull,multi,prop,align,grid,inst,pullall,surface,pointcloud,instcenter,
+shape,draw
 KIND=<object types for "points">
 
 See README.md.
@@ -13,6 +14,7 @@ import os
 import bpy
 import bmesh
 import json
+import re
 import os
 import time
 from mathutils import Vector, Quaternion
@@ -30,6 +32,7 @@ MENU_USE_HAND_TOOLS = 113
 KEY_G, KEY_LOOPCUT = 300, 306
 TOOL_FIRST = 400
 COMMAND_DELETE = 5
+COMMAND_CURVE_THICKNESS, COMMAND_TRANSFORM_SIZE = 7000, 7001
 
 
 def log(*args):
@@ -1027,7 +1030,12 @@ if "cmd" in PART:
     expect_fn("cmd_duplicate", lambda st: (len(points_of(bpy.context.object)) == 6, len(points_of(bpy.context.object))))
     command(5)
     expect_fn("cmd_delete", lambda st: (len(points_of(bpy.context.object)) == 5, len(points_of(bpy.context.object))))
-    command(31)  # XR_UI_COMMAND_SNAP_ALIGN_ROTATION
+    # Read the number from the sources, it changes with the list of commands.
+    names = open(os.environ["BLENDER_SRC"] +
+                 "/source/blender/windowmanager/xr/intern/wm_xr_intern.hh").read()
+    names = re.sub(r"/\*.*?\*/", "", names[names.index("XR_UI_COMMAND_NONE = 0"):], flags=re.S)
+    names = [n.strip() for n in names.split(",")]
+    command(names.index("XR_UI_COMMAND_SNAP_ALIGN_ROTATION"))
     expect_fn("cmd_align", lambda st: (ts().use_snap_align_rotation, ""))
 
 
@@ -1183,6 +1191,312 @@ if "autoik" in PART:
     cancel()
     expect_fn("auto_ik_cancel", unmoved)
     release()
+
+# --- Shape of curves and bones --------------------------------------------------------------------
+
+def roll(angle):
+    """Turn the right hand around the ray."""
+    step(lambda: bpy.ops.wm.xr_debug_gesture(roll=angle), 1.0)
+
+
+def two_hands(factor=2.0):
+    """Pull with both hands to `factor` times the distance."""
+    press()
+    do(offset=O)
+    do(left_trigger=True)
+
+    def hands():
+        xr = bpy.context.window_manager.xr_session_state
+        a, b = [Vector(xr.controller_aim_location_get(bpy.context, i)) for i in range(2)]
+        inp(offset=tuple((b - a) * (factor - 1.0)))
+    step(hands, 1.0)
+
+
+def two_hands_release():
+    do(trigger=False, left_trigger=False)
+    do(offset=O)
+
+
+def knots(attr):
+    """Radius or tilt of all control points."""
+    ob = bpy.context.object
+    if ob.type == 'GREASEPENCIL':
+        return [getattr(p, attr) for s in ob.data.layers[0].frames[0].drawing.strokes for p in s.points]
+    if ob.type == 'CURVES':
+        layer = ob.data.attributes.get(attr)
+        return [v.value for v in layer.data] if layer else [0.0] * len(ob.data.points)
+    return [getattr(p, attr) for sp in ob.data.splines for p in (sp.bezier_points or sp.points)]
+
+
+def exp_knots(name, attr, expected, eps=0.03):
+    def fn(st):
+        got = knots(attr)
+        want = expected() if callable(expected) else expected
+        return len(got) == len(want) and all(abs(a - b) <= eps * max(1e-3, abs(b), abs(max(want))) for a, b in zip(got, want)), [round(v, 4) for v in got]
+    expect_fn(name, fn)
+
+
+def make_forward_curve(kind='POLY'):
+    """Along the ray, so that turning the wrist turns around the curve."""
+    ob = make_curve(kind, n=3)
+    sp = ob.data.splines[0]
+    for i, p in enumerate(sp.bezier_points or sp.points):
+        co = CTX["dir"] * 0.15 * i
+        if kind == 'BEZIER':
+            p.co = co
+            p.handle_left = co - CTX["dir"] * 0.05
+            p.handle_right = co + CTX["dir"] * 0.05
+        else:
+            p.co = (*co, 1.0)
+    return ob
+
+
+def make_forward_hair():
+    make_hair()
+    for i, p in enumerate(bpy.data.objects["Hair"].data.points):
+        p.position = CTX["dir"] * 0.15 * i
+
+
+if "shape" in PART:
+    def hair_radius():
+        make_hair()
+        attr = bpy.data.objects["Hair"].data.attributes.new("radius", 'FLOAT', 'POINT')
+        attr.data.foreach_set("value", [0.01] * 5)
+    for name, fn, base, num in (("poly", make_curve, 1.0, 5), ("bezier", lambda: make_curve('BEZIER'), 1.0, 5),
+                                ("hair", hair_radius, 0.01, 5), ("gp", make_gp, 0.01, 5)):
+        # GP and hair radius: 0.01, no matter which point is hit only one is changed.
+        setup(fn, edit=True)
+        two_hands()
+        want = [base * (2.0 if i == num // 2 else 1.0) for i in range(num)]
+        exp_knots("radius_%s" % name, "radius", want, 0.06)
+        cancel()
+        exp_knots("radius_%s_cancel" % name, "radius", [base] * num)
+        two_hands_release()
+        if name == "bezier":
+            two_hands()
+            two_hands_release()
+            exp_knots("radius_kept", "radius", want, 0.06)
+            step(undo, 1.0)
+            exp_knots("radius_undo", "radius", [base] * num)
+
+    # Several points: their distances scale, the radius only if chosen in the menu.
+    for on in (False, True):
+        def both():
+            make_curve('POLY')
+        setup(both, edit=True)
+        step(lambda: bpy.ops.curve.select_all(action='SELECT'))
+        if on:
+            do(menu=COMMAND_TRANSFORM_SIZE)
+        two_hands()
+        exp_knots("radius_all_%s" % ("menu" if on else "off"), "radius", [2.0 if on else 1.0] * 5, 0.06)
+
+        def spread(st):
+            cos = points_of(bpy.context.object)
+            return abs((cos[4] - cos[0]).length - 1.6) < 0.1, (cos[4] - cos[0]).length
+        expect_fn("scale_all_%s" % on, spread)
+        cancel()
+        two_hands_release()
+        if on:
+            do(menu=COMMAND_TRANSFORM_SIZE)
+
+    # The wrist turns the tilt.
+    for name, fn, num in (("poly", make_forward_curve, 3), ("bezier", lambda: make_forward_curve('BEZIER'), 3),
+                          ("hair", make_forward_hair, 5)):
+        setup(fn, edit=True)
+        drag()
+        roll(10.0)
+        exp_knots("tilt_%s_threshold" % name, "tilt", [0.0] * num, 0.01)
+        roll(60.0)
+
+        def tilted(st):
+            t = knots("tilt")
+            turned = [v for v in t if abs(v) > 1e-3]
+            return len(turned) == 1 and abs(turned[0] - math.radians(45.0)) < 0.05, [round(math.degrees(v), 1) for v in t]
+        expect_fn("tilt_%s" % name, tilted)
+        # It goes on beyond half a turn: 200 degrees.
+        roll(-160.0)
+        expect_fn("tilt_%s_beyond_half" % name, lambda st: (abs(sum(knots("tilt")) - math.radians(185.0)) < 0.05, [round(math.degrees(v), 1) for v in knots("tilt")]))
+        roll(60.0)
+        if name == "hair":
+            cancel()
+            exp_knots("tilt_cancel", "tilt", [0.0] * num, 0.01)
+            release()
+        else:
+            release()
+            expect_fn("tilt_%s_kept" % name, tilted)
+        roll(0.0)
+
+    # The surface really turns with the hand.
+    def ribbon():
+        ob = make_forward_curve()
+        ob.data.extrude = 0.05
+        ob.data.twist_mode = 'MINIMUM'
+
+    def edge():
+        dg = bpy.context.evaluated_depsgraph_get()
+        me = bpy.context.object.evaluated_get(dg).to_mesh()
+        vs = sorted((v.co.copy() for v in me.vertices), key=lambda v: v.length)[:2]
+        return (vs[1] - vs[0]).normalized()
+    setup(ribbon, edit=True)
+    step(lambda: CTX.update(edge=edge()))
+    drag((0.0, 0.0, 0.0))  # The direction of the curve stays.
+    roll(60.0)
+
+    def turned(st):
+        a, b = CTX["edge"], edge()
+        angle = math.degrees(math.atan2(a.cross(b).dot(CTX["dir"]), a.dot(b)))
+        # Either end of the edge can come first.
+        return min(abs(angle - 45.0), abs(angle + 135.0)) < 3.0, angle
+    expect_fn("tilt_turns_with_hand", turned)
+    release()
+    roll(0.0)
+
+    # Proportional: the neighbors get a part of the radius.
+    def prop_curve():
+        make_curve('POLY')
+        ts().use_proportional_edit = True
+        ts().proportional_size = 0.4
+    setup(prop_curve, edit=True)
+    two_hands()
+
+    def partial(st):
+        r = knots("radius")
+        return abs(r[2] - 2.0) < 0.12 and 1.1 < r[1] < 1.9 and abs(r[1] - r[3]) < 0.02 and abs(r[0] - 1.0) < 0.02, [round(v, 3) for v in r]
+    expect_fn("radius_proportional", partial)
+    cancel()
+    exp_knots("radius_proportional_cancel", "radius", [1.0] * 5)
+    two_hands_release()
+
+    # Roll of a bone, mirrored to the other side.
+    def pair():
+        ob = make_armature()
+        ob.location = target() - Vector((0.3, 0, 0))
+        bpy.ops.object.mode_set(mode='EDIT')
+        eds = ob.data.edit_bones
+        for eb in list(eds):
+            eds.remove(eb)
+        for name, x in (("Arm.L", 0.3), ("Arm.R", -0.3)):
+            eb = eds.new(name)
+            eb.head = Vector((x, 0, 0))
+            eb.tail = eb.head + Vector((0, 0.3, 0))
+            eb.roll = 0.0
+        ob.data.use_mirror_x = True
+
+    def select_arm():
+        for eb in bpy.context.object.data.edit_bones:
+            eb.select = eb.select_head = eb.select_tail = eb.name == "Arm.L"
+        bpy.context.object.data.edit_bones.active = bpy.context.object.data.edit_bones["Arm.L"]
+
+    def rolls():
+        return [math.degrees(bpy.context.object.data.edit_bones[n].roll) for n in ("Arm.L", "Arm.R")]
+    setup(pair, edit=True)
+    step(select_arm)
+    drag((0.0, 0.0, 0.0))
+    roll(40.0)
+    expect_fn("bone_roll_mirrored", lambda st: (abs(abs(rolls()[0]) - 40.0) < 4.0 and abs(rolls()[0] + rolls()[1]) < 0.5, rolls()))
+    cancel()
+    expect_fn("bone_roll_cancel", lambda st: (max(abs(r) for r in rolls()) < 0.01, rolls()))
+    release()
+    roll(0.0)
+
+    # Size of a bone in the displays that show it.
+    for display, attrs in (('ENVELOPE', ("head_radius", "tail_radius", "envelope_distance")), ('BBONE', ("bbone_x", "bbone_z")), ('OCTAHEDRAL', ())):
+        def sized(display=display):
+            pair()
+            bpy.context.object.data.display_type = display
+
+        def sizes(name):
+            eb = bpy.context.object.data.edit_bones[name]
+            return [getattr(eb, a) for a in ("head_radius", "tail_radius", "envelope_distance", "bbone_x", "bbone_z")] + [eb.length]
+        setup(sized, edit=True)
+        step(select_arm)
+        step(lambda: CTX.update(sizes=sizes("Arm.L")))
+        two_hands()
+
+        def grown(st, attrs=attrs):
+            names = ("head_radius", "tail_radius", "envelope_distance", "bbone_x", "bbone_z", "length")
+            f = {n: a / b for n, a, b in zip(names, sizes("Arm.L"), CTX["sizes"])}
+            other = {n: a / b for n, a, b in zip(names, sizes("Arm.R"), CTX["sizes"])}
+            want = {n: 2.0 if (n in attrs or (n == "length" and not attrs)) else 1.0 for n in names}
+            return all(abs(f[n] - want[n]) < 0.12 and abs(other[n] - want[n]) < 0.12 for n in names), (f, other)
+        expect_fn("bone_size_%s" % display, grown)
+        cancel()
+        expect_fn("bone_size_%s_cancel" % display, lambda st: (near(sizes("Arm.L")[:3], CTX["sizes"][:3], 1e-4) and near(sizes("Arm.L")[3:], CTX["sizes"][3:], 1e-4), sizes("Arm.L")))
+        two_hands_release()
+
+if "draw" in PART:
+    TOOL_DRAW = 100
+    # In the direction of the movement of the hand: a quarter circle, then a full one.
+    def stroke(angles, radius=0.15):
+        for i, a in enumerate(angles):
+            do(offset=(radius * math.sin(a), 0.0, radius * (1.0 - math.cos(a))), wait=0.2, **({"trigger": True} if i == 0 else {}))
+
+    def length(cos, cyclic=False):
+        return sum((b - a).length for a, b in zip(cos, cos[1:] + (cos[:1] if cyclic else [])))
+
+    def spline():
+        ob = bpy.context.object
+        if ob.type == 'CURVES':
+            c = ob.data.curves[len(ob.data.curves) - 1]
+            return [ob.matrix_world @ p.position for p in c.points], None
+        sp = ob.data.splines[-1]
+        return [ob.matrix_world @ p.co.xyz for p in (sp.bezier_points or sp.points)], sp.use_cyclic_u
+
+    def count():
+        ob = bpy.context.object
+        return len(ob.data.curves) if ob.type == 'CURVES' else len(ob.data.splines)
+
+    for name, fn in (("curve", make_curve), ("hair", make_hair)):
+        def moved_ob(fn=fn):
+            fn()
+            ob = bpy.context.view_layer.objects.active
+            ob.scale = (2.0, 2.0, 2.0)  # The drawn curve has to be where the hand was.
+        setup(moved_ob, edit=True)
+        step(lambda: hand_tool(TOOL_DRAW))
+        stroke([math.pi / 2 * i / 8 for i in range(9)])
+        do(trigger=False)
+
+        def drawn(st):
+            cos, cyclic = spline()
+            size = (cos[-1] - cos[0]).length
+            return count() == 2 and not cyclic and abs(size - 0.15 * math.sqrt(2)) < 0.02, (count(), cyclic, len(cos), size)
+        expect_fn("draw_%s" % name, drawn)
+        do(offset=O)
+        # Where the hand is.
+        expect_fn("draw_%s_location" % name, lambda st: (
+            (spline()[0][0] - CTX["loc"]).length < 0.25, [(p - CTX["loc"])[:] for p in (spline()[0][0], spline()[0][-1])]))
+        step(undo, 1.0)
+        expect_fn("draw_%s_undo" % name, lambda st: (count() == 1, count()))
+        step(lambda: hand_tool(TOOL_DRAW))
+        stroke([math.pi / 2 * i / 4 for i in range(5)])
+        cancel()
+        do(trigger=False)
+        do(offset=O)
+        expect_fn("draw_%s_cancel" % name, lambda st: (count() == 1, count()))
+
+    setup(make_curve, edit=True)
+    step(lambda: hand_tool(TOOL_DRAW))
+    stroke([math.pi * 2 * i / 24 for i in range(25)])
+    do(trigger=False)
+    expect_fn("draw_closed", lambda st: (count() == 2 and spline()[1], (count(), spline()[1])))
+    do(offset=O)
+
+    # A tap selects as without a tool.
+    setup(make_curve, edit=True)
+    step(lambda: hand_tool(TOOL_DRAW))
+    do(trigger=True)
+    do(trigger=False)
+    expect_fn("draw_tap_selects", lambda st: ([p.select for p in bpy.context.object.data.splines[0].points] == [False, False, True, False, False] and count() == 1,
+                                              [p.select for p in bpy.context.object.data.splines[0].points]))
+
+    # Thickness on and off from the menu.
+    setup(make_curve)
+    do(menu=COMMAND_CURVE_THICKNESS)
+    expect_fn("thickness_on", lambda st: (abs(bpy.context.object.data.bevel_depth - 0.01) < 1e-4 and bpy.context.object.data.fill_mode == 'FULL', (bpy.context.object.data.bevel_depth, bpy.context.object.data.fill_mode)))
+    do(menu=COMMAND_CURVE_THICKNESS)
+    expect_fn("thickness_off", lambda st: (bpy.context.object.data.bevel_depth == 0.0, bpy.context.object.data.bevel_depth))
+    step(lambda: hand_tool(TOOL_HAND))
+
 
 def done():
     failed = [k for k, v in RES.items() if not v]

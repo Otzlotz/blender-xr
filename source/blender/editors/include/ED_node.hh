@@ -59,6 +59,15 @@ void tree_update(const bContext *C);
 
 float grid_size_get();
 
+/**
+ * The visible socket that would be used by an action at \a region_xy (e.g. dragging a link).
+ * \param r_region_xy: Its location, in the region too.
+ */
+bool socket_region_location_near(SpaceNode &snode,
+                                 ARegion &region,
+                                 const int region_xy[2],
+                                 int r_region_xy[2]);
+
 /* Compute the nearest 1D coordinate corresponding to the nearest grid in node editors. */
 float nearest_node_grid_coord(float co);
 

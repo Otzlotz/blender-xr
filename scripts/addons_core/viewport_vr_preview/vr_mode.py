@@ -136,6 +136,10 @@ class StartLayoutTimer:
         else:
             # 'WINDOW', or 'LAST' without a saved layout: the window the switch was used in.
             bpy.ops.wm.xr_ui_panel_toggle()
+            if choice == 'LAST':
+                # The first start: one bar, so there is something to discover. After that it is up to
+                # the user, the bars are part of the layout.
+                bpy.ops.wm.xr_ui_bar(type='TOOL', toggle=False)
 
 
 # The session ran when loading of another file started.

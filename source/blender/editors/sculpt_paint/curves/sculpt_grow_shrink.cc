@@ -286,7 +286,7 @@ struct CurvesEffectOperationExecutor {
     brush_radius_factor_ = brush_radius_factor(*brush_, stroke_extension);
     brush_strength_ = brush_strength_get(curves_sculpt_->paint, *brush_, stroke_extension);
 
-    falloff_shape_ = eBrushFalloffShape(brush_->falloff_shape);
+    falloff_shape_ = brush_falloff_shape(*brush_, *ctx_.region);
 
     transforms_ = CurvesSurfaceTransforms(*object_, curves_id_->surface);
 

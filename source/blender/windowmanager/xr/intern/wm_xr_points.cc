@@ -752,6 +752,37 @@ struct XrPointsBackup {
   };
   Vector<Roll> rolls;
 
+  /** A control point of a curve. */
+  struct Knot {
+    /** Legacy curves, one of them is set. */
+    BezTriple *bezt = nullptr;
+    BPoint *bp = nullptr;
+    /** Otherwise: index in #curves and of the point. */
+    int curves = -1;
+    int point = -1;
+    /** Position in #XrPointsDeform::indices_. */
+    int i;
+    float radius;
+    float tilt = 0.0f;
+    /** Direction of the curve (object space, normalized), zero if it has none. */
+    float3 tangent = float3(0.0f);
+    /** How far the hand turned about the curve, continues over half a turn. */
+    float twist = 0.0f;
+  };
+  Vector<Knot> knots;
+
+  struct BoneSize {
+    EditBone *ebone;
+    /** The joint with a connected parent shares its radius. */
+    EditBone *parent;
+    bool is_envelope;
+    int i_head, i_tail;
+    float rad_head, rad_tail, rad_parent, dist, xwidth, zwidth;
+  };
+  Vector<BoneSize> bone_sizes;
+  /** Anything of #knots or #bone_sizes was changed. */
+  bool is_shape_changed = false;
+
   /** With X-axis mirror also bones that are not selected change. */
   struct Bone {
     EditBone *ebone;
@@ -780,9 +811,129 @@ static void wm_xr_points_foreach_curves(const Scene &scene,
   }
 }
 
+static float3 wm_xr_points_direction(const float3 &from, const float3 &to)
+{
+  float length;
+  const float3 direction = math::normalize_and_get_length(to - from, length);
+  return length > 1e-6f ? direction : float3(0.0f);
+}
+
+/** Direction of a curve at a point without handles: from the previous to the next one. */
+static float3 wm_xr_points_tangent(const int i,
+                                   const IndexRange points,
+                                   const bool is_cyclic,
+                                   const FunctionRef<float3(int i)> co_fn)
+{
+  int prev = i - 1;
+  int next = i + 1;
+  if (prev < points.first()) {
+    prev = is_cyclic ? points.last() : i;
+  }
+  if (next > points.last()) {
+    next = is_cyclic ? points.first() : i;
+  }
+  return wm_xr_points_direction(co_fn(prev), co_fn(next));
+}
+
+/** \param indices: Maps the index of each moved point to its position in the list of them. */
+static void wm_xr_points_knots_backup_legacy(ListBaseT<Nurb> &nurbs,
+                                             const Map<int, int> &indices,
+                                             Vector<XrPointsBackup::Knot> &r_knots)
+{
+  int index = 0;
+  for (Nurb &nu : nurbs) {
+    const bool is_bezier = nu.type == CU_BEZIER;
+    const IndexRange points(is_bezier ? nu.pntsu : nu.pntsu * nu.pntsv);
+    for (const int i : points) {
+      const int *position = indices.lookup_ptr(index);
+      index += is_bezier ? 3 : 1;
+      if (!position) {
+        continue;
+      }
+      XrPointsBackup::Knot knot;
+      knot.i = *position;
+      if (is_bezier) {
+        knot.bezt = &nu.bezt[i];
+        knot.radius = knot.bezt->radius;
+        knot.tilt = knot.bezt->tilt;
+        knot.tangent = wm_xr_points_direction(float3(knot.bezt->vec[0]),
+                                              float3(knot.bezt->vec[2]));
+      }
+      else {
+        knot.bp = &nu.bp[i];
+        knot.radius = knot.bp->radius;
+        knot.tilt = knot.bp->tilt;
+        knot.tangent = wm_xr_points_tangent(
+            i, points, (nu.flagu & CU_NURB_CYCLIC) != 0, [&](const int other) {
+              return float3(nu.bp[other].vec);
+            });
+      }
+      r_knots.append(knot);
+    }
+  }
+}
+
+/** \param first: Index of the first point (see #wm_xr_points_visit_curves). */
+static void wm_xr_points_knots_backup(const bke::CurvesGeometry &curves,
+                                      const int curves_index,
+                                      const int first,
+                                      const Map<int, int> &indices,
+                                      Vector<XrPointsBackup::Knot> &r_knots)
+{
+  const VArray<float> radius = curves.radius();
+  const VArray<float> tilt = curves.tilt();
+  const VArray<bool> cyclic = curves.cyclic();
+  const VArray<int8_t> types = curves.curve_types();
+  const Span<float3> positions = curves.positions();
+  const std::optional<Span<float3>> handles_left = curves.handle_positions_left();
+  const std::optional<Span<float3>> handles_right = curves.handle_positions_right();
+  const OffsetIndices<int> points_by_curve = curves.points_by_curve();
+  for (const int curve : curves.curves_range()) {
+    const IndexRange points = points_by_curve[curve];
+    for (const int point : points) {
+      const int *position = indices.lookup_ptr(first + point);
+      if (!position) {
+        continue;
+      }
+      XrPointsBackup::Knot knot;
+      knot.i = *position;
+      knot.curves = curves_index;
+      knot.point = point;
+      knot.radius = radius[point];
+      knot.tilt = tilt[point];
+      if (types[curve] == CURVE_TYPE_BEZIER && handles_left && handles_right) {
+        knot.tangent = wm_xr_points_direction((*handles_left)[point], (*handles_right)[point]);
+      }
+      else {
+        knot.tangent = wm_xr_points_tangent(
+            point, points, cyclic[curve], [&](const int other) { return positions[other]; });
+      }
+      r_knots.append(knot);
+    }
+  }
+}
+
+static eArmature_Drawtype wm_xr_points_bone_drawtype(const bArmature &arm, const EditBone &ebone)
+{
+  return (ebone.drawtype == ARM_DRAW_TYPE_ARMATURE_DEFINED) ? arm.drawtype :
+                                                              eArmature_Drawtype(ebone.drawtype);
+}
+
+bool wm_xr_points_bone_shows_size(const Object &obedit, const int index_head)
+{
+  if (obedit.type != OB_ARMATURE) {
+    return false;
+  }
+  const bArmature &arm = *id_cast<const bArmature *>(obedit.data);
+  const EditBone *ebone = static_cast<const EditBone *>(BLI_findlink(arm.edbo, index_head / 2));
+  return ebone && ELEM(wm_xr_points_bone_drawtype(arm, *ebone),
+                       ARM_DRAW_TYPE_ENVELOPE,
+                       ARM_DRAW_TYPE_B_BONE);
+}
+
 static XrPointsBackup *wm_xr_points_backup_create(const Scene &scene,
                                                   Object &obedit,
-                                                  const Set<int> &indices)
+                                                  const Map<int, int> &indices)
 {
   XrPointsBackup *backup = MEM_new<XrPointsBackup>(__func__);
   switch (obedit.type) {
@@ -798,6 +949,8 @@ static XrPointsBackup *wm_xr_points_backup_create(const Scene &scene,
           });
       break;
     case OB_CURVES_LEGACY:
+      wm_xr_points_knots_backup_legacy(
+          *BKE_curve_editNurbs_get(id_cast<Curve *>(obedit.data)), indices, backup->knots);
       for (Nurb &nu : *BKE_curve_editNurbs_get(id_cast<Curve *>(obedit.data))) {
         if (nu.type == CU_BEZIER) {
           for (BezTriple &bezt : MutableSpan(nu.bezt, nu.pntsu)) {
@@ -820,6 +973,22 @@ static XrPointsBackup *wm_xr_points_backup_create(const Scene &scene,
           float mat[3][3];
           ED_armature_ebone_to_mat3(&ebone, mat);
           backup->rolls.append({&ebone, ebone.roll, float3(mat[2])});
+          const bArmature &arm = *id_cast<bArmature *>(obedit.data);
+          const eArmature_Drawtype drawtype = wm_xr_points_bone_drawtype(arm, ebone);
+          if (ELEM(drawtype, ARM_DRAW_TYPE_ENVELOPE, ARM_DRAW_TYPE_B_BONE)) {
+            EditBone *parent = (ebone.flag & BONE_CONNECTED) ? ebone.parent : nullptr;
+            backup->bone_sizes.append({&ebone,
+                                       parent,
+                                       drawtype == ARM_DRAW_TYPE_ENVELOPE,
+                                       indices.lookup(index),
+                                       indices.lookup(index + 1),
+                                       ebone.rad_head,
+                                       ebone.rad_tail,
+                                       parent ? parent->rad_tail : 0.0f,
+                                       ebone.dist,
+                                       ebone.xwidth,
+                                       ebone.zwidth});
+          }
         }
         index += 2;
       }
@@ -832,6 +1001,11 @@ static XrPointsBackup *wm_xr_points_backup_create(const Scene &scene,
     }
     default:
       break;
+  }
+  int first = 0;
+  for (const int i : backup->curves.index_range()) {
+    wm_xr_points_knots_backup(backup->curves[i], i, first, indices, backup->knots);
+    first += backup->curves[i].points_num() * 3;
   }
   return backup;
 }
@@ -888,9 +1062,9 @@ void XrPointsDeform::init(const Scene &scene, Object &obedit, const Span<int> in
   data_ = wm_xr_points_data_get(obedit);
   points_num_ = wm_xr_points_num(scene, obedit);
   Map<int, float3> locations;
-  Set<int> wanted;
-  for (const int index : indices) {
-    wanted.add(index);
+  Map<int, int> wanted;
+  for (const int i : indices.index_range()) {
+    wanted.add(indices[i], i);
   }
   wm_xr_points_foreach(scene, obedit, [&](const int index, const XrEditPoint &point) {
     if (wanted.contains(index)) {
@@ -989,9 +1163,86 @@ static void wm_xr_points_moved_update(bContext *C, Object &obedit, const Set<int
   WM_event_add_notifier(C, NC_GEOM | ND_DATA, obedit.data);
 }
 
+/** Turning the hand about a curve by less than this does nothing, moving it always turns it a bit.
+ */
+static constexpr float points_tilt_threshold = DEG2RADF(15.0f);
+
+/** The change of the tilt, for a hand that turned by \a rotation since the start. */
+static float wm_xr_points_knot_tilt(XrPointsBackup::Knot &knot, const math::Quaternion &rotation)
+{
+  if (math::is_zero(knot.tangent)) {
+    return 0.0f;
+  }
+  /* Only the part of the rotation about the curve. */
+  const float twist = 2.0f *
+                      atan2f(math::dot(rotation.imaginary_part(), knot.tangent), rotation.w);
+  knot.twist += angle_wrap_rad(twist - knot.twist);
+  return copysignf(max_ff(fabsf(knot.twist) - points_tilt_threshold, 0.0f), knot.twist);
+}
+
+void XrPointsDeform::apply_shape(const Scene &scene,
+                                 const math::Quaternion &rotation,
+                                 const XrPointsShape &shape)
+{
+  auto factor_get = [&](const int i) {
+    return shape.factors.is_empty() ? 1.0f : shape.factors[i];
+  };
+  auto size_get = [&](const float factor) { return 1.0f + (shape.size - 1.0f) * factor; };
+
+  if (!backup_->knots.is_empty()) {
+    Vector<MutableSpan<float>> radii, tilts;
+    wm_xr_points_foreach_curves(scene, *obedit_, [&](bke::CurvesGeometry &curves) {
+      radii.append(curves.radius_for_write());
+      if (shape.use_tilt && obedit_->type == OB_CURVES) {
+        tilts.append(curves.tilt_for_write());
+        curves.tag_normals_changed();
+      }
+      curves.tag_radii_changed();
+    });
+    for (XrPointsBackup::Knot &knot : backup_->knots) {
+      const float factor = factor_get(knot.i);
+      const float radius = knot.radius * size_get(factor);
+      const float tilt = knot.tilt +
+                         (shape.use_tilt ? wm_xr_points_knot_tilt(knot, rotation) * factor : 0.0f);
+      if (knot.bezt) {
+        knot.bezt->radius = radius;
+        knot.bezt->tilt = tilt;
+      }
+      else if (knot.bp) {
+        knot.bp->radius = radius;
+        knot.bp->tilt = tilt;
+      }
+      else if (radii.index_range().contains(knot.curves)) {
+        radii[knot.curves][knot.point] = radius;
+        if (!tilts.is_empty()) {
+          tilts[knot.curves][knot.point] = tilt;
+        }
+      }
+    }
+  }
+
+  for (const XrPointsBackup::BoneSize &bone : backup_->bone_sizes) {
+    const float size = size_get(min_ff(factor_get(bone.i_head), factor_get(bone.i_tail)));
+    if (bone.is_envelope) {
+      bone.ebone->rad_head = bone.rad_head * size;
+      bone.ebone->rad_tail = bone.rad_tail * size;
+      bone.ebone->dist = bone.dist * size;
+      if (bone.parent) {
+        /* The start of a connected bone is drawn with the radius of its parent. */
+        bone.parent->rad_tail = bone.rad_parent * size;
+      }
+    }
+    else {
+      bone.ebone->xwidth = bone.xwidth * size;
+      bone.ebone->zwidth = bone.zwidth * size;
+    }
+  }
+}
+
 void XrPointsDeform::apply(bContext *C,
                            const float4x4 &delta,
-                           const FunctionRef<float3(int i)> co_fn)
+                           const FunctionRef<float3(int i)> co_fn,
+                           const XrPointsShape &shape)
 {
   const Scene &scene = *CTX_data_scene(C);
   if (this->is_empty() || !this->is_valid(scene)) {
@@ -1032,6 +1283,10 @@ void XrPointsDeform::apply(bContext *C,
     const bool scale_radius = (element.ml->flag & MB_SCALE_RAD) != 0;
     element.ml->rad = element.rad * (is_uniform && scale_radius ? scale_factor : 1.0f);
     element.ml->s = element.stiffness * (is_uniform && !scale_radius ? scale_factor : 1.0f);
+  }
+  if (shape.use_tilt || shape.size != 1.0f || backup_->is_shape_changed) {
+    this->apply_shape(scene, rotation, shape);
+    backup_->is_shape_changed = true;
   }
   wm_xr_points_moved_update(C, *obedit_, moved);
   for (const XrPointsBackup::Roll &roll : backup_->rolls) {

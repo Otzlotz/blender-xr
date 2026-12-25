@@ -68,6 +68,9 @@ static void debug_controller_apply(wmXrController &controller)
     copy_m4_m4(controller.aim_mat, debug_pose[hand]);
     /* Panels are hit in base space, the tests don't navigate. */
     copy_m4_m4(controller.aim_mat_base, debug_pose[hand]);
+    /* For the operators that are given the pose of the action. */
+    mat4_to_loc_quat(
+        controller.aim_pose.position, controller.aim_pose.orientation_quat, debug_pose[hand]);
     controller.aim_active = true;
     controller.trigger_value = debug_trigger[hand];
     if (debug_pose_grip) {
@@ -82,6 +85,9 @@ static void debug_controller_apply(wmXrController &controller)
     unit_m4(rot);
     rotate_m4(rot, 'Z', -debug_roll);
     mul_m4_m4_post(controller.aim_mat, rot);
+    float quat[4];
+    mat4_to_quat(quat, rot);
+    mul_qt_qtqt(controller.aim_pose.orientation_quat, controller.aim_pose.orientation_quat, quat);
   }
   if (STREQ(controller.subaction_path, "/user/hand/left")) {
     add_v3_v3(controller.grip_mat[3], debug_left_offset);
@@ -291,7 +297,7 @@ static void WM_OT_xr_debug_action(wmOperatorType *ot)
   srna.add_float_array("rot", 4).range(-1e6f, 1e6f);
   srna.add_float_array("stick", 2).range(-1.0f, 1.0f);
   srna.add_bool("release").default_value(false);
-  srna.add_int("hand_tool").default_value(-1).range(-1, 10);
+  srna.add_int("hand_tool").default_value(-1).range(-1, 127);
   srna.add_int("tool_mode").default_value(-1).range(-1, 10);
   srna.add_int("snap").default_value(-1).range(-1, 2);
 }
@@ -437,6 +443,7 @@ static wmOperatorStatus debug_input_exec(bContext *C, wmOperator *op)
       left = &c;
     }
   }
+  const char *motion_label = wm_xr_motion_label(state, 1);
   FILE *file = debug_open("xr_state.json");
   fprintf(file,
           "{\"blender\":%d,\"supported\":%d,\"uses\":%d,\"teleport\":%d,\"win\":%d,\"active\":%d,"
@@ -446,7 +453,10 @@ static wmOperatorStatus debug_input_exec(bContext *C, wmOperator *op)
           "\"handle\":%d,\"snapped\":%d,\"snap_type\":%d,\"left_ui\":%d,"
           "\"panel_loc\":[%f,%f,%f],\"panel_z\":[%f,%f,%f],\"press\":\"%s\","
           "\"left_gesture\":\"%s\",\"viewer_scale\":%f,\"mod_once\":%d,\"mod_locked\":%d,"
-          "\"prop\":%d,\"prop_size\":%f,\"panels\":%d,\"wrist\":%d}",
+          "\"prop\":%d,\"prop_size\":%f,\"panels\":%d,\"wrist\":%d,"
+          "\"hand_tool\":%d,\"motion\":\"%s\","
+          "\"gizmo\":%d,\"gizmo_hover\":%d,\"gizmo_drag\":%d,\"gizmo_text\":\"%s\",\"cursor\":%d,"
+          "\"center\":[%f,%f,%f]}",
           state->tools.use_blender_tool,
           state->tools.hand_tools_supported,
           wm_xr_tools_trigger_uses_blender(state),
@@ -484,7 +494,15 @@ static wmOperatorStatus debug_input_exec(bContext *C, wmOperator *op)
           state->tools.proportional_visible,
           state->tools.proportional_size,
           panels,
-          state->ui_panel.wrist.buttons_len);
+          state->ui_panel.wrist.buttons_len,
+          state->tools.hand_tool[1],
+          motion_label ? motion_label : "",
+          tw.gizmos.is_active,
+          tw.gizmos.is_hovered,
+          tw.gizmos.is_dragging,
+          tw.gizmos.text,
+          state->tools.show_cursor,
+          UNPACK3(state->tools.handles.center));
   fclose(file);
   if (FILE *f = debug_open("xr_anim.json")) {
     const wmXrAnimationState &an = state->animation;
@@ -565,7 +583,7 @@ static void WM_OT_xr_debug_input(wmOperatorType *ot)
   srna.add_bool("left_grip").default_value(false);
   srna.add_float_array("left_offset", 3).range(-100.0f, 100.0f);
   srna.add_bool("radial_press").default_value(false);
-  srna.add_int("menu").default_value(-1).range(-1, 3000);
+  srna.add_int("menu").default_value(-1).range(-1, 40000);
   srna.add_int("snap").default_value(-1).range(-1, 2);
 }
 
@@ -600,6 +618,14 @@ static wmOperatorStatus debug_brush_exec(bContext *C, wmOperator *op)
     wm_xr_ui_panel_action_handle(
         wm, state, &action, path, button > 0 ? KM_PRESS : KM_RELEASE, false);
   }
+  const int grab = RNA_int_get(op->ptr, "grab");
+  if (grab != 0) {
+    wmXrAction action{};
+    action.type = XR_BOOLEAN_INPUT;
+    action.ot = WM_operatortype_find("WM_OT_xr_ui_grab", false);
+    wm_xr_ui_panel_action_handle(
+        wm, state, &action, path, grab > 0 ? KM_PRESS : KM_RELEASE, false);
+  }
   const wmXrToolWindowState &tw = state->tool_window;
   printf(
       "BRUSH_STATE active=%d name='%s' hit=%d depth=%.4f radius=%.5f strength=%.3f press='%s' "
@@ -632,6 +658,7 @@ static void WM_OT_xr_debug_brush(wmOperatorType *ot)
   srna.add_float_array("dir", 3).range(-1e6f, 1e6f);
   srna.add_float("trigger").range(0.0f, 1.0f);
   srna.add_int("button").default_value(0).range(-2, 2);
+  srna.add_int("grab").default_value(0).range(-1, 1);
 }
 
 static wmOperatorStatus debug_panels_exec(bContext *C, wmOperator * /*op*/)
@@ -683,7 +710,7 @@ static wmOperatorStatus debug_panels_exec(bContext *C, wmOperator * /*op*/)
         "%s{\"index\":%d,\"winid\":%d,\"editor\":%d,\"tool\":%d,\"popup\":%d,\"size\":[%f,%f],"
         "\"win_size\":[%d,%d],\"cursor\":[%d,%d],\"press\":\"%s\",\"press_type\":%d,\"scale\":%f,"
         "\"ui_scale\":%f,\"tb_px\":%f,\"tb_size\":[%d,%d],\"popup_rect\":[%d,%d,%d,%d],"
-        "\"margin\":%d,\"mat\":",
+        "\"margin\":%d,\"bar\":\"%s\",\"anchor\":%d,\"tb_visible\":%d,\"grab\":\"%s\",\"mat\":",
         first ? "" : ",",
         i,
         p.win->winid,
@@ -703,7 +730,11 @@ static wmOperatorStatus debug_panels_exec(bContext *C, wmOperator * /*op*/)
         p.popup_rect.xmax,
         p.popup_rect.ymin,
         p.popup_rect.ymax,
-        p.win->runtime->xr_popup_margin);
+        p.win->runtime->xr_popup_margin,
+        p.win->runtime->xr_panel_idname.c_str(),
+        p.anchor,
+        p.toolbar.is_visible,
+        p.grab_path);
     first = false;
     mat(p.mat_base);
     fprintf(f, ",\"tb_mat\":");
@@ -755,9 +786,18 @@ static wmOperatorStatus debug_panels_exec(bContext *C, wmOperator * /*op*/)
   fprintf(f, ",");
   surface("hints_right", ui.hints[1]);
   const wmXrToolWindowState &tw = state.tool_window;
+  bool touch[2] = {false, false};
+  for (const wmXrController &controller : state.controllers) {
+    touch[STREQ(controller.subaction_path, "/user/hand/right")] = controller.ui_touch.is_touching;
+  }
   fprintf(f,
-          ",\"box\":%d,\"box_dim\":[%f,%f,%f],\"box_loc\":[%f,%f,%f],\"eyedropper\":%d,"
+          ",\"touch\":[%d,%d],\"pinch\":%d,\"haptic\":%d,\"box\":%d,\"box_dim\":[%f,%f,%f],\"box_"
+          "loc\":[%f,%f,%f],\"eyedropper\":%d,"
           "\"eyedropper_target\":%d,\"text_edit\":%d}",
+          touch[0],
+          touch[1],
+          ui.pinch.is_active,
+          haptic_count[0],
           tw.drag_has_box,
           UNPACK3(tw.drag_box_dimensions),
           UNPACK3(tw.drag_box_mat[3]),

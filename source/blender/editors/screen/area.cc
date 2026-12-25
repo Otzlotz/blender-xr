@@ -26,6 +26,7 @@
 #include "BKE_context.hh"
 #include "BKE_global.hh"
 #include "BKE_screen.hh"
+#include "BKE_wm_runtime.hh"
 #include "BKE_workspace.hh"
 
 #include "RNA_access.hh"
@@ -38,6 +39,7 @@
 #include "ED_asset_shelf.hh"
 #include "ED_buttons.hh"
 #include "ED_image.hh"
+#include "ED_object.hh"
 #include "ED_screen.hh"
 #include "ED_screen_types.hh"
 #include "ED_space_api.hh"
@@ -2310,6 +2312,11 @@ void ED_area_update_region_sizes(wmWindowManager *wm, wmWindow *win, ScrArea *ar
       region.runtime->type->init(wm, &region);
     }
 
+    if ((region.flag & RGN_FLAG_HIDDEN) && !win->runtime->xr_panel_idname.empty()) {
+      /* A window with a single panel in VR, there is no way to show its header. */
+      continue;
+    }
+
     /* Some AZones use View2D data which is only updated in region init, so call that first! */
     region_azones_add(screen, area, &region);
   }
@@ -2428,6 +2435,11 @@ void ED_area_init(bContext *C, const wmWindow *win, ScrArea *area)
     else {
       /* prevent uiblocks to run */
       ui::blocklist_free(nullptr, &region);
+    }
+
+    if ((region.flag & RGN_FLAG_HIDDEN) && !win->runtime->xr_panel_idname.empty()) {
+      /* A window with a single panel in VR, there is no way to show its header. */
+      continue;
     }
 
     /* Some AZones use View2D data which is only updated in region init, so call that first! */
@@ -3510,6 +3522,65 @@ static void side_region_search_move_next_category_with_result(const bContext *C,
   }
 }
 
+/**
+ * Panels of modifiers and constraints are created by the panel that lists them. Create them
+ * without it, for a window that only shows one of them.
+ */
+static void panels_single_instances_ensure(const bContext *C, const LinkNode *panel_types)
+{
+  if (!panel_types) {
+    return;
+  }
+  const PanelType *pt = static_cast<const PanelType *>(panel_types->link);
+  bContext *C_mut = const_cast<bContext *>(C);
+  if (!(pt->flag & PANEL_TYPE_INSTANCED) || !ed::object::context_active_object(C)) {
+    return;
+  }
+  if (STRPREFIX(pt->idname, "MOD_PT_")) {
+    ui::template_modifiers(nullptr, C_mut);
+  }
+  else if (STRPREFIX(pt->idname, "OBJECT_PT_")) {
+    ui::template_constraints(nullptr, C_mut, false);
+  }
+  else if (STRPREFIX(pt->idname, "BONE_PT_")) {
+    ui::template_constraints(nullptr, C_mut, true);
+  }
+  else if (STRPREFIX(pt->idname, "FX_PT_")) {
+    ui::template_shader_fx(nullptr, C_mut);
+  }
+}
+
+/** The instanced panel for the item with this name, or else the first one of its type. */
+static const Panel *panels_single_instance_find(const ARegion &region,
+                                                const StringRef idname,
+                                                const StringRef item)
+{
+  const Panel *first = nullptr;
+  for (const Panel &panel : region.panels) {
+    if (!panel.type || !(panel.type->flag & PANEL_TYPE_INSTANCED) || idname != panel.type->idname)
+    {
+      continue;
+    }
+    if (!first) {
+      first = &panel;
+    }
+    PointerRNA *ptr = ui::panel_custom_data_get(&panel);
+    if (!ptr || !ptr->data) {
+      continue;
+    }
+    char name_buf[256];
+    char *name = RNA_struct_name_get_alloc(ptr, name_buf, nullptr);
+    const bool is_match = name && item == name;
+    if (name && name != name_buf) {
+      MEM_delete(name);
+    }
+    if (is_match) {
+      return &panel;
+    }
+  }
+  return first;
+}
+
 void ED_region_panels_layout_ex(const bContext *C,
                                 ARegion *region,
                                 ListBaseT<PanelType> *paneltypes,
@@ -3520,10 +3591,26 @@ void ED_region_panels_layout_ex(const bContext *C,
 
   side_region_property_search(C, region);
 
+  /* A window in VR that only shows a single panel, see `wm_xr_ui_bars.cc`. */
+  wmWindow *win_single = CTX_wm_window(C);
+  if (win_single && (win_single->runtime->xr_panel_idname.empty() ||
+                     CTX_wm_area(C)->spacetype != SPACE_PROPERTIES))
+  {
+    win_single = nullptr;
+  }
+  const char *contexts_single[3] = {nullptr, "vr", nullptr};
+  if (win_single && contexts != nullptr) {
+    contexts_single[0] = contexts[0];
+    contexts = contexts_single;
+  }
+
   /* collect panels to draw */
   WorkSpace *workspace = CTX_wm_workspace(C);
   LinkNode *panel_types_stack = nullptr;
   for (PanelType &pt : paneltypes->items_reversed()) {
+    if (win_single && win_single->runtime->xr_panel_idname != pt.idname) {
+      continue;
+    }
     if (panel_add_check(C, workspace, contexts, category_override, &pt)) {
       BLI_linklist_prepend_alloca(&panel_types_stack, &pt);
     }
@@ -3583,6 +3670,10 @@ void ED_region_panels_layout_ex(const bContext *C,
   /* set view2d view matrix  - block_begin() stores it */
   ui::view2d_view_ortho(v2d);
 
+  if (win_single) {
+    panels_single_instances_ensure(C, panel_types_stack);
+  }
+
   bool has_instanced_panel = false;
   for (LinkNode *pt_link = panel_types_stack; pt_link; pt_link = pt_link->next) {
     PanelType *pt = static_cast<PanelType *>(pt_link->link);
@@ -3611,7 +3702,14 @@ void ED_region_panels_layout_ex(const bContext *C,
 
   /* Draw "poly-instantiated" panels that don't have a 1 to 1 correspondence with their types. */
   if (has_instanced_panel) {
+    const Panel *panel_single = win_single ? panels_single_instance_find(
+                                                 *region, win_single->runtime->xr_panel_idname,
+                                                 win_single->runtime->xr_panel_item) :
+                                             nullptr;
     for (Panel &panel : region->panels) {
+      if (win_single && &panel != panel_single) {
+        continue;
+      }
       if (panel.type == nullptr) {
         continue; /* Some panels don't have a type. */
       }
@@ -3646,6 +3744,18 @@ void ED_region_panels_layout_ex(const bContext *C,
                     unique_panel_str,
                     search_filter,
                     op_context);
+    }
+  }
+
+  if (win_single && win_single->runtime->xr_panel_open) {
+    for (Panel &panel : region->panels) {
+      if (panel.type && win_single->runtime->xr_panel_idname == panel.type->idname) {
+        if (panel.flag & PNL_CLOSED) {
+          panel.flag &= ~PNL_CLOSED;
+          ED_region_tag_redraw(region);
+        }
+        win_single->runtime->xr_panel_open = false;
+      }
     }
   }
 

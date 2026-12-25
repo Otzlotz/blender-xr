@@ -5,6 +5,7 @@
 #pragma once
 
 #include <functional>
+#include <optional>
 
 #include "BLI_index_mask.hh"
 #include "BLI_task.hh"
@@ -38,6 +39,11 @@ using DeltaProjectionFunc =
 struct InputSample {
   float2 mouse_position;
   float pressure;
+  /**
+   * Where the hand holds the brush in world space, only when working in space in VR
+   * (see #WM_xr_brush_point_get).
+   */
+  std::optional<float3> world_position;
 };
 
 class GreasePencilStrokeOperation : public PaintModeData {
@@ -141,6 +147,32 @@ bke::crazyspace::GeometryDeformation get_drawing_deformation(
  * interactions with points not visibly present in the camera. */
 constexpr float invalid_screen_position = -1e10f;
 
+/**
+ * When working in space in VR, a brush only reaches the strokes around the tip of the controller,
+ * not everything that is in front of or behind it in the view. On the desktop it reaches all.
+ */
+class BrushReach {
+ private:
+  bool is_limited_ = false;
+  float3 center_ = float3(0.0f);
+  /** Direction of the view at the brush. */
+  float3 direction_ = float3(0.0f);
+  float distance_ = 0.0f;
+
+ public:
+  BrushReach() = default;
+  /** \param radius_px: Radius of the brush in the view. */
+  BrushReach(const ARegion &region, const RegionView3D &rv3d, float radius_px);
+
+  bool is_limited() const
+  {
+    return is_limited_;
+  }
+  bool contains(const float3 &world_position) const;
+  /** True if any part of the segment is in reach, also if its ends are not. */
+  bool contains_segment(const float3 &world_a, const float3 &world_b) const;
+};
+
 /* Project points from layer space into 2D view space. */
 Array<float2> view_positions_from_point_mask(const GreasePencilStrokeParams &params,
                                              const IndexMask &point_mask);
@@ -185,6 +217,8 @@ class GreasePencilStrokeOperationCommon : public GreasePencilStrokeOperation {
   float2 start_mouse_position;
   /** Previous mouse position for computing the direction. */
   float2 prev_mouse_position;
+  /** Previous position of the hand, see #InputSample::world_position. */
+  std::optional<float3> prev_world_position;
 
   /* When auto-masking is used, this contains the index mask of the elements that are affected. */
   struct AutoMaskingInfo {

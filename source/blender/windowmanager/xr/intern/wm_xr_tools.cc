@@ -195,8 +195,6 @@ static const char *wm_xr_tools_active_tool_get(const WorkSpace *workspace, const
 void wm_xr_tools_update(bContext *C, wmXrSessionState *state)
 {
   wmXrToolsState &tools = state->tools;
-  const Object *obact = CTX_data_active_object(C);
-  tools.active_is_armature = obact && obact->type == OB_ARMATURE;
   tools.hand_tools_supported = wm_xr_direct_mode_supported(C);
   if (const Scene *scene = CTX_data_scene(C)) {
     tools.snap = (scene->toolsettings->snap_flag & SCE_SNAP) != 0;
@@ -296,6 +294,9 @@ bool wm_xr_tools_action_is_allowed(const wmXrSessionState *state,
   }
 
   /* The trigger either drags (transform) or uses the tool in the hand, never both. */
+  if (wm_xr_gizmos_blocks_hand(state, controller)) {
+    return false;
+  }
   if (tools.teleport_next || tw.has_popup || wm_xr_tools_trigger_uses_blender(state)) {
     return false;
   }
@@ -490,6 +491,23 @@ struct XrTransformData {
   Vector<float4x4> object_original;
   Vector<XrTransformNeighbor> object_neighbors;
 
+  /** "Affect Only": origins and parents. */
+  XrAffectOnly affect;
+  /** "Affect Only > Locations": the objects don't turn or scale. */
+  bool only_locations = false;
+  /** Selected rigid bodies follow the hand (#wm_xr_physics_grab_begin). */
+  bool has_physics_grab = false;
+
+  /** The 3D cursor is moved, nothing else. */
+  bool is_cursor = false;
+  View3DCursor cursor_original;
+  float4x4 cursor_start;
+
+  /** The pivot of the tool settings, for the handles and both hands. Median: like without. */
+  eView3D_Around pivot_type = V3D_AROUND_CENTER_MEDIAN;
+  /** Its location when the number of hands changed. */
+  std::optional<float3> pivot;
+
   /* Edit mode. */
   bool is_edit = false;
   /** The objects of which something is moved. */
@@ -501,6 +519,11 @@ struct XrTransformData {
   float4x4 edit_delta_start = float4x4::identity();
   /** Direction the selection faces before the grab (world space). */
   float3 selected_normal;
+  /**
+   * A single control point of a curve or a bone that shows its size: pulling both hands apart
+   * changes the radius or size, there is no distance to other points that could be scaled.
+   */
+  bool is_single_shape = false;
   /** The puller extruded the selection for this grab. */
   bool is_extruded = false;
   XrPointsExtrude extrude;
@@ -556,8 +579,9 @@ struct XrTransformData {
 /** Number of transformed items: objects, bones or (edit mode) one for all vertices. */
 static int wm_xr_transform_items_num(const XrTransformData *data)
 {
-  return data->is_edit ? 1 :
-                         (!data->pchans.is_empty() ? data->pchans.size() : data->objects.size());
+  return (data->is_edit || data->is_cursor) ?
+             1 :
+             (!data->pchans.is_empty() ? data->pchans.size() : data->objects.size());
 }
 
 /**
@@ -568,6 +592,9 @@ static float4x4 wm_xr_transform_item_start(const XrTransformData *data, const in
 {
   if (data->is_edit) {
     return data->edit_delta_start;
+  }
+  if (data->is_cursor) {
+    return data->cursor_start;
   }
   return !data->pchans.is_empty() ? data->pchan_start[item] : data->object_start[item];
 }
@@ -607,10 +634,53 @@ static void wm_xr_transform_frame_get(const wmXrActionData *actiondata, float r_
   mid_v3_v3v3(r_frame[3], actiondata->controller_loc, actiondata->controller_loc_other);
 }
 
+/** The current location of the pivot, nothing if everything turns around the hands. */
+static std::optional<float3> wm_xr_transform_pivot_get(const bContext *C,
+                                                       const XrTransformData *data)
+{
+  switch (data->pivot_type) {
+    case V3D_AROUND_CURSOR:
+      return float3(CTX_data_scene(C)->cursor.location);
+    case V3D_AROUND_ACTIVE: {
+      Object *ob = CTX_data_active_object(C);
+      float3 location;
+      if (ob && ed::object::calc_active_center(ob, false, location)) {
+        return location;
+      }
+      return std::nullopt;
+    }
+    case V3D_AROUND_CENTER_BOUNDS: {
+      Vector<float3> points;
+      if (data->is_edit) {
+        for (const float3 &co : data->selected_start) {
+          points.append(math::transform_point(data->edit_delta_start, co));
+        }
+      }
+      else {
+        for (const int i : IndexRange(wm_xr_transform_items_num(data))) {
+          points.append(wm_xr_transform_item_start(data, i).location());
+        }
+      }
+      if (const std::optional<Bounds<float3>> bounds = bounds::min_max(points.as_span())) {
+        return bounds->center();
+      }
+      return std::nullopt;
+    }
+    default:
+      return std::nullopt;
+  }
+}
+
 /** Store the current state of the selection as start of the grab. */
-static void wm_xr_transform_start_store(XrTransformData *data, const float frame[4][4])
+static void wm_xr_transform_start_store(const bContext *C,
+                                        XrTransformData *data,
+                                        const float frame[4][4])
 {
   copy_m4_m4(data->frame_start, frame);
+  if (data->is_cursor) {
+    data->cursor_start = CTX_data_scene(C)->cursor.matrix<float4x4>();
+    return;
+  }
   for (int i = 0; i < data->objects.size(); i++) {
     data->object_start[i] = data->objects[i]->object_to_world();
   }
@@ -624,6 +694,7 @@ static void wm_xr_transform_start_store(XrTransformData *data, const float frame
     }
   }
   data->edit_delta_start = data->edit_delta;
+  data->pivot = wm_xr_transform_pivot_get(C, data);
 }
 
 /** Snap \a value to multiples of \a increment. */
@@ -1193,6 +1264,40 @@ static void wm_xr_transform_edit_update(const Scene &scene, XrTransformData *dat
   }
 }
 
+/** Is only one control point or bone selected whose radius or size the hands can change? */
+static bool wm_xr_transform_edit_is_single_shape(const Scene &scene, const XrTransformData *data)
+{
+  int num = 0;
+  bool is_supported = true;
+  for (const std::unique_ptr<XrTransformEdit> &edit : data->edits) {
+    const bool is_armature = edit->ob->type == OB_ARMATURE;
+    if (edit->selected_num == 0) {
+      continue;
+    }
+    if (!is_armature && !ELEM(edit->ob->type, OB_CURVES_LEGACY, OB_CURVES, OB_GREASE_PENCIL)) {
+      return false;
+    }
+    bool is_head_selected = false;
+    wm_xr_points_foreach(scene, *edit->ob, [&](const int index, const XrEditPoint &point) {
+      if (is_armature) {
+        /* The joint with the parent is also selected, only whole bones count. */
+        if (point.parent == -1) {
+          is_head_selected = point.select;
+        }
+        else if (is_head_selected && point.select) {
+          num++;
+          is_supported &= wm_xr_points_bone_shows_size(*edit->ob, index - 1);
+        }
+      }
+      else if (point.select && !point.is_follower) {
+        num++;
+        is_supported &= !point.is_handle;
+      }
+    });
+  }
+  return num == 1 && is_supported;
+}
+
 static bool wm_xr_transform_data_init_edit(bContext *C, XrTransformData *data)
 {
   const Scene &scene = *CTX_data_scene(C);
@@ -1220,6 +1325,7 @@ static bool wm_xr_transform_data_init_edit(bContext *C, XrTransformData *data)
     return false;
   }
   data->is_edit = true;
+  data->is_single_shape = wm_xr_transform_edit_is_single_shape(scene, data);
   data->center = float3(0.0f);
   for (const float3 &co : data->selected_start) {
     data->center += co;
@@ -1312,12 +1418,21 @@ static bool wm_xr_transform_data_init(bContext *C, XrTransformData *data)
   if (!wm_xr_direct_mode_supported(C)) {
     return false;
   }
+  Scene *scene = CTX_data_scene(C);
+  if (data->is_cursor) {
+    data->cursor_original = scene->cursor;
+    return BKE_id_is_editable(CTX_data_main(C), &scene->id);
+  }
+  data->pivot_type = eView3D_Around(scene->toolsettings->transform_pivot_point);
   if (wm_xr_tools_pose_mode(C)) {
     return wm_xr_transform_data_init_pose(C, data);
   }
   if (CTX_data_edit_object(C)) {
     return wm_xr_transform_data_init_edit(C, data);
   }
+
+  const bool only_origins = (scene->toolsettings->transform_flag & SCE_XFORM_DATA_ORIGIN) != 0;
+  data->only_locations = (scene->toolsettings->transform_flag & SCE_XFORM_AXIS_ALIGN) != 0;
 
   Vector<PointerRNA> selected;
   CTX_data_selected_editable_objects(C, &selected);
@@ -1334,7 +1449,8 @@ static bool wm_xr_transform_data_init(bContext *C, XrTransformData *data)
         break;
       }
     }
-    if (!parent_selected) {
+    if (!parent_selected && (!only_origins || XrAffectOnly::can_move_origin(CTX_data_main(C), ob)))
+    {
       data->objects.append(ob);
     }
   }
@@ -1350,18 +1466,42 @@ static bool wm_xr_transform_data_init(bContext *C, XrTransformData *data)
     data->center += data->object_original[i].location() / float(data->objects.size());
   }
   data->center_current = data->center;
-  data->use_proportional = CTX_data_scene(C)->toolsettings->proportional_objects != 0;
+  data->use_proportional = scene->toolsettings->proportional_objects != 0;
   if (data->use_proportional) {
     wm_xr_transform_object_neighbors_init(C, data, selected_set);
   }
+  Vector<Object *> moved = data->objects;
+  for (const XrTransformNeighbor &neighbor : data->object_neighbors) {
+    if (!only_origins || XrAffectOnly::can_move_origin(CTX_data_main(C), neighbor.ob)) {
+      moved.append(neighbor.ob);
+    }
+  }
+  data->affect.begin(C, moved);
+  wm_xr_physics_grab_begin(scene, data->objects);
+  data->has_physics_grab = true;
   return true;
 }
 
 /** Move the vertices and points by \a delta (world space), with proportional editing partially. */
-static void wm_xr_transform_write_edit(bContext *C, XrTransformData *data, const float4x4 &delta)
+static void wm_xr_transform_write_edit(bContext *C,
+                                       XrTransformData *data,
+                                       const float4x4 &delta_full)
 {
-  data->edit_delta = delta;
-  data->center_current = math::transform_point(delta, data->center);
+  data->edit_delta = delta_full;
+  data->center_current = math::transform_point(delta_full, data->center);
+
+  /* The radius of curves and the size of bones. */
+  const wmXrData *xr = &CTX_wm_manager(C)->xr;
+  const bool use_shape = data->is_single_shape ||
+                         (xr->runtime && xr->runtime->session_state.tools.transform_size);
+  const float shape_size = use_shape ? cbrtf(fabsf(math::determinant(float3x3(delta_full)))) :
+                                       1.0f;
+  float4x4 delta = delta_full;
+  if (data->is_single_shape) {
+    /* Move and rotate without scaling, that is the size already. */
+    delta = float4x4(math::normalize(float3x3(delta_full)));
+    delta.location() = data->center_current - math::transform_direction(delta, data->center);
+  }
 
   /* The partial transforms around the center, like the desktop transform: rotated by a part of
    * the angle. For a few steps of the falloff, in between they are blended. */
@@ -1402,7 +1542,11 @@ static void wm_xr_transform_write_edit(bContext *C, XrTransformData *data, const
       continue;
     }
     if (edit.ob->type != OB_MESH) {
-      edit.points_deform.apply(C, imat * delta * edit.ob->object_to_world(), co_get);
+      XrPointsShape shape;
+      shape.size = shape_size;
+      shape.use_tilt = use_shape;
+      shape.factors = edit.factors;
+      edit.points_deform.apply(C, imat * delta * edit.ob->object_to_world(), co_get, shape);
       continue;
     }
     const int verts_num = edit.verts.size();
@@ -1455,11 +1599,25 @@ static void wm_xr_transform_restore_object(bContext *C,
   WM_event_add_notifier(C, NC_OBJECT | ND_TRANSFORM, ob);
 }
 
+static void wm_xr_tools_cursor_tag_update(bContext *C)
+{
+  Scene *scene = CTX_data_scene(C);
+  DEG_id_tag_update(&scene->id, ID_RECALC_SYNC_TO_EVAL);
+  WM_event_add_notifier(C, NC_SCENE | NA_EDITED, scene);
+}
+
 /** Write the end matrices (world space) of the items to the objects, bones or vertices. */
 static void wm_xr_transform_write(bContext *C, XrTransformData *data, Span<float4x4> ends)
 {
   if (data->is_edit) {
     wm_xr_transform_write_edit(C, data, ends[0]);
+    return;
+  }
+  if (data->is_cursor) {
+    Scene *scene = CTX_data_scene(C);
+    copy_v3_v3(scene->cursor.location, ends[0].location());
+    scene->cursor.set_matrix(math::normalize(float3x3(ends[0])), true);
+    wm_xr_tools_cursor_tag_update(C);
     return;
   }
 
@@ -1523,6 +1681,7 @@ static void wm_xr_transform_write(bContext *C, XrTransformData *data, Span<float
     wm_xr_transform_write_object(
         C, neighbor.ob, from_center * partial * to_center * neighbor.start, neighbor.channels);
   }
+  data->affect.update(C);
 }
 
 /** Move the objects of proportional editing back to where they were before the grab. */
@@ -1636,11 +1795,35 @@ static void wm_xr_transform_ik_end(bContext *C, XrTransformData *data, const boo
   data->ik_objects.clear();
 }
 
+/**
+ * Physics that depend on the moved objects have to be simulated again.
+ * \return True if there is a bake that does not fit anymore.
+ */
+static bool wm_xr_transform_physics_reset(bContext *C, const XrTransformData *data)
+{
+  Scene *scene = CTX_data_scene(C);
+  bool is_bake_outdated = false;
+  for (Object *ob : data->objects) {
+    is_bake_outdated |= wm_xr_physics_caches_reset(scene, ob);
+  }
+  for (const XrTransformNeighbor &neighbor : data->object_neighbors) {
+    if (neighbor.factor != 0.0f) {
+      is_bake_outdated |= wm_xr_physics_caches_reset(scene, neighbor.ob);
+    }
+  }
+  return is_bake_outdated;
+}
+
 /** Go back to the state before the grab. */
 static void wm_xr_transform_restore(bContext *C, XrTransformData *data)
 {
   wm_xr_transform_ik_end(C, data, false);
   wm_xr_transform_record_restore(C, data);
+  if (data->is_cursor) {
+    CTX_data_scene(C)->cursor = data->cursor_original;
+    wm_xr_tools_cursor_tag_update(C);
+    return;
+  }
   for (const XrPoseMirror &mirror : data->pchan_mirrors) {
     wm_xr_pose_channel_start_restore(mirror.start, *mirror.pchan);
   }
@@ -1660,8 +1843,12 @@ static void wm_xr_transform_restore(bContext *C, XrTransformData *data)
   }
   for (const int i : data->objects.index_range()) {
     wm_xr_transform_restore_object(C, data->objects[i], data->object_channels[i]);
+    wm_xr_physics_grab_cancel(
+        CTX_data_scene(C), data->objects[i], data->object_original[i], data->object_channels[i]);
   }
   wm_xr_transform_restore_object_neighbors(C, data);
+  data->affect.restore();
+  wm_xr_transform_physics_reset(C, data);
 }
 
 /**
@@ -1692,7 +1879,7 @@ static bool wm_xr_transform_is_valid(const bContext *C, const XrTransformData *d
       return false;
     }
   }
-  if (data->is_started) {
+  if (data->is_started && !data->is_cursor) {
     const Vector<Object *> edit_objects = wm_xr_direct_edit_objects(C);
     if (data->is_edit == edit_objects.is_empty()) {
       return false;
@@ -1716,11 +1903,15 @@ static bool wm_xr_transform_is_valid(const bContext *C, const XrTransformData *d
  * Handle grab: move along, rotate around or scale along one axis, following the
  * controller location relative to the handle center. The change in world space is written to
  * \a r_delta.
+ * \param item_center, item_axis: What turns or scales around another point than the handles (the
+ * pivot "Individual Origins"). Otherwise the center and axis of the handles.
  */
 static void wm_xr_transform_handle_delta(const XrTransformData *data,
                                          const wmXrActionData *actiondata,
                                          const XrTransformSteps &steps,
                                          const bool precision,
+                                         const float item_center[3],
+                                         const float item_axis[3],
                                          float r_delta[4][4])
 {
   const int type = data->handle / 3;
@@ -1755,10 +1946,10 @@ static void wm_xr_transform_handle_delta(const XrTransformData *data,
       float angle = atan2f(dot_v3v3(cross, axis), dot_v3v3(v0, v1));
       angle = wm_xr_transform_snap(angle, steps.rotation);
       float rot[3][3], rot4[4][4], pivot[4][4], pivot_inv[4][4];
-      axis_angle_normalized_to_mat3(rot, axis, angle);
+      axis_angle_normalized_to_mat3(rot, item_axis, angle);
       copy_m4_m3(rot4, rot);
       unit_m4(pivot);
-      copy_v3_v3(pivot[3], center);
+      copy_v3_v3(pivot[3], item_center);
       invert_m4_m4(pivot_inv, pivot);
       mul_m4_series(r_delta, pivot, rot4, pivot_inv);
       break;
@@ -1778,11 +1969,11 @@ static void wm_xr_transform_handle_delta(const XrTransformData *data,
       unit_m4(scale);
       for (int i = 0; i < 3; i++) {
         for (int j = 0; j < 3; j++) {
-          scale[i][j] += (fac - 1.0f) * axis[i] * axis[j];
+          scale[i][j] += (fac - 1.0f) * item_axis[i] * item_axis[j];
         }
       }
       unit_m4(pivot);
-      copy_v3_v3(pivot[3], center);
+      copy_v3_v3(pivot[3], item_center);
       invert_m4_m4(pivot_inv, pivot);
       mul_m4_series(r_delta, pivot, scale, pivot_inv);
       break;
@@ -1798,7 +1989,12 @@ static void wm_xr_transform_snap_init(bContext *C, wmXrSessionState *state, XrTr
 {
   data->snap_init = true;
   Vector<const Object *> exclude;
-  if (data->is_edit) {
+  Vector<const Object *> frozen;
+  if (data->is_cursor) {
+    data->snap_sources.append(float3(0.0f));
+    data->snap_source_items.append(0);
+  }
+  else if (data->is_edit) {
     for (Object *ob : wm_xr_direct_edit_objects(C)) {
       /* Of meshes the part that doesn't move is left. */
       if (data->use_proportional || ob->type != OB_MESH) {
@@ -1825,6 +2021,19 @@ static void wm_xr_transform_snap_init(bContext *C, wmXrSessionState *state, XrTr
         data->snap_source_items.append(i);
       }
       exclude.append_non_duplicates(data->pchan_objects[i]);
+    }
+  }
+  else if (data->affect.moves_origins()) {
+    /* The origins move, the geometry around them stays and is the main thing to snap to. */
+    for (const int i : data->objects.index_range()) {
+      data->snap_sources.append(float3(0.0f));
+      data->snap_source_items.append(i);
+      frozen.append(data->objects[i]);
+    }
+    for (const XrTransformNeighbor &neighbor : data->object_neighbors) {
+      if (neighbor.factor != 0.0f) {
+        frozen.append(neighbor.ob);
+      }
     }
   }
   else {
@@ -1858,7 +2067,7 @@ static void wm_xr_transform_snap_init(bContext *C, wmXrSessionState *state, XrTr
       }
     }
   }
-  data->snap_targets = wm_xr_snap_targets_create(C, state, exclude);
+  data->snap_targets = wm_xr_snap_targets_create(C, state, exclude, frozen);
 }
 
 static void wm_xr_transform_snap_uninit(XrTransformData *data)
@@ -1898,6 +2107,9 @@ static Vector<float3> wm_xr_transform_snap_points(bContext *C,
     for (const float3 &co : data->selected_start) {
       points.append(math::transform_point(ends[0], co));
     }
+  }
+  else if (data->is_cursor) {
+    return {ends[0].location()};
   }
   else {
     const Object *obact = CTX_data_active_object(C);
@@ -2063,6 +2275,44 @@ static void wm_xr_transform_snap_haptic(bContext *C,
 }
 
 /**
+ * Both hands with a pivot: turn and scale around it by the change \a delta of the hands, without
+ * moving along with them.
+ * \param basis: Axes of local constraints.
+ * \return The change in world space.
+ */
+static float4x4 wm_xr_transform_pivot_delta(const XrTransformSettings &settings,
+                                            const float delta[4][4],
+                                            const float3 &pivot,
+                                            const float basis[3][3])
+{
+  /* Along the axes of the constraint, so that it also limits scaling to them. */
+  float4x4 start = float4x4::identity();
+  if (settings.local) {
+    copy_m4_m3(start.ptr(), basis);
+    normalize_m4(start.ptr());
+  }
+  float4x4 end = float4x4(delta) * start;
+  start.location() = pivot;
+  end.location() = pivot;
+  float4x4 end_constrained;
+  wm_xr_transform_constrain(settings, start.ptr(), end.ptr(), basis, end_constrained.ptr());
+  return end_constrained * math::invert(start);
+}
+
+/** "Affect Only > Locations": the objects keep their rotation and scale. */
+static void wm_xr_transform_only_locations(const XrTransformData *data, MutableSpan<float4x4> ends)
+{
+  if (!data->only_locations || data->objects.is_empty()) {
+    return;
+  }
+  for (const int i : ends.index_range()) {
+    const float3 location = ends[i].location();
+    ends[i] = data->object_original[i];
+    ends[i].location() = location;
+  }
+}
+
+/**
  * World space matrices of the moved items for the pose of the controllers, with the axis
  * constraints and snapped to increments.
  * \param r_axis_mask, r_axes: Axes the geometry snapping offset is limited to.
@@ -2085,10 +2335,21 @@ static void wm_xr_transform_ends_calc(bContext *C,
   r_can_snap_location = true;
 
   if (data->handle != -1) {
-    float delta[4][4];
-    wm_xr_transform_handle_delta(data, actiondata, steps, (modifier & KM_SHIFT) != 0, delta);
+    const bool use_individual = data->pivot_type == V3D_AROUND_LOCAL_ORIGINS && !data->is_edit;
     for (int i = 0; i < items_num; i++) {
-      r_ends[i] = float4x4(delta) * wm_xr_transform_item_start(data, i);
+      const float4x4 start = wm_xr_transform_item_start(data, i);
+      float3 center(data->handle_center);
+      float3 axis(data->handle_axis);
+      if (use_individual) {
+        center = start.location();
+        if (state && state->tools.constraint_local) {
+          axis = math::normalize(start[data->handle % 3].xyz());
+        }
+      }
+      float delta[4][4];
+      wm_xr_transform_handle_delta(
+          data, actiondata, steps, (modifier & KM_SHIFT) != 0, center, axis, delta);
+      r_ends[i] = float4x4(delta) * start;
     }
     if (data->handle / 3 == XR_HANDLE_MOVE) {
       r_axis_mask = 1;
@@ -2109,7 +2370,7 @@ static void wm_xr_transform_ends_calc(bContext *C,
         wm_xr_tools_haptic(
             &CTX_wm_manager(C)->xr, state, actiondata->user_path_other, XR_HAPTIC_GRAB);
       }
-      wm_xr_transform_start_store(data, frame);
+      wm_xr_transform_start_store(C, data, frame);
       data->bimanual_prev = actiondata->bimanual;
     }
 
@@ -2129,7 +2390,22 @@ static void wm_xr_transform_ends_calc(bContext *C,
     settings.local = state ? state->tools.constraint_local : false;
     settings.steps = steps;
 
-    if (data->is_edit) {
+    if (actiondata->bimanual && data->pivot) {
+      float basis[3][3];
+      const Object *ob_basis = data->is_edit ? CTX_data_edit_object(C) : nullptr;
+      copy_m3_m4(basis,
+                 (ob_basis ?
+                      ob_basis->object_to_world() :
+                      wm_xr_transform_item_start(data, wm_xr_transform_active_item(C, data)))
+                     .ptr());
+      const float4x4 pivot_delta = wm_xr_transform_pivot_delta(
+          settings, delta, *data->pivot, basis);
+      for (int i = 0; i < items_num; i++) {
+        r_ends[i] = pivot_delta * wm_xr_transform_item_start(data, i);
+      }
+      r_can_snap_location = false;
+    }
+    else if (data->is_edit) {
       /* Edit mode: transform the selection as one rigid piece around its center. */
       const float3 center = math::transform_point(data->edit_delta_start, data->center);
       float start[4][4], end[4][4], end_constrained[4][4];
@@ -2173,6 +2449,11 @@ static void wm_xr_transform_ends_calc(bContext *C,
         else {
           mul_m4_m4m4(end, delta, start.ptr());
         }
+        if (actiondata->bimanual && data->pivot_type == V3D_AROUND_LOCAL_ORIGINS) {
+          /* Each around its own origin, they don't move. */
+          copy_v3_v3(end[3], start.location());
+          r_can_snap_location = false;
+        }
         copy_m3_m4(basis, start.ptr());
         wm_xr_transform_constrain(settings, start.ptr(), end, basis, end_constrained);
         r_ends[i] = float4x4(end_constrained);
@@ -2183,6 +2464,7 @@ static void wm_xr_transform_ends_calc(bContext *C,
     }
     r_axis_mask = settings.axes;
   }
+  wm_xr_transform_only_locations(data, r_ends);
 }
 
 static void wm_xr_transform_apply(bContext *C,
@@ -2267,7 +2549,7 @@ static void wm_xr_transform_apply(bContext *C,
     }
   }
   if (snapped && (ts->snap_flag & SCE_SNAP_ROTATE) && !axis_mask && data->pchans.is_empty() &&
-      !math::is_zero(snap_normal))
+      !data->only_locations && !math::is_zero(snap_normal))
   {
     wm_xr_transform_align_rotation(
         data, snap_item, float3(state->tools.snap_point_target), snap_normal, ends);
@@ -2295,7 +2577,7 @@ static Vector<RNAPath> wm_xr_transform_key_paths(const short rotmode, const bool
 static void wm_xr_transform_autokey(bContext *C, XrTransformData *data)
 {
   Scene *scene = CTX_data_scene(C);
-  if (!scene || data->is_edit || !animrig::is_autokey_on(scene)) {
+  if (!scene || data->is_edit || data->is_cursor || !animrig::is_autokey_on(scene)) {
     return;
   }
   for (int i = 0; i < data->pchans.size(); i++) {
@@ -2380,6 +2662,9 @@ static void wm_xr_transform_uninit(bContext *C, wmOperator *op)
   if (data) {
     wm_xr_transform_ik_end(C, data, false);
     wm_xr_transform_snap_uninit(data);
+    if (data->has_physics_grab) {
+      wm_xr_physics_grab_end();
+    }
   }
   if (wmXrSessionState *state = wm_xr_tools_state_get(C)) {
     state->tools.snap_point_visible = false;
@@ -2408,7 +2693,7 @@ static bool wm_xr_transform_start(bContext *C,
   }
   float frame[4][4];
   wm_xr_transform_frame_get(actiondata, frame);
-  wm_xr_transform_start_store(data, frame);
+  wm_xr_transform_start_store(C, data, frame);
   data->bimanual_prev = actiondata->bimanual;
   data->is_started = true;
   wm_xr_tools_haptic(&CTX_wm_manager(C)->xr, state, data->user_path, XR_HAPTIC_GRAB);
@@ -2495,6 +2780,7 @@ static wmOperatorStatus wm_xr_transform_grab_invoke(bContext *C,
    * to do. Otherwise the held trigger would start it again. */
   if (STREQ(tools.grab_continue_path, data->user_path)) {
     /* The other hand let go, this one still holds the selection. */
+    data->is_cursor = tools.grab_continue_cursor;
     data->is_cancelled = tools.grab_continue_cancelled ||
                          !wm_xr_transform_start(C, state, data, actiondata, -1);
   }
@@ -2504,6 +2790,9 @@ static wmOperatorStatus wm_xr_transform_grab_invoke(bContext *C,
         C, state, data->user_path, toggle, &data->was_selected);
     if (hover == XR_HOVER_NONE) {
       data->is_cancelled = true;
+    }
+    else if (hover == XR_HOVER_CURSOR) {
+      data->is_cursor = true;
     }
     else if (hover == XR_HOVER_HANDLE) {
       const wmXrController *controller = static_cast<const wmXrController *>(BLI_findstring(
@@ -2549,7 +2838,8 @@ static void wm_xr_transform_grab_update(bContext *C,
       return;
     }
     /* The puller extrudes curves and bones, then the new points follow the hand. */
-    data->is_extruded = wm_xr_direct_drag_extrudes(C, state, data->user_path) &&
+    data->is_extruded = !data->is_cursor &&
+                        wm_xr_direct_drag_extrudes(C, state, data->user_path) &&
                         data->extrude.run(C);
     /* From here, so that nothing jumps. */
     if (!wm_xr_transform_start(C, state, data, actiondata, -1)) {
@@ -2563,7 +2853,7 @@ static void wm_xr_transform_grab_update(bContext *C,
   wm_xr_transform_proportional_update(C, state, data);
   data->is_dirty = true;
   /* Dense meshes take longer to update. */
-  if (!data->is_edit || data->rate.is_due()) {
+  if ((!data->is_edit && !data->affect.is_used()) || data->rate.is_due()) {
     data->rate.begin();
     wm_xr_transform_apply(C, op, data, actiondata);
     data->rate.end();
@@ -2614,9 +2904,17 @@ static bool wm_xr_transform_grab_finish(bContext *C,
     /* Catch up if the last input was skipped. */
     wm_xr_transform_apply(C, op, data, actiondata);
   }
+  if (data->is_cursor) {
+    /* No undo step: undo never changes the 3D cursor. */
+    return false;
+  }
   wm_xr_transform_ik_end(C, data, true);
   wm_xr_transform_autokey(C, data);
   wm_xr_transform_automerge(C, data);
+  if (wm_xr_transform_physics_reset(C, data)) {
+    BKE_report(
+        op->reports, RPT_WARNING, "The physics bake is outdated, delete it to simulate again");
+  }
   ED_undo_push(C,
                data->is_edit            ? "XR Transform Mesh" :
                !data->pchans.is_empty() ? "XR Transform Pose" :
@@ -2669,6 +2967,7 @@ static wmOperatorStatus wm_xr_transform_grab_modal(bContext *C,
       if (actiondata->bimanual) {
         STRNCPY(tools.grab_continue_path, actiondata->user_path_other);
         tools.grab_continue_cancelled = data->is_cancelled;
+        tools.grab_continue_cursor = data->is_cursor;
       }
       else {
         wm_xr_ui_panel_modifier_once_clear(state->ui_panel);
@@ -2732,7 +3031,23 @@ enum eXrToolGroup {
   XR_TOOL_GROUP_EDIT_MESH = 1 << 1,
   XR_TOOL_GROUP_SCULPT = 1 << 2,
   XR_TOOL_GROUP_PAINT = 1 << 3,
+  /** Edit modes without own tools. */
   XR_TOOL_GROUP_OTHER = 1 << 4,
+  /** Curves, and the newer curves (hair). */
+  XR_TOOL_GROUP_EDIT_CURVE = 1 << 5,
+  XR_TOOL_GROUP_EDIT_CURVES = 1 << 6,
+  /** Surfaces, metaballs and lattices. */
+  XR_TOOL_GROUP_EDIT_SHEAR = 1 << 7,
+  XR_TOOL_GROUP_EDIT_TEXT = 1 << 8,
+  XR_TOOL_GROUP_EDIT_ARMATURE = 1 << 9,
+  XR_TOOL_GROUP_POSE = 1 << 10,
+  XR_TOOL_GROUP_SCULPT_CURVES = 1 << 11,
+  XR_TOOL_GROUP_PARTICLE = 1 << 12,
+  XR_TOOL_GROUP_GP_DRAW = 1 << 13,
+  XR_TOOL_GROUP_GP_EDIT = 1 << 14,
+  XR_TOOL_GROUP_GP_SCULPT = 1 << 15,
+  XR_TOOL_GROUP_GP_WEIGHT = 1 << 16,
+  XR_TOOL_GROUP_GP_VERTEX = 1 << 17,
 };
 
 struct XrToolDef {
@@ -2747,10 +3062,25 @@ static constexpr int G_EM = XR_TOOL_GROUP_EDIT_MESH;
 static constexpr int G_SC = XR_TOOL_GROUP_SCULPT;
 static constexpr int G_PT = XR_TOOL_GROUP_PAINT;
 static constexpr int G_OT = XR_TOOL_GROUP_OTHER;
+static constexpr int G_CU = XR_TOOL_GROUP_EDIT_CURVE;
+static constexpr int G_CS = XR_TOOL_GROUP_EDIT_CURVES;
+static constexpr int G_SH = XR_TOOL_GROUP_EDIT_SHEAR;
+static constexpr int G_TX = XR_TOOL_GROUP_EDIT_TEXT;
+static constexpr int G_AR = XR_TOOL_GROUP_EDIT_ARMATURE;
+static constexpr int G_PO = XR_TOOL_GROUP_POSE;
+static constexpr int G_HA = XR_TOOL_GROUP_SCULPT_CURVES;
+static constexpr int G_PA = XR_TOOL_GROUP_PARTICLE;
+static constexpr int G_GD = XR_TOOL_GROUP_GP_DRAW;
+static constexpr int G_GE = XR_TOOL_GROUP_GP_EDIT;
+static constexpr int G_GS = XR_TOOL_GROUP_GP_SCULPT;
+static constexpr int G_GW = XR_TOOL_GROUP_GP_WEIGHT;
+static constexpr int G_GV = XR_TOOL_GROUP_GP_VERTEX;
+/** Modes in which elements are selected and moved. */
+static constexpr int G_MOVE = G_OB | G_EM | G_OT | G_CU | G_CS | G_SH | G_AR | G_PO | G_GE;
 
 static const XrToolDef xr_toolbar_tools[] = {
     /* Sculpt and paint: brushes first. */
-    {G_SC | G_PT, "builtin.brush", "Brush"},
+    {G_SC | G_PT | G_HA | G_GD | G_GS | G_GW | G_GV, "builtin.brush", "Brush"},
     {G_SC, "builtin_brush.mask", "Mask"},
     {G_SC, "builtin_brush.draw_face_sets", "Face Sets"},
     {G_SC, "builtin.box_mask", "Box Mask"},
@@ -2762,13 +3092,58 @@ static const XrToolDef xr_toolbar_tools[] = {
     {G_SC, "builtin.line_project", "Line Project"},
     {G_SC, "builtin.mesh_filter", "Mesh Filter"},
     {G_SC, "builtin.face_set_edit", "Edit Face Set"},
+    /* Grease Pencil and hair. */
+    {G_HA, "builtin_brush.selection_paint", "Select Hair"},
+    {G_HA, "builtin_brush.density", "Density"},
+    {G_HA, "builtin_brush.add", "Add"},
+    {G_HA, "builtin_brush.delete", "Delete"},
+    {G_GD, "builtin_brush.Erase", "Erase"},
+    {G_GD, "builtin.line", "Line"},
+    {G_GD, "builtin.polyline", "Polyline"},
+    {G_GD, "builtin.arc", "Arc"},
+    {G_GD, "builtin.curve", "Curve"},
+    {G_GD, "builtin.box", "Box"},
+    {G_GD, "builtin.circle", "Circle"},
+    {G_GD, "builtin.trim", "Trim"},
+    {G_GD, "builtin.eyedropper", "Eyedropper"},
+    {G_GS, "builtin_brush.clone", "Clone"},
+    {G_GW | G_GV, "builtin_brush.blur", "Blur"},
+    {G_GW | G_GV, "builtin_brush.average", "Average"},
+    {G_GW | G_GV, "builtin_brush.smear", "Smear"},
+    {G_GV, "builtin_brush.replace", "Replace"},
+    /* Particle edit. */
+    {G_PA, "builtin_brush.Comb", "Comb"},
+    {G_PA, "builtin_brush.Smooth", "Smooth"},
+    {G_PA, "builtin_brush.Add", "Add"},
+    {G_PA, "builtin_brush.Length", "Length"},
+    {G_PA, "builtin_brush.Puff", "Puff"},
+    {G_PA, "builtin_brush.Cut", "Cut"},
+    {G_PA, "builtin_brush.Weight", "Weight"},
     /* Common tools. */
-    {G_OB | G_EM | G_OT, "builtin.select_box", "Select Box"},
-    {G_OB | G_EM | G_OT, "builtin.cursor", "Cursor"},
-    {G_OB | G_EM | G_SC | G_OT, "builtin.move", "Move"},
-    {G_OB | G_EM | G_SC | G_OT, "builtin.rotate", "Rotate"},
-    {G_OB | G_EM | G_SC | G_OT, "builtin.scale", "Scale"},
-    {G_OB | G_EM | G_OT, "builtin.transform", "Transform"},
+    {G_TX, "builtin.select_text", "Select Text"},
+    {G_MOVE | G_PA, "builtin.select_box", "Select Box"},
+    {G_MOVE | G_PA | G_TX | G_GD, "builtin.cursor", "Cursor"},
+    {G_MOVE | G_SC, "builtin.move", "Move"},
+    {G_MOVE | G_SC, "builtin.rotate", "Rotate"},
+    {G_MOVE | G_SC, "builtin.scale", "Scale"},
+    {G_MOVE, "builtin.transform", "Transform"},
+    /* Curves, armatures and Grease Pencil strokes. */
+    {G_CU | G_CS, "builtin.draw", "Draw"},
+    {G_CU | G_CS | G_GE, "builtin.pen", "Pen"},
+    {G_CU | G_AR, "builtin.extrude", "Extrude"},
+    {G_CU | G_CS | G_GE, "builtin.radius", "Radius"},
+    {G_CU | G_CS, "builtin.tilt", "Tilt"},
+    {G_CU, "builtin.randomize", "Randomize"},
+    {G_AR, "builtin.roll", "Roll"},
+    {G_AR, "builtin.bone_size", "B-Bone Size"},
+    {G_AR, "builtin.bone_envelope", "Envelope"},
+    {G_PO, "builtin.breakdowner", "Breakdowner"},
+    {G_PO, "builtin.push", "Push"},
+    {G_PO, "builtin.relax", "Relax"},
+    {G_GE, "builtin.bend", "Bend"},
+    {G_GE, "builtin.to_sphere", "To Sphere"},
+    {G_GE, "builtin.texture_gradient", "Gradient"},
+    {G_GD | G_GE, "builtin.interpolate", "Interpolate"},
     /* Mesh editing. */
     {G_EM, "builtin.extrude_region", "Extrude"},
     {G_EM, "builtin.extrude_along_normals", "Extrude Normals"},
@@ -2786,7 +3161,7 @@ static const XrToolDef xr_toolbar_tools[] = {
     {G_EM, "builtin.vertex_slide", "Vertex Slide"},
     {G_EM, "builtin.shrink_fatten", "Shrink/Fatten"},
     {G_EM, "builtin.push_pull", "Push/Pull"},
-    {G_EM, "builtin.shear", "Shear"},
+    {G_EM | G_CU | G_SH | G_AR | G_GE, "builtin.shear", "Shear"},
     {G_EM, "builtin.to_sphere", "To Sphere"},
     {G_EM, "builtin.rip_region", "Rip"},
     {G_EM, "builtin.rip_edge", "Rip Edge"},
@@ -2795,8 +3170,8 @@ static const XrToolDef xr_toolbar_tools[] = {
     {G_OB | G_EM, "builtin.primitive_cylinder_add", "Add Cylinder"},
     {G_OB | G_EM, "builtin.primitive_uv_sphere_add", "Add Sphere"},
     /* Annotations and measuring. */
-    {G_OB | G_EM | G_SC | G_PT | G_OT, "builtin.annotate", "Annotate"},
-    {G_OB | G_EM | G_OT, "builtin.measure", "Measure"},
+    {G_MOVE | G_SC | G_PT | G_TX | G_HA | G_GS | G_GW | G_GV, "builtin.annotate", "Annotate"},
+    {(G_MOVE & ~G_GE) | G_TX, "builtin.measure", "Measure"},
 };
 
 static int wm_xr_tools_group_from_mode(const int ctx_mode)
@@ -2812,6 +3187,34 @@ static int wm_xr_tools_group_from_mode(const int ctx_mode)
     case CTX_MODE_PAINT_WEIGHT:
     case CTX_MODE_PAINT_TEXTURE:
       return XR_TOOL_GROUP_PAINT;
+    case CTX_MODE_EDIT_CURVE:
+      return XR_TOOL_GROUP_EDIT_CURVE;
+    case CTX_MODE_EDIT_CURVES:
+      return XR_TOOL_GROUP_EDIT_CURVES;
+    case CTX_MODE_EDIT_SURFACE:
+    case CTX_MODE_EDIT_METABALL:
+    case CTX_MODE_EDIT_LATTICE:
+      return XR_TOOL_GROUP_EDIT_SHEAR;
+    case CTX_MODE_EDIT_TEXT:
+      return XR_TOOL_GROUP_EDIT_TEXT;
+    case CTX_MODE_EDIT_ARMATURE:
+      return XR_TOOL_GROUP_EDIT_ARMATURE;
+    case CTX_MODE_POSE:
+      return XR_TOOL_GROUP_POSE;
+    case CTX_MODE_SCULPT_CURVES:
+      return XR_TOOL_GROUP_SCULPT_CURVES;
+    case CTX_MODE_PARTICLE:
+      return XR_TOOL_GROUP_PARTICLE;
+    case CTX_MODE_PAINT_GREASE_PENCIL:
+      return XR_TOOL_GROUP_GP_DRAW;
+    case CTX_MODE_EDIT_GREASE_PENCIL:
+      return XR_TOOL_GROUP_GP_EDIT;
+    case CTX_MODE_SCULPT_GREASE_PENCIL:
+      return XR_TOOL_GROUP_GP_SCULPT;
+    case CTX_MODE_WEIGHT_GREASE_PENCIL:
+      return XR_TOOL_GROUP_GP_WEIGHT;
+    case CTX_MODE_VERTEX_GREASE_PENCIL:
+      return XR_TOOL_GROUP_GP_VERTEX;
     default:
       return XR_TOOL_GROUP_OTHER;
   }
@@ -2965,22 +3368,7 @@ static void wm_xr_tools_points_operator_call(bContext *C,
   }
 }
 
-static void wm_xr_tools_add_object(bContext *C,
-                                   const char *idname,
-                                   const float location[3],
-                                   FunctionRef<void(PointerRNA &ptr)> set_props)
-{
-  wm_xr_tools_operator_call(C, idname, [&](PointerRNA &ptr) {
-    RNA_float_set_array(&ptr, "location", location);
-    RNA_enum_set_identifier(C, &ptr, "align", "WORLD");
-    if (set_props) {
-      set_props(ptr);
-    }
-  });
-}
-
-/** Call \a fn with the 3D viewport of the VR Tool View as context (if it is open). */
-static void wm_xr_tools_tool_window_call(bContext *C, FunctionRef<void()> fn)
+void wm_xr_tools_tool_window_call(bContext *C, FunctionRef<void()> fn)
 {
   wmXrSessionState *state = wm_xr_tools_state_get(C);
   wmWindow *tool_win = state ? wm_xr_tool_window_get(CTX_wm_manager(C), state) : nullptr;
@@ -3107,14 +3495,26 @@ static void wm_xr_tools_command_exec(bContext *C,
                                      const int command,
                                      const float location[3])
 {
-  const float size = wm_xr_tools_add_size(C);
   Object *obedit = CTX_data_edit_object(C);
 
   if (wm_xr_animation_command_exec(C, op, command)) {
     return;
   }
   wmXrSessionState *xr_state = wm_xr_tools_state_get(C);
+  if (xr_state && wm_xr_ui_bars_command_exec(C, op, xr_state, command)) {
+    return;
+  }
   if (xr_state && wm_xr_menu_command_exec(C, op, xr_state, command)) {
+    return;
+  }
+  if (xr_state && wm_xr_motion_command_exec(C, op, xr_state, command)) {
+    return;
+  }
+  if (xr_state && wm_xr_object_command_exec(C, op, xr_state, command, location)) {
+    return;
+  }
+
+  if (wm_xr_add_command_exec(C, op, command, location, wm_xr_tools_add_size(C))) {
     return;
   }
 
@@ -3183,84 +3583,6 @@ static void wm_xr_tools_command_exec(bContext *C,
         wm_xr_tools_operator_call(C, "OBJECT_OT_duplicate", nullptr);
       }
       break;
-    case XR_UI_COMMAND_ADD_CUBE:
-      wm_xr_tools_add_object(C, "MESH_OT_primitive_cube_add", location, [&](PointerRNA &ptr) {
-        RNA_float_set(&ptr, "size", size);
-      });
-      break;
-    case XR_UI_COMMAND_ADD_SPHERE:
-      wm_xr_tools_add_object(C, "MESH_OT_primitive_uv_sphere_add", location, [&](PointerRNA &ptr) {
-        RNA_float_set(&ptr, "radius", size * 0.5f);
-      });
-      break;
-    case XR_UI_COMMAND_ADD_CYLINDER:
-      wm_xr_tools_add_object(C, "MESH_OT_primitive_cylinder_add", location, [&](PointerRNA &ptr) {
-        RNA_float_set(&ptr, "radius", size * 0.5f);
-        RNA_float_set(&ptr, "depth", size);
-      });
-      break;
-    case XR_UI_COMMAND_ADD_PLANE:
-      wm_xr_tools_add_object(C, "MESH_OT_primitive_plane_add", location, [&](PointerRNA &ptr) {
-        RNA_float_set(&ptr, "size", size);
-      });
-      break;
-    case XR_UI_COMMAND_ADD_CONE:
-      wm_xr_tools_add_object(C, "MESH_OT_primitive_cone_add", location, [&](PointerRNA &ptr) {
-        RNA_float_set(&ptr, "radius1", size * 0.5f);
-        RNA_float_set(&ptr, "depth", size);
-      });
-      break;
-    case XR_UI_COMMAND_ADD_TORUS:
-      wm_xr_tools_add_object(C, "MESH_OT_primitive_torus_add", location, [&](PointerRNA &ptr) {
-        RNA_float_set(&ptr, "major_radius", size * 0.5f);
-        RNA_float_set(&ptr, "minor_radius", size * 0.15f);
-      });
-      break;
-    case XR_UI_COMMAND_ADD_MONKEY:
-      wm_xr_tools_add_object(C, "MESH_OT_primitive_monkey_add", location, [&](PointerRNA &ptr) {
-        RNA_float_set(&ptr, "size", size);
-      });
-      break;
-    case XR_UI_COMMAND_ADD_LIGHT_POINT:
-    case XR_UI_COMMAND_ADD_LIGHT_AREA:
-    case XR_UI_COMMAND_ADD_LIGHT_SUN:
-      if (!obedit) {
-        const char *type = (command == XR_UI_COMMAND_ADD_LIGHT_POINT) ? "POINT" :
-                           (command == XR_UI_COMMAND_ADD_LIGHT_SUN)   ? "SUN" :
-                                                                        "AREA";
-        wm_xr_tools_add_object(C, "OBJECT_OT_light_add", location, [&](PointerRNA &ptr) {
-          RNA_enum_set_identifier(C, &ptr, "type", type);
-        });
-      }
-      break;
-    case XR_UI_COMMAND_ADD_CAMERA:
-      if (!obedit) {
-        wm_xr_animation_camera_add(C, op, location);
-      }
-      break;
-    case XR_UI_COMMAND_MODE_OBJECT:
-    case XR_UI_COMMAND_MODE_EDIT:
-    case XR_UI_COMMAND_MODE_SCULPT:
-    case XR_UI_COMMAND_MODE_VERTEX_PAINT:
-    case XR_UI_COMMAND_MODE_WEIGHT_PAINT:
-    case XR_UI_COMMAND_MODE_TEXTURE_PAINT:
-    case XR_UI_COMMAND_MODE_POSE: {
-      if (!CTX_data_active_object(C)) {
-        BKE_report(op->reports, RPT_WARNING, "No active object to change the mode of");
-        break;
-      }
-      const char *mode = (command == XR_UI_COMMAND_MODE_OBJECT)       ? "OBJECT" :
-                         (command == XR_UI_COMMAND_MODE_EDIT)         ? "EDIT" :
-                         (command == XR_UI_COMMAND_MODE_SCULPT)       ? "SCULPT" :
-                         (command == XR_UI_COMMAND_MODE_VERTEX_PAINT) ? "VERTEX_PAINT" :
-                         (command == XR_UI_COMMAND_MODE_WEIGHT_PAINT) ? "WEIGHT_PAINT" :
-                         (command == XR_UI_COMMAND_MODE_POSE)         ? "POSE" :
-                                                                        "TEXTURE_PAINT";
-      wm_xr_tools_operator_call(C, "OBJECT_OT_mode_set", [&](PointerRNA &ptr) {
-        RNA_enum_set_identifier(C, &ptr, "mode", mode);
-      });
-      break;
-    }
     case XR_UI_COMMAND_SELECT_MODE_VERT:
     case XR_UI_COMMAND_SELECT_MODE_EDGE:
     case XR_UI_COMMAND_SELECT_MODE_FACE:
@@ -3287,13 +3609,6 @@ static void wm_xr_tools_command_exec(bContext *C,
     case XR_UI_COMMAND_SNAP_ALIGN_ROTATION:
       CTX_data_scene(C)->toolsettings->snap_flag ^= SCE_SNAP_ROTATE;
       WM_event_add_notifier(C, NC_SCENE | ND_TOOLSETTINGS, nullptr);
-      break;
-    case XR_UI_COMMAND_ADD_EMPTY:
-      if (!obedit) {
-        wm_xr_tools_add_object(C, "OBJECT_OT_empty_add", location, [&](PointerRNA &ptr) {
-          RNA_float_set(&ptr, "radius", size * 0.5f);
-        });
-      }
       break;
     default:
       if (command >= XR_UI_COMMAND_SNAP_SET_FIRST) {

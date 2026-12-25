@@ -1983,14 +1983,21 @@ void ED_view3d_draw_offscreen_simple(Depsgraph *depsgraph,
     if (draw_flags & V3D_OFSDRAW_XR_SHOW_CUSTOM_OVERLAYS) {
       v3d.flag2 |= V3D_XR_SHOW_CUSTOM_OVERLAYS;
     }
+    if (draw_flags & V3D_OFSDRAW_XR_SHOW_UV_GRID) {
+      v3d.flag2 |= V3D_XR_SHOW_UV_GRID;
+    }
     if (draw_flags & V3D_OFSDRAW_XR_SHOW_PASSTHROUGH) {
       v3d.flag2 |= V3D_XR_SHOW_PASSTHROUGH;
     }
     /* Disable other overlays (set all available _HIDE_ flags). */
     v3d.overlay.flag |= V3D_OVERLAY_HIDE_CURSOR | V3D_OVERLAY_HIDE_TEXT |
-                        V3D_OVERLAY_HIDE_MOTION_PATHS | V3D_OVERLAY_HIDE_OBJECT_ORIGINS;
+                        V3D_OVERLAY_HIDE_OBJECT_ORIGINS;
     if ((draw_flags & V3D_OFSDRAW_SHOW_OBJECT_EXTRAS) == 0) {
       v3d.overlay.flag |= V3D_OVERLAY_HIDE_OBJECT_XTRAS;
+    }
+    if (!is_xr_surface) {
+      /* In VR they are useful for posing, and there are only some after calculating them. */
+      v3d.overlay.flag |= V3D_OVERLAY_HIDE_MOTION_PATHS;
     }
     if ((object_type_exclude_viewport_override & (1 << OB_ARMATURE)) != 0) {
       v3d.overlay.flag |= V3D_OVERLAY_HIDE_BONES;
@@ -2000,6 +2007,8 @@ void ED_view3d_draw_offscreen_simple(Depsgraph *depsgraph,
 
   if (is_xr_surface) {
     v3d.flag |= V3D_XR_SESSION_SURFACE;
+    /* Seams are marked in VR too. */
+    v3d.overlay.edit_flag |= V3D_OVERLAY_EDIT_SEAMS;
   }
 
   v3d.object_type_exclude_viewport = object_type_exclude_viewport_override;

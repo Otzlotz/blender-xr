@@ -129,7 +129,7 @@ class SmearWeightPaintOperation : public WeightPaintOperation {
   {
     using namespace blender::ed::greasepencil;
 
-    this->get_mouse_input_sample(extension_sample);
+    this->get_mouse_input_sample(C, extension_sample);
 
     /* For the Smear tool, we use the direction of the brush during the stroke movement. The
      * direction is derived from the current and previous mouse position. */

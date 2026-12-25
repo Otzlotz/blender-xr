@@ -26,6 +26,7 @@ enum eV3DOffscreenDrawFlag : int {
   /* By default, the viewport background is set to use the world.
    * In some specific case, we want to use the actual setting from the viewport or scene data. */
   V3D_OFSDRAW_NO_WORLD_BACKGROUND_OVERRIDE = (1 << 8),
+  V3D_OFSDRAW_XR_SHOW_UV_GRID = (1 << 9),
 };
 ENUM_OPERATORS(eV3DOffscreenDrawFlag)
 

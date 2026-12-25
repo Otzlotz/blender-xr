@@ -56,6 +56,8 @@ class CombOperation : public CurvesSculptStrokeOperation {
 
   /** Only used when a 3D brush is used. */
   CurvesBrush3D brush_3d_;
+  /** Only in VR. */
+  BrushHandPosition hand_position_;
 
   /** Solver for length and collision constraints. */
   CurvesConstraintSolver constraint_solver_;
@@ -118,7 +120,7 @@ struct CombOperationExecutor {
     brush_radius_factor_ = brush_radius_factor(*brush_, stroke_extension);
     brush_strength_ = brush_strength_get(curves_sculpt_->paint, *brush_, stroke_extension);
 
-    const eBrushFalloffShape falloff_shape = eBrushFalloffShape(brush_->falloff_shape);
+    const eBrushFalloffShape falloff_shape = brush_falloff_shape(*brush_, *ctx_.region);
 
     transforms_ = CurvesSurfaceTransforms(*curves_ob_orig_, curves_id_orig_->surface);
 
@@ -287,18 +289,20 @@ struct CombOperationExecutor {
   void comb_spherical_with_symmetry(MutableSpan<bool> r_changed_curves)
   {
     float3 brush_start_wo, brush_end_wo;
-    ED_view3d_win_to_3d(
-        ctx_.v3d,
-        ctx_.region,
-        math::transform_point(transforms_.curves_to_world, self_->brush_3d_.position_cu),
-        brush_pos_prev_re_,
-        brush_start_wo);
-    ED_view3d_win_to_3d(
-        ctx_.v3d,
-        ctx_.region,
-        math::transform_point(transforms_.curves_to_world, self_->brush_3d_.position_cu),
-        brush_pos_re_,
-        brush_end_wo);
+    if (!self_->hand_position_.stroke_extend(*ctx_.region, brush_start_wo, brush_end_wo)) {
+      ED_view3d_win_to_3d(
+          ctx_.v3d,
+          ctx_.region,
+          math::transform_point(transforms_.curves_to_world, self_->brush_3d_.position_cu),
+          brush_pos_prev_re_,
+          brush_start_wo);
+      ED_view3d_win_to_3d(
+          ctx_.v3d,
+          ctx_.region,
+          math::transform_point(transforms_.curves_to_world, self_->brush_3d_.position_cu),
+          brush_pos_re_,
+          brush_end_wo);
+    }
     const float3 brush_start_cu = math::transform_point(transforms_.world_to_curves,
                                                         brush_start_wo);
     const float3 brush_end_cu = math::transform_point(transforms_.world_to_curves, brush_end_wo);
@@ -397,6 +401,10 @@ struct CombOperationExecutor {
                                                                    brush_radius_base_re_);
     if (brush_3d.has_value()) {
       self_->brush_3d_ = *brush_3d;
+      self_->hand_position_.stroke_begin(
+          *ctx_.region,
+          *ctx_.rv3d,
+          math::transform_point(transforms_.curves_to_world, self_->brush_3d_.position_cu));
       remember_stroke_position(
           *curves_sculpt_,
           math::transform_point(transforms_.curves_to_world, self_->brush_3d_.position_cu));
