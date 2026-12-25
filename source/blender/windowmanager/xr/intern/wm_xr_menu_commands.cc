@@ -217,6 +217,8 @@ void wm_xr_menu_state_update(const bContext *C, wmXrSessionState *state)
   menu.object_extras = (settings.draw_flags & V3D_OFSDRAW_SHOW_OBJECT_EXTRAS) != 0;
   menu.floor = (settings.draw_flags & V3D_OFSDRAW_SHOW_GRIDFLOOR) != 0;
   menu.uv_grid = (settings.flag & XR_SESSION_SHOW_UV_GRID) != 0;
+  menu.bisect_fill = state->tools.bisect_fill;
+  menu.bisect_clear = state->tools.bisect_clear;
   state->tools.menu = menu;
 }
 
@@ -507,6 +509,10 @@ bool wm_xr_menu_command_exec(bContext *C,
 
   /* The menu may be a few updates old. */
   wm_xr_menu_state_update(C, state);
+  if (command >= XR_UI_COMMAND_UV_FIRST && command <= XR_UI_COMMAND_UV_LAST) {
+    wm_xr_uv_action(C, op, state, eXrUvAction(command - XR_UI_COMMAND_UV_FIRST));
+    return true;
+  }
   const wmXrMenuState &menu = state->tools.menu;
   ToolSettings *ts = CTX_data_scene(C)->toolsettings;
   wmWindowManager *wm = CTX_wm_manager(C);
@@ -587,6 +593,12 @@ bool wm_xr_menu_command_exec(bContext *C,
       wm->xr.session_settings.draw_flags ^= V3D_OFSDRAW_SHOW_GRIDFLOOR;
       WM_event_add_notifier(C, NC_WM | ND_XR_DATA_CHANGED, nullptr);
       return true;
+    case XR_UI_COMMAND_BISECT_FILL:
+      state->tools.bisect_fill = !state->tools.bisect_fill;
+      return true;
+    case XR_UI_COMMAND_BISECT_CLEAR:
+      state->tools.bisect_clear = !state->tools.bisect_clear;
+      return true;
     default:
       return false;
   }
@@ -598,6 +610,14 @@ bool wm_xr_menu_command_keeps_menu(const int command)
       command < XR_UI_COMMAND_OPERATOR_FIRST + int(ARRAY_SIZE(menu_operators)))
   {
     return menu_operators[command - XR_UI_COMMAND_OPERATOR_FIRST].keeps_menu;
+  }
+  if (ELEM(command,
+           XR_UI_COMMAND_UV_LIVE_UNWRAP,
+           XR_UI_COMMAND_UV_GRID,
+           XR_UI_COMMAND_BISECT_FILL,
+           XR_UI_COMMAND_BISECT_CLEAR))
+  {
+    return true;
   }
   return (command >= XR_UI_COMMAND_SUBDIVISION && command <= XR_UI_COMMAND_SHADE_SMOOTH) ||
          (command >= XR_UI_COMMAND_PROPORTIONAL && command <= XR_UI_COMMAND_VIEW_FLOOR);

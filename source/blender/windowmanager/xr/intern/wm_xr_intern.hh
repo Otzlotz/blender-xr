@@ -307,6 +307,9 @@ struct wmXrMenuState {
   int uv_live_unwrap;
   /** The color grid is shown on the UV map. */
   int uv_grid;
+  /** Copies of the options in #wmXrToolsState. */
+  int bisect_fill;
+  int bisect_clear;
 };
 
 /** State of all VR UI panels. */
@@ -428,6 +431,21 @@ struct wmXrUiPanelState {
   static constexpr float handle_color[4] = {1.0f, 0.86f, 0.3f, 1.0f};
 };
 
+/** Entries of the UV menu, for meshes in edit mode. */
+enum eXrUvAction {
+  XR_UV_MARK_SEAM,
+  XR_UV_CLEAR_SEAM,
+  XR_UV_UNWRAP,
+  XR_UV_SMART_PROJECT,
+  XR_UV_PACK_ISLANDS,
+  /** Marking and clearing seams unwraps right away. */
+  XR_UV_LIVE_UNWRAP,
+  /** Show a color grid on the UV map, without changing the materials. */
+  XR_UV_GRID,
+  /** Open the UV editor beside the user, the selection is the same there. */
+  XR_UV_EDITOR,
+};
+
 /** Commands of VR-only buttons that are run with a context (see #WM_OT_xr_ui_command). */
 enum eXrUiCommand {
   XR_UI_COMMAND_NONE = 0,
@@ -521,6 +539,22 @@ enum eXrUiCommand {
   XR_UI_COMMAND_EDITOR_FIRST = 3000,
   /** Run an operator of the menus: the #wm_xr_menu_operator_get() index is added to this. */
   XR_UI_COMMAND_OPERATOR_FIRST = 4000,
+  /** Commands from here on are also the IDs of their buttons in the radial menu. */
+  XR_UI_COMMAND_DIRECT_FIRST = 5000,
+  /* UV menu: 6000 and the #eXrUvAction. */
+  XR_UI_COMMAND_UV_FIRST = 6000,
+  XR_UI_COMMAND_UV_MARK_SEAM = 6000 + XR_UV_MARK_SEAM,
+  XR_UI_COMMAND_UV_CLEAR_SEAM = 6000 + XR_UV_CLEAR_SEAM,
+  XR_UI_COMMAND_UV_UNWRAP = 6000 + XR_UV_UNWRAP,
+  XR_UI_COMMAND_UV_SMART_PROJECT = 6000 + XR_UV_SMART_PROJECT,
+  XR_UI_COMMAND_UV_PACK_ISLANDS = 6000 + XR_UV_PACK_ISLANDS,
+  XR_UI_COMMAND_UV_LIVE_UNWRAP = 6000 + XR_UV_LIVE_UNWRAP,
+  XR_UI_COMMAND_UV_GRID = 6000 + XR_UV_GRID,
+  XR_UI_COMMAND_UV_EDITOR = 6000 + XR_UV_EDITOR,
+  XR_UI_COMMAND_UV_LAST = XR_UI_COMMAND_UV_EDITOR,
+  /* Options of the bisect tool, see #wmXrToolsState::bisect_fill. */
+  XR_UI_COMMAND_BISECT_FILL = 6020,
+  XR_UI_COMMAND_BISECT_CLEAR = 6021,
   /**
    * Change the snap settings of the scene: the snap element (#eSnapMode) is added to this,
    * #SCE_SNAP_TO_NONE turns snapping off.
@@ -1669,20 +1703,6 @@ int wm_xr_tools_toolbar_get(int ctx_mode, int index, const char **r_idname, cons
 
 /* `wm_xr_uv.cc` */
 
-/** Entries of the UV menu, for meshes in edit mode. */
-enum eXrUvAction {
-  XR_UV_MARK_SEAM,
-  XR_UV_CLEAR_SEAM,
-  XR_UV_UNWRAP,
-  XR_UV_SMART_PROJECT,
-  XR_UV_PACK_ISLANDS,
-  /** Marking and clearing seams unwraps right away. */
-  XR_UV_LIVE_UNWRAP,
-  /** Show a color grid on the UV map, without changing the materials. */
-  XR_UV_GRID,
-  /** Open the UV editor beside the user, the selection is the same there. */
-  XR_UV_EDITOR,
-};
 void wm_xr_uv_action(bContext *C, wmOperator *op, wmXrSessionState *state, eXrUvAction action);
 
 /* `wm_xr_message.cc` */
