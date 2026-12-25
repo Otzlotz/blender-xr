@@ -306,8 +306,10 @@ if "pose" in PARTS:
             step(lambda dx=dx: aim(panel(A), pose_tile()[0] + dx, pose_tile()[1]), 0.8)
         step(lambda c=cancelled: check("pose blends while dragging %d" % c, pose_angle() > 0.05 and state()["drag"] == 0, (pose_angle(), state()["drag"])))
         if cancelled:
-            step(lambda: button(2), 1.0)
-            step(lambda: (button(-2), button(-1)), 1.0)
+            # Only a tap, holding B/Y is Shift.
+            step(lambda: button(2), 0.2)
+            step(lambda: button(-2), 1.0)
+            step(lambda: button(-1), 1.0)
             step(lambda: check("pose blend cancelled", abs(pose_angle() - CTX["angle"]) < 1e-4, (pose_angle(), CTX["angle"])))
         else:
             step(lambda: button(-1), 1.0)
