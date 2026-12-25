@@ -102,3 +102,12 @@ v_pan|170|test_editors.py|PART=pan GPU=vulkan|
 v_text|170|test_editors.py|PART=text GPU=vulkan|
 v_windows|170|test_interplay.py|PART=windows GPU=vulkan|
 v_layout|170|test_interplay.py|PART=layout GPU=vulkan|
+m_slide|290|test_mesh_tools.py|PART=slide|
+m_fatten|250|test_mesh_tools.py|PART=fatten|
+m_bisect|290|test_mesh_tools.py|PART=bisect|
+m_spin|200|test_mesh_tools.py|PART=spin|
+m_rip|200|test_mesh_tools.py|PART=rip|
+m_knife|200|test_mesh_tools.py|PART=knife,menu|
+u_cube|290|test_uv.py|PART=cube|
+u_cup|200|test_uv.py|PART=cup|
+u_grid|200|test_uv.py|PART=grid|

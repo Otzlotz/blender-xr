@@ -16,8 +16,9 @@
  * - Handles at the selection move along, rotate around and scale along an axis when dragged.
  * - With another tool in the hand (#eXrHandTool) the trigger uses it, see #WM_OT_xr_hand_tool:
  *   the brush paints a selection, the chisel cuts loops, the puller extrudes, the plane
- *   bevels and the stamp insets. More of them are in `wm_xr_mesh_tools.cc`. They run Blender's own operators on the real mesh while the
- *   trigger is held (see `wm_xr_model.cc`). The tools are drawn as simple line models.
+ *   bevels and the stamp insets. More of them are in `wm_xr_mesh_tools.cc`. They run Blender's
+ *   own operators on the real mesh while the trigger is held (see `wm_xr_model.cc`). The tools
+ *   are drawn as simple line models.
  *
  * All other Blender tools are used through the VR Tool View (`wm_xr_tool_window.cc`), the trigger
  * is their mouse button then, see #wm_xr_tools_trigger_uses_blender().
