@@ -559,6 +559,10 @@ void wm_xr_tool_window_open(bContext *C, wmXrSessionState *state)
     View3D *v3d = static_cast<View3D *>(area->spacedata.first_);
     /* The navigation gizmo would catch clicks in the corner of the view. */
     v3d->gizmo_flag |= V3D_GIZMO_HIDE_NAVIGATE;
+    /* The gizmos of objects, see `wm_xr_gizmos.cc`. */
+    v3d->gizmo_show_light |= V3D_GIZMO_SHOW_LIGHT_SIZE | V3D_GIZMO_SHOW_LIGHT_LOOK_AT;
+    v3d->gizmo_show_camera |= V3D_GIZMO_SHOW_CAMERA_LENS | V3D_GIZMO_SHOW_CAMERA_DOF_DIST;
+    v3d->gizmo_show_empty |= V3D_GIZMO_SHOW_EMPTY_IMAGE | V3D_GIZMO_SHOW_EMPTY_FORCE_FIELD;
     v3d->lens = tool_window_lens;
   }
 }
@@ -884,6 +888,56 @@ bool wm_xr_tool_window_drag_drop(wmXrSessionState *state)
   return is_ready;
 }
 
+/**
+ * The view follows an empty hand, so that gizmos of the active object are highlighted when it points
+ * at them (see `wm_xr_gizmos.cc`).
+ */
+static void wm_xr_tool_window_gizmos_follow(
+    bContext *C, wmXrSessionState *state, ARegion *region, View3D *v3d)
+{
+  wmXrToolWindowState &tw = state->tool_window;
+  wmXrGizmosState &gizmos = tw.gizmos;
+  wmGizmoMap *gzmap = region->runtime->gizmo_map;
+  wm_xr_gizmos_hover_update(C, state, region, gzmap);
+
+  const wmXrController *pointer = wm_xr_gizmos_controller_find(state, gzmap);
+  if (!pointer) {
+    gizmos.path[0] = '\0';
+    gizmos.is_hovered = false;
+    gizmos.updates = 0;
+    return;
+  }
+  if (!STREQ(gizmos.path, pointer->subaction_path)) {
+    STRNCPY(gizmos.path, pointer->subaction_path);
+    gizmos.is_hovered = false;
+    gizmos.updates = 0;
+  }
+
+  const bool moved = !equals_m4m4(tw.view_mat_sent, pointer->aim_mat);
+  if (moved || gizmos.updates == 0) {
+    const float depth = gizmos.is_hovered ?
+                            gizmos.distance :
+                            tool_window_default_depth * max_ff(state->viewer_scale, 1e-4f);
+    wm_xr_tool_window_view_set(CTX_wm_manager(C),
+                               state,
+                               CTX_data_depsgraph_pointer(C),
+                               CTX_data_scene(C),
+                               v3d,
+                               region,
+                               pointer->aim_mat,
+                               depth);
+    copy_m4_m4(tw.view_mat, pointer->aim_mat);
+    copy_m4_m4(tw.view_mat_sent, pointer->aim_mat);
+    tw.redraw_pending = true;
+  }
+  if (moved || wm_xr_gizmos_needs_cursor_move(state)) {
+    int xy[2];
+    wm_xr_tool_window_region_center(region, xy);
+    wm_xr_tool_window_cursor_move(state, xy, true);
+  }
+  gizmos.updates++;
+}
+
 void wm_xr_tool_window_update(bContext *C, wmXrSessionState *state)
 {
   wmWindowManager *wm = CTX_wm_manager(C);
@@ -908,6 +962,15 @@ void wm_xr_tool_window_update(bContext *C, wmXrSessionState *state)
   tw.has_popup = win && wm_xr_tool_window_has_popup(win);
   tw.is_busy = frozen || tw.pending_type != 0 || is_drag;
   tw.is_active = wm_xr_tools_trigger_uses_blender(state);
+  tw.gizmos.is_active = !tw.has_popup && wm_xr_gizmos_poll(C, state);
+  tw.gizmos.is_dragging &= frozen;
+  if (!tw.gizmos.is_active) {
+    tw.gizmos.is_hovered = false;
+    tw.gizmos.updates = 0;
+    if (!tw.gizmos.is_dragging) {
+      tw.gizmos.text[0] = '\0';
+    }
+  }
 
   if (tw.is_active && !tw.is_busy && !tw.panel_offered && !state->tools.teleport_next &&
       !wm_xr_brush_mode(state))
@@ -926,7 +989,7 @@ void wm_xr_tool_window_update(bContext *C, wmXrSessionState *state)
 
   if (!win) {
     /* Opened with a context by #WM_OT_xr_ui_command. */
-    if (tw.is_active && !tw.open_requested) {
+    if ((tw.is_active || tw.gizmos.is_active) && !tw.open_requested) {
       wm_xr_tools_command_add(state, XR_UI_COMMAND_TOOL_WINDOW_OPEN, nullptr);
       tw.open_requested = true;
     }
@@ -941,6 +1004,13 @@ void wm_xr_tool_window_update(bContext *C, wmXrSessionState *state)
   }
 
   wm_xr_tool_window_redraw_update(state, region);
+
+  /* The active tool of Blender is not used with an empty hand, so its gizmos aren't either. */
+  SET_FLAG_FROM_TEST(
+      v3d->gizmo_flag, tw.gizmos.is_active || tw.gizmos.is_dragging, V3D_GIZMO_HIDE_TOOL);
+  if (tw.gizmos.is_dragging) {
+    wm_xr_gizmos_drag_update(C, state, region->runtime->gizmo_map);
+  }
 
   const bool panel_in_use = wm_xr_tool_window_panel_in_use(state);
   if (tw.panel_requested) {
@@ -960,6 +1030,9 @@ void wm_xr_tool_window_update(bContext *C, wmXrSessionState *state)
     tw.has_brush = false;
     tw.is_frozen = false;
     if (!is_panel_sync) {
+      if (tw.gizmos.is_active) {
+        wm_xr_tool_window_gizmos_follow(C, state, region, v3d);
+      }
       return;
     }
   }
@@ -1200,8 +1273,33 @@ bool wm_xr_tool_window_mouse_button(wmXrSessionState *state,
         tw.win, EVT_ESCKEY, KM_RELEASE, tw.cursor_xy, wmEventModifierFlag(0), nullptr);
     return true;
   }
+  if (type == RIGHTMOUSE && tw.win && tw.gizmos.is_dragging && tw.press_path[0] != '\0') {
+    /* Cancel: the gizmo goes back to where it was, the trigger is still held. */
+    wm_event_add_xr_ui(
+        tw.win, EVT_ESCKEY, KM_PRESS, tw.cursor_xy, wmEventModifierFlag(0), nullptr);
+    wm_event_add_xr_ui(
+        tw.win, EVT_ESCKEY, KM_RELEASE, tw.cursor_xy, wmEventModifierFlag(0), nullptr);
+    return true;
+  }
   if (tw.press_path[0] != '\0' || wm_xr_tools_gesture_running(state)) {
     return false;
+  }
+  if (type == LEFTMOUSE && tw.gizmos.is_hovered) {
+    ScrArea *area;
+    ARegion *region;
+    View3D *v3d;
+    if (tw.win && wm_xr_tool_window_view_get(tw.win, &area, &region, &v3d) &&
+        wm_xr_gizmos_press_test(state, controller, region->runtime->gizmo_map))
+    {
+      /* The view is still where the gizmo was highlighted. */
+      STRNCPY(tw.pointer_path, controller.subaction_path);
+      tw.depth = tw.gizmos.distance;
+      tw.gizmos.is_dragging = true;
+      tw.has_brush = false;
+      wm_xr_tool_window_press_send(state, controller, LEFTMOUSE, 0, controller.trigger_value);
+      return true;
+    }
+    tw.gizmos.is_hovered = false;
   }
   if (type == LEFTMOUSE && (state->tools.teleport_next || !tw.is_active)) {
     /* The trigger teleports or uses the tool in the hand. */
@@ -1552,7 +1650,7 @@ static void wm_xr_tool_window_drag_draw(const wmXrToolWindowState &tw, const flo
 void wm_xr_tool_window_draw(const bContext *C, const wmXrSessionState *state)
 {
   const wmXrToolWindowState &tw = state->tool_window;
-  if (!tw.win || !tw.is_active) {
+  if (!tw.win || !(tw.is_active || tw.gizmos.is_active)) {
     return;
   }
   const wmWindowManager *wm = CTX_wm_manager(C);
@@ -1572,7 +1670,9 @@ void wm_xr_tool_window_draw(const bContext *C, const wmXrSessionState *state)
       C_tool, tw.win, area, region);
 
   /* Operator drawing in 3D (knife cuts, ruler, ...). */
-  ED_region_draw_cb_draw(C_tool, region, REGION_DRAW_POST_VIEW);
+  if (tw.is_active) {
+    ED_region_draw_cb_draw(C_tool, region, REGION_DRAW_POST_VIEW);
+  }
   /* Gizmos of the active tool (transform, extrude, spin, ...). They are sized for the tool view,
    * which is at the controller: so they appear at a size relative to the distance from the hand.
    */
@@ -1581,6 +1681,9 @@ void wm_xr_tool_window_draw(const bContext *C, const wmXrSessionState *state)
   }
 
   wm_xr_tool_window_context_restore(C_tool, prev);
+  if (!tw.is_active) {
+    return;
+  }
 
   /* 2D overlays of the view (box, lasso, circle select, brush circle), on top of the scene. */
   const GPUDepthTest depth_test_prev = GPU_depth_test_get();

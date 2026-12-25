@@ -446,7 +446,9 @@ static wmOperatorStatus debug_input_exec(bContext *C, wmOperator *op)
           "\"handle\":%d,\"snapped\":%d,\"snap_type\":%d,\"left_ui\":%d,"
           "\"panel_loc\":[%f,%f,%f],\"panel_z\":[%f,%f,%f],\"press\":\"%s\","
           "\"left_gesture\":\"%s\",\"viewer_scale\":%f,\"mod_once\":%d,\"mod_locked\":%d,"
-          "\"prop\":%d,\"prop_size\":%f,\"panels\":%d,\"wrist\":%d}",
+          "\"prop\":%d,\"prop_size\":%f,\"panels\":%d,\"wrist\":%d,"
+          "\"gizmo\":%d,\"gizmo_hover\":%d,\"gizmo_drag\":%d,\"gizmo_text\":\"%s\",\"cursor\":%d,"
+          "\"center\":[%f,%f,%f]}",
           state->tools.use_blender_tool,
           state->tools.hand_tools_supported,
           wm_xr_tools_trigger_uses_blender(state),
@@ -484,7 +486,13 @@ static wmOperatorStatus debug_input_exec(bContext *C, wmOperator *op)
           state->tools.proportional_visible,
           state->tools.proportional_size,
           panels,
-          state->ui_panel.wrist.buttons_len);
+          state->ui_panel.wrist.buttons_len,
+          tw.gizmos.is_active,
+          tw.gizmos.is_hovered,
+          tw.gizmos.is_dragging,
+          tw.gizmos.text,
+          state->tools.show_cursor,
+          UNPACK3(state->tools.handles.center));
   fclose(file);
   if (FILE *f = debug_open("xr_anim.json")) {
     const wmXrAnimationState &an = state->animation;
@@ -565,7 +573,7 @@ static void WM_OT_xr_debug_input(wmOperatorType *ot)
   srna.add_bool("left_grip").default_value(false);
   srna.add_float_array("left_offset", 3).range(-100.0f, 100.0f);
   srna.add_bool("radial_press").default_value(false);
-  srna.add_int("menu").default_value(-1).range(-1, 3000);
+  srna.add_int("menu").default_value(-1).range(-1, 10000);
   srna.add_int("snap").default_value(-1).range(-1, 2);
 }
 

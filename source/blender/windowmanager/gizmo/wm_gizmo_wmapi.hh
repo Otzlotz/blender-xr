@@ -93,6 +93,8 @@ wmGizmo *wm_gizmomap_highlight_find(wmGizmoMap *gzmap,
                                     int *r_part);
 bool wm_gizmomap_highlight_set(wmGizmoMap *gzmap, const bContext *C, wmGizmo *gz, int part);
 wmGizmo *wm_gizmomap_highlight_get(wmGizmoMap *gzmap);
+/** Distance from the cursor (pixels) within which the last highlighted 3D gizmo was found. */
+int wm_gizmomap_highlight_radius_get(const wmGizmoMap *gzmap);
 /**
  * Caller should call exit when (enable == False).
  */

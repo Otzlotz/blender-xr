@@ -45,6 +45,10 @@
 #include "wm_gizmo_intern.hh"
 #include "wm_gizmo_wmapi.hh"
 
+#ifdef WITH_XR_OPENXR
+#  include "wm_xr.hh"
+#endif
+
 namespace blender {
 
 /**
@@ -699,17 +703,27 @@ static wmGizmo *gizmo_find_intersected_3d(bContext *C,
      *   So only use the larger radius when the first (smaller) pass has no hits.
      * - As this runs on cursor-motion, avoid doing too many tests (currently 2x).
      */
+    int hotspot_radius_xr = 0;
+#ifdef WITH_XR_OPENXR
+    hotspot_radius_xr = wm_xr_gizmos_select_radius(CTX_wm_manager(C), CTX_wm_window(C));
+#endif
     const int hotspot_radii[] = {
         /* Use a small value so it's possible to accurately pick a gizmo
          * when multiple are overlapping. */
         int(3.0f * UI_SCALE_FAC),
         /* Use a larger value as a fallback so wire gizmos aren't difficult to click on. */
         int(10.0f * UI_SCALE_FAC),
+        /* Hands in VR are less steady than a mouse (zero if this isn't the case). */
+        hotspot_radius_xr,
     };
     for (int i = 0; i < ARRAY_SIZE(hotspot_radii); i++) {
+      if (hotspot_radii[i] == 0) {
+        continue;
+      }
       hit = gizmo_find_intersected_3d_intern(
           visible_gizmos, visible_gizmos_len_trim, C, co, hotspot_radii[i]);
       if (hit != -1) {
+        CTX_wm_region(C)->runtime->gizmo_map->highlight_radius = hotspot_radii[i];
         break;
       }
     }
@@ -727,6 +741,11 @@ static wmGizmo *gizmo_find_intersected_3d(bContext *C,
   }
 
   return result;
+}
+
+int wm_gizmomap_highlight_radius_get(const wmGizmoMap *gzmap)
+{
+  return gzmap->highlight_radius;
 }
 
 bool wm_gizmomap_highlight_pending(const wmGizmoMap *gzmap)

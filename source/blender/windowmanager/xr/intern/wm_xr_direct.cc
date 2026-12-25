@@ -365,6 +365,7 @@ static bool wm_xr_direct_hover_handle(const wmXrDirectHandles &handles,
   float best = FLT_MAX;
   int best_handle = -1;
   bool best_touch = false;
+  float best_miss = 0.0f;
   float best_loc[3];
 
   for (int axis = 0; axis < 3; axis++) {
@@ -397,6 +398,7 @@ static bool wm_xr_direct_hover_handle(const wmXrDirectHandles &handles,
           best = d_ray + touch;
           best_handle = type * 3 + axis;
           best_touch = false;
+          best_miss = d_ray;
           copy_v3_v3(best_loc, co);
         }
       }
@@ -431,6 +433,7 @@ static bool wm_xr_direct_hover_handle(const wmXrDirectHandles &handles,
         best = d;
         best_handle = XR_HANDLE_ROTATE * 3 + axis;
         best_touch = false;
+        best_miss = d_ray;
         copy_v3_v3(best_loc, hit);
       }
     }
@@ -442,8 +445,39 @@ static bool wm_xr_direct_hover_handle(const wmXrDirectHandles &handles,
   r_result.hover.type = XR_HOVER_HANDLE;
   r_result.hover.handle = best_handle;
   r_result.hover.by_touch = best_touch;
+  r_result.hover.ray_miss = best_miss;
   r_result.hover.is_selected = true;
   copy_v3_v3(r_result.hover.location, best_loc);
+  return true;
+}
+
+bool wm_xr_direct_cursor_is_shown(const wmXrToolsState &tools)
+{
+  return tools.show_cursor || tools.menu.pivot == V3D_AROUND_CURSOR;
+}
+
+/** The 3D cursor: touch or ray. \return True if it was found. */
+static bool wm_xr_direct_hover_cursor(const float location[3],
+                                      const float tip[3],
+                                      const float origin[3],
+                                      const float dir[3],
+                                      const float scale,
+                                      XrHoverResult &r_result)
+{
+  const bool by_touch = len_v3v3(location, tip) < direct_touch_radius * scale;
+  if (!by_touch) {
+    float rel[3], closest[3];
+    sub_v3_v3v3(rel, location, origin);
+    const float t = dot_v3v3(rel, dir);
+    madd_v3_v3v3fl(closest, origin, dir, t);
+    if (t <= 0.0f || len_v3v3(closest, location) > direct_point_pick * scale) {
+      return false;
+    }
+  }
+  r_result.hover.type = XR_HOVER_CURSOR;
+  r_result.hover.by_touch = by_touch;
+  r_result.hover.is_selected = true;
+  copy_v3_v3(r_result.hover.location, location);
   return true;
 }
 
@@ -933,6 +967,12 @@ static void wm_xr_direct_hover_find(bContext *C,
   {
     return;
   }
+  if (with_handles && wm_xr_direct_cursor_is_shown(state->tools) &&
+      wm_xr_direct_hover_cursor(
+          CTX_data_scene(C)->cursor.location, tip, origin, dir, scale, r_result))
+  {
+    return;
+  }
   if (wm_xr_direct_pose_mode(C)) {
     wm_xr_direct_hover_bone(C, tip, origin, dir, scale, r_result);
     return;
@@ -1114,7 +1154,12 @@ int wm_xr_direct_grab_select(bContext *C,
   XrHoverResult result;
   wm_xr_direct_hover_find(C, state, *controller, XR_HAND_TOOL_HAND, true, XR_LOOKUP_EXACT, result);
   controller->hover = result.hover;
-  if (result.hover.type == XR_HOVER_NONE || result.hover.type == XR_HOVER_HANDLE) {
+  if (ELEM(result.hover.type, XR_HOVER_NONE, XR_HOVER_HANDLE)) {
+    return result.hover.type;
+  }
+  if (result.hover.type == XR_HOVER_CURSOR) {
+    /* A tap selects what is behind it. */
+    *r_was_selected = true;
     return result.hover.type;
   }
   /* Grabbing something unselected grabs only it (or adds it with the virtual Shift key). */
@@ -1256,6 +1301,8 @@ static void wm_xr_direct_handles_update(bContext *C, wmXrSessionState *state, co
 
   float center[3] = {0.0f, 0.0f, 0.0f};
   int count = 0;
+  /* Bounds of what #center is the median of, for the pivot "Bounding Box Center". */
+  float3 points_min(FLT_MAX), points_max(-FLT_MAX);
   /* Extent of the selection along the axes. */
   float extent_min[3], extent_max[3];
   copy_v3_fl(extent_min, FLT_MAX);
@@ -1275,6 +1322,7 @@ static void wm_xr_direct_handles_update(bContext *C, wmXrSessionState *state, co
           float head[3], tail[3];
           wm_xr_direct_bone_world(ob, &pchan, head, tail);
           add_v3_v3(center, head);
+          minmax_v3v3_v3(points_min, points_max, head);
           extent_add(head);
           extent_add(tail);
           count++;
@@ -1303,6 +1351,7 @@ static void wm_xr_direct_handles_update(bContext *C, wmXrSessionState *state, co
             if (point.select && !point.is_follower) {
               const float3 co = math::transform_point(obmat, point.co);
               add_v3_v3(center, co);
+              minmax_v3v3_v3(points_min, points_max, co);
               extent_add(co);
               count++;
             }
@@ -1315,6 +1364,7 @@ static void wm_xr_direct_handles_update(bContext *C, wmXrSessionState *state, co
     for (PointerRNA &ptr : selected) {
       const Object *ob = static_cast<const Object *>(ptr.data);
       add_v3_v3(center, ob->object_to_world().location());
+      minmax_v3v3_v3(points_min, points_max, ob->object_to_world().location());
       extent_add(ob->object_to_world().location());
       float corners[8][3];
       if (wm_xr_direct_object_corners(ob, corners)) {
@@ -1329,6 +1379,35 @@ static void wm_xr_direct_handles_update(bContext *C, wmXrSessionState *state, co
     return;
   }
   mul_v3_v3fl(handles.center, center, 1.0f / float(count));
+  switch (CTX_data_scene(C)->toolsettings->transform_pivot_point) {
+    case V3D_AROUND_CENTER_BOUNDS:
+      if (points_min.x <= points_max.x) {
+        copy_v3_v3(handles.center, math::midpoint(points_min, points_max));
+      }
+      else {
+        /* Meshes in edit mode, the extent is the one of the selected vertices. */
+        zero_v3(handles.center);
+        for (int axis = 0; axis < 3; axis++) {
+          madd_v3_v3fl(
+              handles.center, handles.axes[axis], (extent_min[axis] + extent_max[axis]) * 0.5f);
+        }
+      }
+      break;
+    case V3D_AROUND_CURSOR:
+      copy_v3_v3(handles.center, CTX_data_scene(C)->cursor.location);
+      break;
+    case V3D_AROUND_ACTIVE:
+      if (Object *ob_active = CTX_data_active_object(C)) {
+        float location[3];
+        if (ed::object::calc_active_center(ob_active, false, location)) {
+          copy_v3_v3(handles.center, location);
+        }
+      }
+      break;
+    default:
+      /* Median. Also for "Individual Origins": there is one set of handles for all of them. */
+      break;
+  }
   for (int axis = 0; axis < 3; axis++) {
     const float center_axis = dot_v3v3(handles.center, handles.axes[axis]);
     extent_min[axis] -= center_axis;
@@ -1375,6 +1454,9 @@ static void wm_xr_direct_hover_haptic(bContext *C,
       break;
     case XR_HOVER_POINT:
       target = POINTER_FROM_INT(result.point.index * 2 + (result.point.index_head != -1) + 1);
+      break;
+    case XR_HOVER_CURSOR:
+      target = &CTX_data_scene(C)->cursor;
       break;
   }
   const void *target_prev = controller.hover_target;
@@ -2434,6 +2516,58 @@ static void wm_xr_direct_proportional_draw(const XrLineBatch &batch, const wmXrT
   }
 }
 
+/** The 3D cursor: a dashed circle facing the viewer and lines along its axes, like the desktop. */
+static void wm_xr_direct_cursor_draw(const bContext *C,
+                                     const XrLineBatch &batch,
+                                     const wmXrSessionState *state,
+                                     const float scale)
+{
+  if (!wm_xr_direct_cursor_is_shown(state->tools)) {
+    return;
+  }
+  bool is_hovered = false;
+  for (const wmXrController &controller : state->controllers) {
+    is_hovered |= controller.hover.type == XR_HOVER_CURSOR;
+  }
+  const View3DCursor &cursor = CTX_data_scene(C)->cursor;
+  const float3 center(cursor.location);
+  float size = 0.025f * scale;
+  float3 view = float3(0.0f, 0.0f, 1.0f);
+  if (state->is_view_data_set) {
+    const float distance = len_v3v3(state->viewer_pose.position, center);
+    size *= max_ff(1.0f, distance / (direct_handle_distance * scale));
+    view = math::normalize(float3(state->viewer_pose.position) - center);
+    if (math::is_zero(view)) {
+      view = float3(0.0f, 0.0f, 1.0f);
+    }
+  }
+  float3 ax_u, ax_v;
+  ortho_basis_v3v3_v3(ax_u, ax_v, view);
+  const float white[4] = {1.0f, 1.0f, 1.0f, 0.9f};
+  const float red[4] = {1.0f, 0.2f, 0.2f, 0.9f};
+  constexpr int segments = 16;
+  auto circle_co = [&](const int i) {
+    const float angle = float(i) / float(segments) * 2.0f * float(M_PI);
+    return center + (ax_u * cosf(angle) + ax_v * sinf(angle)) * size;
+  };
+  for (int i = 0; i < segments; i++) {
+    wm_xr_direct_line(batch,
+                      circle_co(i),
+                      circle_co(i + 1),
+                      is_hovered ? wmXrUiPanelState::hover_color : ((i & 1) ? red : white));
+  }
+  const float3x3 axes = cursor.matrix<float3x3>();
+  for (int axis = 0; axis < 3; axis++) {
+    const float3 dir = math::normalize(axes[axis]);
+    for (const float sign : {-1.0f, 1.0f}) {
+      wm_xr_direct_line(batch,
+                        center + dir * sign * size * 0.6f,
+                        center + dir * sign * size * 1.8f,
+                        is_hovered ? wmXrUiPanelState::hover_color : white);
+    }
+  }
+}
+
 void wm_xr_direct_draw(const bContext *C, wmXrSessionState *state)
 {
   const wmXrToolsState &tools = state->tools;
@@ -2443,6 +2577,7 @@ void wm_xr_direct_draw(const bContext *C, wmXrSessionState *state)
   GPU_blend(GPU_BLEND_ALPHA);
 
   const XrLineBatch batch = wm_xr_direct_lines_begin(3.0f);
+  wm_xr_direct_cursor_draw(C, batch, state, scale);
   wm_xr_direct_snap_draw(batch, tools, scale);
   wm_xr_direct_proportional_draw(batch, tools);
   for (const wmXrController &controller : state->controllers) {

@@ -205,6 +205,10 @@ void wm_xr_menu_state_update(const bContext *C, wmXrSessionState *state)
                             ts.proportional_objects != 0 :
                             (ts.proportional_edit & PROP_EDIT_USE) != 0;
     menu.proportional_connected = (ts.proportional_edit & PROP_EDIT_CONNECTED) != 0;
+    menu.pivot = ts.transform_pivot_point;
+    menu.affect_origins = (ts.transform_flag & SCE_XFORM_DATA_ORIGIN) != 0;
+    menu.affect_locations = (ts.transform_flag & SCE_XFORM_AXIS_ALIGN) != 0;
+    menu.affect_parents = (ts.transform_flag & SCE_XFORM_SKIP_CHILDREN) != 0;
   }
   const XrSessionSettings &settings = wm->xr.session_settings;
   menu.shading = settings.shading.type;
