@@ -726,9 +726,32 @@ static void wm_xr_transform_constrain(const XrTransformSettings &settings,
                                       const float basis[3][3],
                                       float r_end[4][4])
 {
-  float loc0[3], quat0[4], size0[3], loc1[3], quat1[4], size1[3];
-  mat4_decompose(loc0, quat0, size0, start);
-  mat4_decompose(loc1, quat1, size1, end);
+  float loc0[3], loc1[3];
+  copy_v3_v3(loc0, start[3]);
+  copy_v3_v3(loc1, end[3]);
+
+  /* Rotation and scale only as change, \a start may be mirrored or sheared (by a parent). */
+  const float3x3 start_linear = float3x3(float4x4(start));
+  const float3x3 end_linear = float3x3(float4x4(end));
+  float dquat[4], scale_fac;
+  bool can_invert;
+  const float3x3 start_inv = math::invert(start_linear, can_invert);
+  if (can_invert) {
+    float rot[3][3], size[3];
+    mat3_to_rot_size(rot, size, (end_linear * start_inv).ptr());
+    mat3_normalized_to_quat(dquat, rot);
+    scale_fac = size[0];
+  }
+  else {
+    /* Without size along an axis. */
+    float quat0[4], quat1[4], quat0_inv[4], loc[3], size0[3], size1[3];
+    mat4_decompose(loc, quat0, size0, start);
+    mat4_decompose(loc, quat1, size1, end);
+    invert_qt_qt_normalized(quat0_inv, quat0);
+    mul_qt_qtqt(dquat, quat1, quat0_inv);
+    const float length = len_v3(size0);
+    scale_fac = (length > 1e-8f) ? len_v3(size1) / length : 1.0f;
+  }
 
   /* Constraint axes (global or local). */
   float axes[3][3];
@@ -759,9 +782,6 @@ static void wm_xr_transform_constrain(const XrTransformSettings &settings,
   }
 
   /* Rotation: the change as axis-angle. */
-  float quat0_inv[4], dquat[4];
-  invert_qt_qt_normalized(quat0_inv, quat0);
-  mul_qt_qtqt(dquat, quat1, quat0_inv);
   normalize_qt(dquat);
   float rot_axis[3], rot_angle;
   quat_to_axis_angle(rot_axis, &rot_angle, dquat);
@@ -781,23 +801,23 @@ static void wm_xr_transform_constrain(const XrTransformSettings &settings,
     rot_angle = twist_angle;
   }
   rot_angle = wm_xr_transform_snap(rot_angle, settings.steps.rotation);
-  axis_angle_to_quat(dquat, rot_axis, rot_angle);
-  mul_qt_qtqt(quat1, dquat, quat0);
-  normalize_qt(quat1);
+  float rot[3][3];
+  axis_angle_to_mat3(rot, rot_axis, rot_angle);
 
   /* Scale (uniform change from two-handed grabbing). */
-  float scale_fac = (size0[0] > 1e-8f) ? size1[0] / size0[0] : 1.0f;
   if (settings.steps.scale > 0.0f) {
     scale_fac = max_ff(wm_xr_transform_snap(scale_fac, settings.steps.scale),
                        settings.steps.scale);
   }
+  float3x3 end_new = float3x3(rot) * start_linear;
   for (int i = 0; i < 3; i++) {
     /* With local constraints only the constrained axes scale. */
-    const bool scale_axis = !(axis_mask && settings.local) || (axis_mask & (1 << i));
-    size1[i] = size0[i] * (scale_axis ? scale_fac : 1.0f);
+    if (!(axis_mask && settings.local) || (axis_mask & (1 << i))) {
+      end_new[i] *= scale_fac;
+    }
   }
-
-  loc_quat_size_to_mat4(r_end, loc1, quat1, size1);
+  copy_m4_m3(r_end, end_new.ptr());
+  copy_v3_v3(r_end[3], loc1);
 }
 
 /** Is the active object an armature in pose mode? */
@@ -1063,6 +1083,7 @@ static void wm_xr_transform_edit_distances_points(const Scene &scene, XrTransfor
   struct Knot {
     int index;
     int strand;
+    bool is_cyclic;
     float3 co;
     float dist;
   };
@@ -1074,7 +1095,8 @@ static void wm_xr_transform_edit_distances_points(const Scene &scene, XrTransfor
   wm_xr_points_foreach(scene, *edit.ob, [&](const int index, const XrEditPoint &point) {
     if (!point.is_handle && point.strand != -1) {
       const float3 co = math::transform_point(obmat, point.co);
-      knots.append({index, point.strand, co, point.select ? 0.0f : FLT_MAX});
+      knots.append(
+          {index, point.strand, point.is_cyclic, co, point.select ? 0.0f : FLT_MAX});
       knot_co.add(index, co);
     }
   });
@@ -1095,11 +1117,30 @@ static void wm_xr_transform_edit_distances_points(const Scene &scene, XrTransfor
       knot.dist = min_ff(knot.dist, other.dist + math::distance(knot.co, other.co));
     }
   };
-  for (int64_t i = 1; i < knots.size(); i++) {
-    pass(knots[i], knots[i - 1]);
+  auto pass_all = [&]() {
+    for (int64_t i = 1; i < knots.size(); i++) {
+      pass(knots[i], knots[i - 1]);
+    }
+    for (int64_t i = knots.size() - 2; i >= 0; i--) {
+      pass(knots[i], knots[i + 1]);
+    }
+  };
+  pass_all();
+  /* Closed curves: continue at the other end. */
+  bool has_cyclic = false;
+  for (int64_t first = 0, last = 0; first < knots.size(); first = last + 1) {
+    last = first;
+    while (last + 1 < knots.size() && knots[last + 1].strand == knots[first].strand) {
+      last++;
+    }
+    if (knots[first].is_cyclic) {
+      pass(knots[first], knots[last]);
+      pass(knots[last], knots[first]);
+      has_cyclic = true;
+    }
   }
-  for (int64_t i = knots.size() - 2; i >= 0; i--) {
-    pass(knots[i], knots[i + 1]);
+  if (has_cyclic) {
+    pass_all();
   }
   Map<int, float> dists;
   for (const Knot &knot : knots) {

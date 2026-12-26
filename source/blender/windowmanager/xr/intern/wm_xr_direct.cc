@@ -1151,93 +1151,6 @@ static void wm_xr_direct_bone_select(Object *ob, bPoseChannel *pchan, const bool
   ED_pose_bone_select_tag_update(ob);
 }
 
-/**
- * Select the hover result: replace the selection (\a toggle false) or toggle the element.
- * Without a result, \a deselect_all clears the selection.
- */
-static void wm_xr_direct_select(bContext *C,
-                                const XrHoverResult &result,
-                                const bool toggle,
-                                const bool deselect_all)
-{
-  if (result.pchan) {
-    if (!toggle) {
-      ED_pose_deselect_all_multi(C, SEL_DESELECT, false);
-    }
-    wm_xr_direct_bone_select(result.ob, result.pchan, toggle ? !result.hover.is_selected : true);
-  }
-  else if (result.elem) {
-    const bool selected = BM_elem_flag_test(result.elem, BM_ELEM_SELECT);
-    if (!toggle) {
-      EDBM_mesh_deselect_all_multi(C);
-    }
-    wm_xr_direct_elem_select(C, result.ob, result.elem, toggle ? !selected : true);
-    wm_xr_direct_edit_object_activate(C, result.ob);
-  }
-  else if (result.ob && result.hover.type == XR_HOVER_POINT) {
-    const bool select = toggle ? !result.hover.is_selected : true;
-    if (!toggle) {
-      wm_xr_direct_points_deselect_all(C);
-    }
-    wm_xr_points_select(C, *result.ob, result.point, select);
-    wm_xr_direct_edit_object_activate(C, result.ob);
-  }
-  else if (result.ob && result.hover.type == XR_HOVER_OBJECT) {
-    if (!toggle) {
-      wm_xr_direct_objects_deselect_all(C);
-    }
-    wm_xr_direct_object_select(C, result.ob, toggle ? !result.hover.is_selected : true);
-  }
-  else if (deselect_all && !toggle) {
-    if (wm_xr_direct_pose_mode(C)) {
-      ED_pose_deselect_all_multi(C, SEL_DESELECT, false);
-    }
-    else if (wm_xr_direct_edit_mesh_get(C)) {
-      EDBM_mesh_deselect_all_multi(C);
-    }
-    else if (wm_xr_direct_points_mode(C)) {
-      wm_xr_direct_points_deselect_all(C);
-    }
-    else if (!CTX_data_edit_object(C)) {
-      wm_xr_direct_objects_deselect_all(C);
-    }
-  }
-}
-
-int wm_xr_direct_grab_select(bContext *C,
-                             wmXrSessionState *state,
-                             const char *subaction_path,
-                             const bool toggle,
-                             bool *r_was_selected)
-{
-  *r_was_selected = false;
-  wmXrController *controller = wm_xr_direct_controller_find(state, subaction_path);
-  if (!controller) {
-    return XR_HOVER_NONE;
-  }
-  XrHoverResult result;
-  wm_xr_direct_hover_find(C, state, *controller, XR_HAND_TOOL_HAND, true, XR_LOOKUP_EXACT, result);
-  controller->hover = result.hover;
-  if (ELEM(result.hover.type, XR_HOVER_NONE, XR_HOVER_HANDLE)) {
-    return result.hover.type;
-  }
-  if (result.hover.type == XR_HOVER_CURSOR) {
-    /* A tap selects what is behind it. */
-    *r_was_selected = true;
-    return result.hover.type;
-  }
-  /* Grabbing something unselected grabs only it (or adds it with the virtual Shift key). */
-  *r_was_selected = result.hover.is_selected;
-  if (!result.hover.is_selected) {
-    wm_xr_direct_select(C, result, toggle, false);
-  }
-  else if (result.hover.type == XR_HOVER_POINT && result.point.circle != XrElementCircle::None) {
-    /* Choose what scaling the element changes. */
-    wm_xr_points_select(C, *result.ob, result.point, true);
-  }
-  return result.hover.type;
-}
-
 /** Number of selected objects, elements or bones. */
 static int wm_xr_direct_selected_num(bContext *C)
 {
@@ -1274,6 +1187,103 @@ static int wm_xr_direct_selected_num(bContext *C)
   return count;
 }
 
+/**
+ * Select the hover result: replace the selection (\a toggle false) or toggle the element.
+ * Without a result, \a deselect_all clears the selection.
+ * \return True if the selection changed.
+ */
+static bool wm_xr_direct_select(bContext *C,
+                                const XrHoverResult &result,
+                                const bool toggle,
+                                const bool deselect_all)
+{
+  const int num_prev = wm_xr_direct_selected_num(C);
+  const Object *obact_prev = CTX_data_active_object(C);
+  bool was_selected = result.hover.is_selected;
+  if (result.pchan) {
+    if (!toggle) {
+      ED_pose_deselect_all_multi(C, SEL_DESELECT, false);
+    }
+    wm_xr_direct_bone_select(result.ob, result.pchan, toggle ? !result.hover.is_selected : true);
+  }
+  else if (result.elem) {
+    was_selected = BM_elem_flag_test(result.elem, BM_ELEM_SELECT);
+    if (!toggle) {
+      EDBM_mesh_deselect_all_multi(C);
+    }
+    wm_xr_direct_elem_select(C, result.ob, result.elem, toggle ? !was_selected : true);
+    wm_xr_direct_edit_object_activate(C, result.ob);
+  }
+  else if (result.ob && result.hover.type == XR_HOVER_POINT) {
+    const bool select = toggle ? !result.hover.is_selected : true;
+    if (!toggle) {
+      wm_xr_direct_points_deselect_all(C);
+    }
+    wm_xr_points_select(C, *result.ob, result.point, select);
+    wm_xr_direct_edit_object_activate(C, result.ob);
+  }
+  else if (result.ob && result.hover.type == XR_HOVER_OBJECT) {
+    if (!toggle) {
+      wm_xr_direct_objects_deselect_all(C);
+    }
+    wm_xr_direct_object_select(C, result.ob, toggle ? !result.hover.is_selected : true);
+  }
+  else if (deselect_all && !toggle && num_prev > 0) {
+    was_selected = true;
+    if (wm_xr_direct_pose_mode(C)) {
+      ED_pose_deselect_all_multi(C, SEL_DESELECT, false);
+    }
+    else if (wm_xr_direct_edit_mesh_get(C)) {
+      EDBM_mesh_deselect_all_multi(C);
+    }
+    else if (wm_xr_direct_points_mode(C)) {
+      wm_xr_direct_points_deselect_all(C);
+    }
+    else if (!CTX_data_edit_object(C)) {
+      wm_xr_direct_objects_deselect_all(C);
+    }
+  }
+  else {
+    return false;
+  }
+  return !was_selected || num_prev != wm_xr_direct_selected_num(C) ||
+         obact_prev != CTX_data_active_object(C);
+}
+
+int wm_xr_direct_grab_select(bContext *C,
+                             wmXrSessionState *state,
+                             const char *subaction_path,
+                             const bool toggle,
+                             bool *r_was_selected)
+{
+  *r_was_selected = false;
+  wmXrController *controller = wm_xr_direct_controller_find(state, subaction_path);
+  if (!controller) {
+    return XR_HOVER_NONE;
+  }
+  XrHoverResult result;
+  wm_xr_direct_hover_find(C, state, *controller, XR_HAND_TOOL_HAND, true, XR_LOOKUP_EXACT, result);
+  controller->hover = result.hover;
+  if (ELEM(result.hover.type, XR_HOVER_NONE, XR_HOVER_HANDLE)) {
+    return result.hover.type;
+  }
+  if (result.hover.type == XR_HOVER_CURSOR) {
+    /* A tap selects what is behind it. */
+    *r_was_selected = true;
+    return result.hover.type;
+  }
+  /* Grabbing something unselected grabs only it (or adds it with the virtual Shift key). */
+  *r_was_selected = result.hover.is_selected;
+  if (!result.hover.is_selected) {
+    wm_xr_direct_select(C, result, toggle, false);
+  }
+  else if (result.hover.type == XR_HOVER_POINT && result.point.circle != XrElementCircle::None) {
+    /* Choose what scaling the element changes. */
+    wm_xr_points_select(C, *result.ob, result.point, true);
+  }
+  return result.hover.type;
+}
+
 bool wm_xr_direct_tap_select(bContext *C,
                              wmXrSessionState *state,
                              const char *subaction_path,
@@ -1289,10 +1299,7 @@ bool wm_xr_direct_tap_select(bContext *C,
   if (result.hover.type == XR_HOVER_NONE) {
     return false;
   }
-  const bool was_selected = result.hover.is_selected;
-  const int num_prev = wm_xr_direct_selected_num(C);
-  wm_xr_direct_select(C, result, toggle, false);
-  return !was_selected || num_prev != wm_xr_direct_selected_num(C);
+  return wm_xr_direct_select(C, result, toggle, false);
 }
 
 /** \} */
@@ -1649,8 +1656,10 @@ struct XrHandToolData {
   bool is_all_selected = false;
   /** The vertices and edges that were selected before that, if any. */
   XrLiveOperator selection;
-  /** Pressing the trigger changed the selection. */
+  /** The tool changed the selection (or the mode). */
   bool is_selection_changed = false;
+  /** Chisel, plane and stamp: the operator changed the mesh. */
+  bool is_mesh_changed = false;
 };
 
 static bool wm_xr_hand_tool_test_event(const wmOperator *op, const wmEvent *event)
@@ -1770,6 +1779,7 @@ static void wm_xr_hand_tool_chisel_apply(bContext *C,
       RNA_int_set(&ptr, "edge_index", data->edge_index);
     });
     data->cuts_applied = data->count;
+    data->is_mesh_changed = is_cut;
     if (is_cut && data->count == 1) {
       data->slide.init(data->obedit, data->edge_a, data->edge_b);
     }
@@ -1812,9 +1822,10 @@ static void wm_xr_hand_tool_plane_apply(bContext *C,
   const float offset = amount / wm_xr_hand_tool_object_scale(data->obedit);
   if (offset < 1e-6f) {
     data->live.restore(C);
+    data->is_mesh_changed = false;
     return;
   }
-  data->live.run(C, "MESH_OT_bevel", [&](PointerRNA &ptr) {
+  data->is_mesh_changed = data->live.run(C, "MESH_OT_bevel", [&](PointerRNA &ptr) {
     RNA_enum_set_identifier(C, &ptr, "affect", "EDGES");
     RNA_float_set(&ptr, "offset", offset);
     RNA_int_set(&ptr, "segments", data->count);
@@ -1834,9 +1845,10 @@ static void wm_xr_hand_tool_stamp_apply(bContext *C,
                                  data->thickness_max);
   if (thickness < 1e-6f) {
     data->live.restore(C);
+    data->is_mesh_changed = false;
     return;
   }
-  data->live.run(C, "MESH_OT_inset", [&](PointerRNA &ptr) {
+  data->is_mesh_changed = data->live.run(C, "MESH_OT_inset", [&](PointerRNA &ptr) {
     RNA_float_set(&ptr, "thickness", thickness);
     RNA_float_set(&ptr, "depth", 0.0f);
   });
@@ -2126,7 +2138,7 @@ static wmOperatorStatus wm_xr_hand_tool_invoke(bContext *C, wmOperator *op, cons
   /* Bones and points: only the hand and the selection brush work on them, the modeling tools
    * select like the hand. */
   if ((wm_xr_direct_pose_mode(C) || wm_xr_direct_points_mode(C)) && tool != XR_HAND_TOOL_BRUSH) {
-    wm_xr_direct_select(C, result, toggle, true);
+    data->is_selection_changed = wm_xr_direct_select(C, result, toggle, true);
     data->tool = XR_HAND_TOOL_HAND;
     WM_event_add_modal_handler(C, op);
     return OPERATOR_RUNNING_MODAL;
@@ -2135,7 +2147,7 @@ static wmOperatorStatus wm_xr_hand_tool_invoke(bContext *C, wmOperator *op, cons
   switch (eXrHandTool(tool)) {
     case XR_HAND_TOOL_HAND:
       /* Tap: select what is pointed at or touched, nothing deselects. */
-      wm_xr_direct_select(C, result, toggle, true);
+      data->is_selection_changed = wm_xr_direct_select(C, result, toggle, true);
       break;
     case XR_HAND_TOOL_BRUSH:
       /* Adds to the selection while held (see the modal callback). */
@@ -2157,6 +2169,7 @@ static wmOperatorStatus wm_xr_hand_tool_invoke(bContext *C, wmOperator *op, cons
           wm_xr_model_operator_call(C, "OBJECT_OT_mode_set", [&](PointerRNA &ptr) {
             RNA_enum_set_identifier(C, &ptr, "mode", "EDIT");
           });
+          data->is_selection_changed = true;
         }
         data->tool = XR_HAND_TOOL_HAND;
         break;
@@ -2196,7 +2209,7 @@ static wmOperatorStatus wm_xr_hand_tool_invoke(bContext *C, wmOperator *op, cons
       }
       /* The other tools work on the selection: an unselected element replaces it. */
       if (!BM_elem_flag_test(result.elem, BM_ELEM_SELECT)) {
-        wm_xr_direct_select(C, result, toggle, false);
+        data->is_selection_changed = wm_xr_direct_select(C, result, toggle, false);
       }
       if (tool == XR_HAND_TOOL_PULL) {
         const BMFace *f = reinterpret_cast<const BMFace *>(result.elem);
@@ -2216,8 +2229,11 @@ static wmOperatorStatus wm_xr_hand_tool_invoke(bContext *C, wmOperator *op, cons
   return OPERATOR_RUNNING_MODAL;
 }
 
-/** Select or deselect the elements of a mesh in edit mode within the brush. */
-static void wm_xr_hand_tool_brush_mesh(
+/**
+ * Select or deselect the elements of a mesh in edit mode within the brush.
+ * \return True if the selection changed.
+ */
+static bool wm_xr_hand_tool_brush_mesh(
     bContext *C, Object *obedit, const float tip[3], const float radius, const bool deselect)
 {
   BMesh *bm = BKE_editmesh_from_object(obedit)->bm;
@@ -2279,9 +2295,11 @@ static void wm_xr_hand_tool_brush_mesh(
   if (changed) {
     wm_xr_direct_edit_select_flush(C, obedit);
   }
+  return changed;
 }
 
-static void wm_xr_hand_tool_brush(bContext *C,
+/** \return True if the selection changed. */
+static bool wm_xr_hand_tool_brush(bContext *C,
                                   wmXrSessionState *state,
                                   const float tip[3],
                                   const bool deselect)
@@ -2289,6 +2307,7 @@ static void wm_xr_hand_tool_brush(bContext *C,
   const float radius = (state->tools.brush_radius > 0.0f ? state->tools.brush_radius :
                                                            direct_brush_radius_default) *
                        wm_xr_direct_scale(CTX_wm_manager(C), state);
+  bool is_changed = false;
   if (wm_xr_direct_pose_mode(C)) {
     for (Object *ob : wm_xr_direct_pose_objects(C)) {
       bool changed = false;
@@ -2307,32 +2326,32 @@ static void wm_xr_hand_tool_brush(bContext *C,
       }
       if (changed) {
         ED_pose_bone_select_tag_update(ob);
+        is_changed = true;
       }
     }
-    return;
+    return is_changed;
   }
   if (wm_xr_direct_edit_mesh_get(C)) {
     for (Object *ob : wm_xr_direct_edit_objects(C)) {
-      wm_xr_hand_tool_brush_mesh(C, ob, tip, radius, deselect);
+      is_changed |= wm_xr_hand_tool_brush_mesh(C, ob, tip, radius, deselect);
     }
-    return;
+    return is_changed;
   }
   if (wm_xr_direct_points_mode(C)) {
     for (Object *ob : wm_xr_direct_edit_objects(C)) {
-      wm_xr_points_select_by(C, *ob, !deselect, [&](const float3 &co) {
+      is_changed |= wm_xr_points_select_by(C, *ob, !deselect, [&](const float3 &co) {
         return math::distance(co, float3(tip)) < radius;
       });
     }
-    return;
+    return is_changed;
   }
   if (CTX_data_edit_object(C)) {
-    return;
+    return false;
   }
   Scene *scene = CTX_data_scene(C);
   ViewLayer *view_layer = CTX_data_view_layer(C);
   View3D *v3d = CTX_wm_view3d(C);
   BKE_view_layer_synced_ensure(*CTX_data_main(C), scene, view_layer);
-  bool changed = false;
   for (Base &base : *BKE_view_layer_object_bases_get(view_layer)) {
     if (!BASE_SELECTABLE(v3d, &base) || ((base.flag & BASE_SELECTED) != 0) == !deselect) {
       continue;
@@ -2342,13 +2361,14 @@ static void wm_xr_hand_tool_brush(bContext *C,
          len_v3v3(base.object->object_to_world().location(), tip) < radius))
     {
       ed::object::base_select(&base, deselect ? ed::object::BA_DESELECT : ed::object::BA_SELECT);
-      changed = true;
+      is_changed = true;
     }
   }
-  if (changed) {
+  if (is_changed) {
     DEG_id_tag_update(&scene->id, ID_RECALC_SELECT);
     WM_event_add_notifier(C, NC_SCENE | ND_OB_SELECT, scene);
   }
+  return is_changed;
 }
 
 /** The tools of #eXrMotionTool. */
@@ -2380,8 +2400,7 @@ static wmOperatorStatus wm_xr_hand_tool_modal_motion(bContext *C,
       {
         XrHoverResult result;
         wm_xr_direct_hover_find(C, state, *controller, data->tool, false, XR_LOOKUP_EXACT, result);
-        wm_xr_direct_select(C, result, data->motion_toggle, true);
-        use_undo = true;
+        use_undo = wm_xr_direct_select(C, result, data->motion_toggle, true);
       }
     }
     else {
@@ -2448,8 +2467,11 @@ static wmOperatorStatus wm_xr_hand_tool_modal(bContext *C, wmOperator *op, const
     if (data->is_dirty) {
       wm_xr_hand_tool_apply(C, state, data);
     }
+    /* Without a change no undo step, or else undo seems to do nothing. */
+    const bool is_changed = data->is_selection_changed || data->is_mesh_changed ||
+                            !data->pulls.is_empty();
     wm_xr_hand_tool_exit(C, op);
-    return OPERATOR_FINISHED;
+    return is_changed ? OPERATOR_FINISHED : OPERATOR_CANCELLED;
   }
 
   const float3 tip_prev = data->tip;
@@ -2473,7 +2495,8 @@ static wmOperatorStatus wm_xr_hand_tool_modal(bContext *C, wmOperator *op, const
                          direct_brush_radius_min,
                          direct_brush_radius_max);
       }
-      wm_xr_hand_tool_brush(C, state, data->tip, (modifier & KM_CTRL) != 0);
+      data->is_selection_changed |= wm_xr_hand_tool_brush(
+          C, state, data->tip, (modifier & KM_CTRL) != 0);
       return OPERATOR_RUNNING_MODAL;
     }
     case XR_HAND_TOOL_CHISEL:

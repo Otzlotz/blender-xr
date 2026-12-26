@@ -5,7 +5,7 @@
 """
 Gizmos for the empty hand, "Affect Only", pivot, 3D cursor, parenting and physics.
 PART=gizmo_light,gizmo_camera,gizmo_nodes,gizmo_misc,gizmo_near,origin,parents,pivot,cursor,
-     menu_cursor,parent,grab_sim,rigid_undo,stack,cloth
+     menu_cursor,parent,grab_sim,rigid_undo,bake_undo,empty_undo,bone_extrude,skewed,cyclic,stack,cloth
 
 See README.md. Each part is a generator: it yields the number of updates of the XR session to wait
 for, or a function to wait for until it returns something.
@@ -16,6 +16,7 @@ import os
 import re
 import time
 
+import bmesh
 import bpy
 from mathutils import Matrix, Quaternion, Vector
 
@@ -27,6 +28,7 @@ STATE = os.path.join(os.environ["XR_STATE_DIR"], "xr_state.json")
 ANIM = os.path.join(os.environ["XR_STATE_DIR"], "xr_anim.json")
 WAIT_MAX = 15.0
 MENU_WINDOWS = 107
+TOOL_LENGTH = 0.08  # Of the controller, in meters.
 HOVER_NONE, HOVER_OBJECT, HOVER_CURSOR = 0, 1, 8
 PULL = Vector((0.1, 0.0, 0.05))
 
@@ -849,6 +851,246 @@ def rigid_undo():
         check(name + "_one_undo_step", types() == before, (before, types()))
 
 
+def marker(value=None):
+    """Something that undo restores: a coordinate in edit mode (only the object is stored there), or a location."""
+    o = bpy.context.object
+    if o.mode != 'EDIT':
+        item, co = o, o.location
+    elif o.type == 'MESH':
+        item = bmesh.from_edit_mesh(o.data)
+        item.verts.ensure_lookup_table()
+        co = item.verts[0].co
+    else:
+        item, co = o, o.data.splines[0].bezier_points[-1].co
+    if value is not None:
+        co.y += value
+        if o.mode == 'EDIT' and o.type == 'MESH':
+            item.normal_update()
+            bmesh.update_edit_mesh(o.data)
+    return co.y
+
+
+def undone(name, action, steps=1):
+    """What was done before \a action is undone after this many steps."""
+    start = marker()
+    marker(0.01)
+    undo_push()
+    yield 3
+    check(name + "_setup", abs(marker() - start - 0.01) < 1e-5)
+    yield from action()
+    for i in range(steps):
+        check("%s_%d" % (name, i), abs(marker() - start - 0.01) < 1e-5, marker() - start)
+        undo()
+        yield 4
+    check(name, abs(marker() - start) < 1e-5, marker() - start)
+
+
+def hand_tool(tool):
+    bpy.ops.wm.xr_debug_action(idname="", user_path="/user/hand/right", hand_tool=tool)
+
+
+@part
+def bake_undo():
+    fresh()
+    add_cube("A", target())
+    rigid("A")
+    cache = bpy.context.scene.rigidbody_world.point_cache
+    cache.frame_end = 10
+    yield from scene_ready()
+
+    def bake():
+        menu("PHYSICS_BAKE")
+        yield lambda: bpy.context.scene.rigidbody_world.point_cache.is_baked
+        yield 4
+        check("bake_undo_baked", bpy.context.scene.rigidbody_world.point_cache.is_baked)
+    yield from undone("bake_one_undo_step", bake, 2)
+
+
+@part
+def empty_undo():
+    """Tools that change nothing add no undo step, or else undo seems to do nothing."""
+    fresh()
+    with window_override():
+        bpy.ops.mesh.primitive_cube_add(size=0.2, location=target(distance=0.5))
+        bpy.ops.object.mode_set(mode='EDIT')
+        bpy.ops.mesh.select_mode(type='EDGE')
+        bpy.ops.mesh.select_all(action='SELECT')
+    yield from scene_ready()
+    away = -CTX["dir"]
+    # The numbers of the tools are the ones of eXrHandTool and eXrMotionTool.
+    for name, tool, direction in (("brush", 1, away), ("bevel", 4, None), ("draw", 100, away)):
+        if name == "draw":
+            bpy.ops.object.mode_set(mode='OBJECT')
+            with window_override():
+                bpy.ops.curve.primitive_bezier_curve_add(radius=0.1, location=target())
+                bpy.ops.object.mode_set(mode='EDIT')
+                bpy.ops.curve.select_all(action='DESELECT')
+            yield from scene_ready()
+        hand_tool(tool)
+        aim(CTX["loc"], direction)
+        yield 5
+        yield from undone(name + "_no_empty_undo", tap)
+    # A selection is still one step.
+    hand_tool(1)
+    bpy.ops.curve.select_all(action='DESELECT')
+    first = bpy.context.object.matrix_world @ bpy.context.object.data.splines[0].bezier_points[0].co
+    aim(first - CTX["dir"] * TOOL_LENGTH)
+    yield 5
+
+    def paint():
+        yield from tap()
+        spline = bpy.context.object.data.splines[0]
+        check("brush_selects", any(p.select_control_point for p in spline.bezier_points))
+    yield from undone("brush_one_undo", paint, 2)
+    hand_tool(0)
+
+
+@part
+def bone_extrude():
+    """Cancelling to pull out a bone goes back to the selection from before."""
+    fresh()
+    with window_override():
+        bpy.ops.object.armature_add(radius=0.2, location=target(distance=0.6, up=-0.1))
+        bpy.ops.object.mode_set(mode='EDIT')
+        bpy.ops.armature.select_all(action='SELECT')
+    yield from scene_ready()
+    bone = bpy.context.object.data.edit_bones[0]
+
+    def state():
+        return [(b.name, b.select, b.select_head, b.select_tail) for b in bpy.context.object.data.edit_bones]
+    before = state()  # The whole bone.
+    active = bpy.context.object.data.edit_bones.active.name
+    hand_tool(3)
+    aim_at(bpy.context.object.matrix_world @ bone.tail)
+    yield 6
+    inp(trigger=True)
+    yield 4
+    for i in range(1, 5):
+        aim(CTX["loc"] + Vector((0, 0, 0.04 * i)), CTX["dir"])
+        yield 3
+    check("bone_extruded", len(state()) == 2, state())
+    inp(context=True)
+    yield 4
+    inp(context=False)
+    yield 4
+    inp(trigger=False)
+    yield 6
+    check("bone_extrude_cancel", state() == before, (before, state()))
+    check("bone_extrude_active", getattr(bpy.context.object.data.edit_bones.active, "name", "") == active)
+    hand_tool(0)
+
+
+def linear(name):
+    bpy.context.view_layer.update()
+    return ob(name).matrix_world.to_3x3()
+
+
+def linear_near(a, b, eps=2e-3):
+    return all((x - y).length < eps for x, y in zip(a.col, b.col))
+
+
+@part
+def skewed():
+    """Mirrored objects, and objects that are sheared by the scale of their parent."""
+    fresh()
+    add_cube("Mirrored", target(), 0.1)
+    ob("Mirrored").scale = (-1, 1, 1)
+    yield from scene_ready()
+    before = linear("Mirrored")
+    aim(CTX["loc"] - CTX["right"] * 0.2, hand=0)
+    yield 6
+    inp(trigger=True)
+    yield 4
+    inp(left_trigger=True)
+    yield 5
+    for i in range(1, 5):
+        aim(CTX["loc"] + CTX["right"] * 0.05 * i)
+        yield 3
+    yield 4
+    factor = linear("Mirrored").determinant() / before.determinant()
+    size = factor ** (1 / 3) if factor > 0 else 0
+    check("mirrored_two_hands", size > 1.3 and linear_near(linear("Mirrored"), before * size), linear("Mirrored")[:])
+    inp(trigger=False, left_trigger=False)
+    yield 8
+
+    fresh()
+    add_cube("Parent", target(right=0.5), 0.1, select=False)
+    ob("Parent").scale = (3, 1, 1)
+    add_cube("Child", (0, 0, 0), 0.1)
+    ob("Child").parent = ob("Parent")
+    ob("Child").rotation_euler.z = math.radians(30)
+    bpy.context.view_layer.update()
+    ob("Child").location = ob("Parent").matrix_world.inverted() @ target()
+    yield from scene_ready()
+    before = linear("Child")
+    basis = ob("Child").matrix_basis.to_3x3()
+    inp(trigger=True)
+    yield 4
+    yield from pull(PULL)
+    now = linear("Child")
+    check("sheared_moves", near(ob("Child").matrix_world.translation, target() + PULL, 5e-3))
+    check("sheared_keeps_shape", linear_near(now, before), (now[:], before[:]))
+    check("sheared_keeps_basis", linear_near(ob("Child").matrix_basis.to_3x3(), basis))
+    inp(trigger=False)
+    yield 6
+
+
+@part
+def cyclic():
+    """Proportional editing with Connected Only goes around a closed curve."""
+    fresh()
+    for kind in ("curve", "curves"):
+        points = 12
+        if bpy.context.object and bpy.context.object.mode != 'OBJECT':
+            bpy.ops.object.mode_set(mode='OBJECT')
+        fresh()
+        radius = 0.2
+        cos = [Vector((math.sin(i * math.tau / points), 0, 1 - math.cos(i * math.tau / points))) * radius
+               for i in range(points)]
+        if kind == "curve":
+            data = bpy.data.curves.new("Circle", 'CURVE')
+            data.dimensions = '3D'
+            spline = data.splines.new('POLY')
+            spline.points.add(points - 1)
+            for i, co in enumerate(cos):
+                spline.points[i].co = (*co, 1)
+                spline.points[i].select = i == 0
+            spline.use_cyclic_u = True
+        else:
+            data = bpy.data.hair_curves.new("Circle")
+            data.add_curves([points])
+            data.set_types(type='POLY')
+            for i, co in enumerate(cos):
+                data.points[i].position = co
+            data.attributes.new("cyclic", 'BOOLEAN', 'CURVE').data[0].value = True
+            select = data.attributes.new(".selection", 'BOOLEAN', 'POINT')
+            for i in range(points):
+                select.data[i].value = i == 0
+        link(bpy.data.objects.new("Circle", data), target())
+        bpy.ops.object.mode_set(mode='EDIT')
+        t = ts()
+        t.use_proportional_edit = True
+        t.use_proportional_connected = True
+        t.proportional_edit_falloff = 'LINEAR'
+        t.proportional_size = 0.25
+        yield from scene_ready()
+
+        def now():
+            data = bpy.context.object.data
+            if kind == "curve":
+                return [p.co.to_3d() for p in data.splines[0].points]
+            return [p.position.copy() for p in data.points]
+        inp(trigger=True)
+        yield 4
+        yield from pull(PULL)
+        moved = [(a - b).length for a, b in zip(now(), cos)]
+        check("cyclic_" + kind, moved[0] > 0.1 and moved[1] > 0.02 and
+              all(abs(moved[i] - moved[-i]) < 2e-3 for i in range(1, points)), moved)
+        inp(trigger=False)
+        yield 6
+        ts().use_proportional_edit = False
+
+
 @part
 def stack():
     fresh()
@@ -959,6 +1201,17 @@ def cloth():
     ts().mesh_select_mode = (True, False, False)
     bpy.ops.object.mode_set(mode='EDIT')
     yield 6
+    # Nothing to pin without a selection.
+    bpy.ops.mesh.select_all(action='DESELECT')
+    yield 3
+    menu("PHYSICS_PIN")
+    yield 6
+    check("cloth_pin_nothing", len(ob("Cloth").vertex_groups) == 0, ob("Cloth").vertex_groups.keys())
+    bm = bmesh.from_edit_mesh(ob("Cloth").data)
+    for v in bm.verts:
+        v.select = v.co.y > 0.19
+    bmesh.update_edit_mesh(ob("Cloth").data)
+    yield 4
     menu("PHYSICS_PIN")
     yield lambda: ob("Cloth").modifiers[0].settings.vertex_group_mass
     check("cloth_pin", ob("Cloth").modifiers[0].settings.vertex_group_mass == "Pin", ob("Cloth").vertex_groups.keys())

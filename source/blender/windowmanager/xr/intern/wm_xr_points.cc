@@ -127,11 +127,17 @@ static void wm_xr_points_visit_flag(const int index,
 }
 
 static void wm_xr_points_visit_bpoint(
-    const int index, BPoint &bp, const int strand, const XrPointsWrite write, XrPointsVisitFn fn)
+    const int index,
+    BPoint &bp,
+    const int strand,
+    const bool is_cyclic,
+    const XrPointsWrite write,
+    XrPointsVisitFn fn)
 {
   XrEditPoint point;
   point.select = (bp.f1 & SELECT) != 0;
   point.strand = strand;
+  point.is_cyclic = is_cyclic;
   wm_xr_points_visit_flag(index, bp.vec, bp.f1, decltype(bp.f1)(SELECT), point, write, fn);
 }
 
@@ -142,6 +148,7 @@ static void wm_xr_points_visit_nurbs(ListBaseT<Nurb> &nurbs,
   int index = 0;
   int strand = 0;
   for (Nurb &nu : nurbs) {
+    const bool is_cyclic = (nu.flagu & CU_NURB_CYCLIC) != 0;
     if (nu.type == CU_BEZIER) {
       for (BezTriple &bezt : MutableSpan(nu.bezt, nu.pntsu)) {
         const int knot = index;
@@ -153,6 +160,7 @@ static void wm_xr_points_visit_nurbs(ListBaseT<Nurb> &nurbs,
         const bool any_select = ((bezt.f1 | bezt.f2 | bezt.f3) & SELECT) != 0;
         XrEditPoint point;
         point.strand = strand;
+        point.is_cyclic = is_cyclic;
         point.select = knot_select;
         wm_xr_points_visit_flag(
             knot, bezt.vec[1], bezt.f2, decltype(bezt.f2)(SELECT), point, write, fn);
@@ -180,7 +188,7 @@ static void wm_xr_points_visit_nurbs(ListBaseT<Nurb> &nurbs,
       const int nu_strand = (nu.pntsv > 1) ? -1 : strand;
       for (BPoint &bp : MutableSpan(nu.bp, nu.pntsu * nu.pntsv)) {
         if (!bp.hide) {
-          wm_xr_points_visit_bpoint(index, bp, nu_strand, write, fn);
+          wm_xr_points_visit_bpoint(index, bp, nu_strand, is_cyclic, write, fn);
         }
         index++;
       }
@@ -257,6 +265,7 @@ static void wm_xr_points_visit_curves(bke::CurvesGeometry &curves,
   }
   const bool has_handles = curves.has_curve_with_type(CURVE_TYPE_BEZIER);
   const VArray<int8_t> curve_types = curves.curve_types();
+  const VArray<bool> cyclic = curves.cyclic();
   const std::array<StringRef, 3> selection_names = {
       ".selection", ".selection_handle_left", ".selection_handle_right"};
   const float4x4 from_object = to_object ? math::invert(*to_object) : float4x4::identity();
@@ -290,6 +299,7 @@ static void wm_xr_points_visit_curves(bke::CurvesGeometry &curves,
       point.co = to_object ? math::transform_point(*to_object, positions[i]) : positions[i];
       point.select = selection[kind][i];
       point.strand = first_strand + point_to_curve[i];
+      point.is_cyclic = cyclic[point_to_curve[i]];
       if (kind > 0) {
         point.is_handle = true;
         point.is_follower = selection[0][i];
@@ -352,7 +362,7 @@ static void wm_xr_points_visit(const Scene &scene,
       Lattice &lt = *id_cast<Lattice *>(obedit.data)->editlatt->latt;
       for (BPoint &bp : MutableSpan(lt.def, lt.pntsu * lt.pntsv * lt.pntsw)) {
         if (!bp.hide) {
-          wm_xr_points_visit_bpoint(index, bp, -1, write, fn);
+          wm_xr_points_visit_bpoint(index, bp, -1, false, write, fn);
         }
         index++;
       }
@@ -623,7 +633,7 @@ static void wm_xr_points_select_update(bContext *C, Object &obedit)
   WM_event_add_notifier(C, NC_GEOM | ND_SELECT, obedit.data);
 }
 
-void wm_xr_points_select_by(bContext *C,
+bool wm_xr_points_select_by(bContext *C,
                             Object &obedit,
                             const bool select,
                             const FunctionRef<bool(const float3 &co)> fn)
@@ -647,7 +657,7 @@ void wm_xr_points_select_by(bContext *C,
     });
   }
   if (changed.is_empty()) {
-    return;
+    return false;
   }
   wm_xr_points_visit(
       scene, obedit, XrPointsWrite::Select, [&](const int index, XrEditPoint &point) {
@@ -656,6 +666,7 @@ void wm_xr_points_select_by(bContext *C,
         }
       });
   wm_xr_points_select_update(C, obedit);
+  return true;
 }
 
 /** Make the picked element the active one. */
@@ -1434,6 +1445,8 @@ void XrPointsExtrude::clear()
   items_.clear();
 }
 
+static constexpr int bone_select_flags = BONE_SELECTED | BONE_ROOTSEL | BONE_TIPSEL;
+
 bool XrPointsExtrude::run(bContext *C)
 {
   this->clear();
@@ -1457,6 +1470,13 @@ bool XrPointsExtrude::run(bContext *C)
           [&](ed::greasepencil::MutableDrawingInfo &info, const float4x4 & /*to_object*/) {
             item.curves.append(info.drawing.strokes());
           });
+    }
+    else if (ob->type == OB_ARMATURE) {
+      const bArmature &arm = *id_cast<bArmature *>(ob->data);
+      for (EditBone &ebone : *arm.edbo) {
+        item.bones.append({&ebone, ebone.flag & bone_select_flags});
+      }
+      item.bone_active = arm.act_edbone;
     }
     items_.append(std::move(item));
   }
@@ -1513,6 +1533,23 @@ void XrPointsExtrude::cancel(bContext *C)
     }
   }
   wm_xr_points_operator_call_nested(C, *obact, XrPointsOperator::Delete);
+
+  /* Back to the selection from before. */
+  for (const Item &item : items_) {
+    if (!wm_xr_direct_edit_objects(C).contains(item.obedit)) {
+      continue;
+    }
+    bArmature &arm = *id_cast<bArmature *>(item.obedit->data);
+    for (const Item::Bone &bone : item.bones) {
+      if (BLI_findindex(arm.edbo, bone.ebone) != -1) {
+        bone.ebone->flag = eBone_Flag((bone.ebone->flag & ~bone_select_flags) | bone.flag);
+      }
+    }
+    if (item.bone_active && BLI_findindex(arm.edbo, item.bone_active) != -1) {
+      arm.act_edbone = item.bone_active;
+    }
+    wm_xr_points_select_update(C, *item.obedit);
+  }
   this->clear();
 }
 
