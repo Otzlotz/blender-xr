@@ -1645,8 +1645,10 @@ struct XrHandToolData {
   /** Tools of `wm_xr_mesh_tools.cc`, null for the others. */
   std::unique_ptr<XrMeshTool> mesh_tool;
   XrMeshToolInput input;
-  /** Bisect: nothing was selected, so everything was. */
-  bool deselect_on_cancel = false;
+  /** Bisect: no face was selected, so everything was. */
+  bool is_all_selected = false;
+  /** The vertices and edges that were selected before that, if any. */
+  XrLiveOperator selection;
   /** Pressing the trigger changed the selection. */
   bool is_selection_changed = false;
 };
@@ -1957,6 +1959,15 @@ static void wm_xr_hand_tool_mesh_tool_clear(bContext *C, XrHandToolData *data)
   data->mesh_tool.reset();
 }
 
+/** Bisect: back to the selection from before the trigger was pressed. */
+static void wm_xr_hand_tool_selection_restore(bContext *C, XrHandToolData *data)
+{
+  if (data->is_all_selected) {
+    EDBM_mesh_deselect_all_multi(C);
+    data->selection.restore(C);
+  }
+}
+
 /** B/Y: back to the start state. A painted selection stays, it can be undone. */
 static void wm_xr_hand_tool_restore(bContext *C, XrHandToolData *data)
 {
@@ -1965,9 +1976,7 @@ static void wm_xr_hand_tool_restore(bContext *C, XrHandToolData *data)
     data->pulls.clear();
     wm_xr_hand_tool_mesh_tool_clear(C, data);
     data->live.restore(C);
-    if (data->deselect_on_cancel) {
-      EDBM_mesh_deselect_all_multi(C);
-    }
+    wm_xr_hand_tool_selection_restore(C, data);
     data->is_cancelled = true;
   }
   data->tool = XR_HAND_TOOL_HAND;
@@ -2017,7 +2026,10 @@ static bool wm_xr_hand_tool_mesh_tool_begin(bContext *C,
         return num;
       };
       if (count_selected() == 0) {
-        data->deselect_on_cancel = true;
+        data->is_all_selected = true;
+        if (wm_xr_direct_selected_num(C) > 0) {
+          data->selection.init(obedit, objects);
+        }
         for (Object *ob : objects) {
           EDBM_flag_enable_all(BKE_editmesh_from_object(ob)->bm, BM_ELEM_SELECT);
         }
@@ -2424,8 +2436,8 @@ static wmOperatorStatus wm_xr_hand_tool_modal(bContext *C, wmOperator *op, const
 
   if (event->val == KM_RELEASE && data->mesh_tool) {
     const bool is_changed = data->mesh_tool->finish(C, data->input);
-    if (!is_changed && data->deselect_on_cancel) {
-      EDBM_mesh_deselect_all_multi(C);
+    if (!is_changed) {
+      wm_xr_hand_tool_selection_restore(C, data);
     }
     const bool is_selection_changed = data->is_selection_changed;
     wm_xr_hand_tool_exit(C, op);

@@ -5,7 +5,7 @@
 """
 Gizmos for the empty hand, "Affect Only", pivot, 3D cursor, parenting and physics.
 PART=gizmo_light,gizmo_camera,gizmo_nodes,gizmo_misc,gizmo_near,origin,parents,pivot,cursor,
-     menu_cursor,parent,grab_sim,stack,cloth
+     menu_cursor,parent,grab_sim,rigid_undo,stack,cloth
 
 See README.md. Each part is a generator: it yields the number of updates of the XR session to wait
 for, or a function to wait for until it returns something.
@@ -820,6 +820,33 @@ def grab_sim():
     check("sim_cancel_settings_stay", settings("Cube") == before)
     yield from play(False)
     check("sim_paused", not playing())
+
+
+@part
+def rigid_undo():
+    """Choosing the other type of rigid body in the menu is one undo step, whatever is selected."""
+    def types():
+        return {n: ob(n).rigid_body.type if ob(n).rigid_body else None for n in "AB"}
+
+    for name, second in (("rigid_type", 'ACTIVE'), ("rigid_type_and_add", None)):
+        fresh()
+        for i, (n, kind) in enumerate((("B", second), ("A", 'ACTIVE'))):
+            add_cube(n, target(right=0.3 * i))
+            if kind:
+                rigid(n, kind)
+        yield from scene_ready()
+        for n in "BA":
+            ob(n).select_set(True)
+            bpy.context.view_layer.objects.active = ob(n)
+        undo_push()
+        before = types()
+        menu("RIGID_BODY_PASSIVE")
+        yield lambda: set(types().values()) == {'PASSIVE'}
+        yield 4
+        check(name + "_changes", set(types().values()) == {'PASSIVE'}, types())
+        undo()
+        yield 6
+        check(name + "_one_undo_step", types() == before, (before, types()))
 
 
 @part

@@ -158,7 +158,6 @@ static void wm_xr_object_rigid_body_set(bContext *C, wmOperator *op, const eRigi
   }
   Vector<PointerRNA> selected;
   CTX_data_selected_editable_objects(C, &selected);
-  bool has_type_change = false;
   for (const PointerRNA &ptr : selected) {
     Object *ob_selected = static_cast<Object *>(ptr.data);
     if (ob_selected->rigidbody_object && ob_selected->rigidbody_object->type != type) {
@@ -167,12 +166,9 @@ static void wm_xr_object_rigid_body_set(bContext *C, wmOperator *op, const eRigi
       PropertyRNA *prop = RNA_struct_find_property(&ptr_rb, "type");
       RNA_property_enum_set(&ptr_rb, prop, type);
       RNA_property_update(C, &ptr_rb, prop);
-      has_type_change = true;
     }
   }
-  if (has_type_change) {
-    ED_undo_push(C, "Rigid Body Type");
-  }
+  /* This adds the undo step, also if all of them are rigid bodies already. */
   wm_xr_object_operator_call(
       C, "RIGIDBODY_OT_objects_add", [&](PointerRNA &ptr) { RNA_enum_set(&ptr, "type", type); });
 }
