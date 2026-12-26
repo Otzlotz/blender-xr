@@ -2525,17 +2525,8 @@ static bool wm_xr_ui_menu_item_exec(wmXrSessionState *state,
       tools.snap_align_rotation = !tools.snap_align_rotation;
       return true;
     }
-    return wm_xr_animation_command_keeps_menu(id) || wm_xr_menu_command_keeps_menu(id);
-  }
-  if (id >= XR_UI_COMMAND_DIRECT_FIRST) {
-    float location[3];
-    if (location_base) {
-      float nav_mat[4][4];
-      wm_xr_pose_scale_to_mat(&state->nav_pose, state->viewer_scale, nav_mat);
-      mul_v3_m4v3(location, nav_mat, location_base);
-    }
-    wm_xr_tools_command_add(state, id, location_base ? location : nullptr);
-    return wm_xr_motion_command_keeps_menu(id) || wm_xr_menu_command_keeps_menu(id);
+    return wm_xr_animation_command_keeps_menu(id) || wm_xr_motion_command_keeps_menu(id) ||
+           wm_xr_menu_command_keeps_menu(id);
   }
   if (id >= XR_UI_MENU_ITEM_OPERATOR) {
     const int command = XR_UI_COMMAND_OPERATOR_FIRST + (id - XR_UI_MENU_ITEM_OPERATOR);

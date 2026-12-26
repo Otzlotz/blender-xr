@@ -292,6 +292,23 @@ if "bisect" in P:
     release()
     unchanged("bisect_beside")
     step(lambda: check("bisect_beside_selection", selected() == 0, selected()), 0.1)
+    # Without a selected face it cuts everything. Selected vertices are still selected if it doesn't.
+    def corners():
+        return [v.co.z > 0 and v.co.y > 0 for v in bm().verts], sum(v.select for v in bm().verts)
+    for name in ("bisect_cancel_selection", "bisect_beside_vertices"):
+        cubes(mode='VERT')
+        step(in_window(lambda: (pick_now(lambda c: c.y > 0.09 and c.z > 0.09),
+                                bpy.ops.ed.undo_push(message="setup selection"), CTX.update(start=mesh()))), 0.7)
+        step(lambda: check("bisect_setup", corners()[1] == 2 and selected() == 0, corners()), 0.1)
+        if name == "bisect_cancel_selection":
+            step(inside)
+            do(trigger=True, wait=1.0)
+            cancelled("bisect_vertices")
+        else:
+            step(lambda: inp(offset=tuple(Vector(CTX["in"]) + Vector((0, 0.5, 0)))))
+            do(trigger=True)
+            release()
+        step(lambda n=name: check(n, [v.select for v in bm().verts] == corners()[0], corners()), 0.1)
 
 if "spin" in P:
     def spin(steps, angle):

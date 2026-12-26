@@ -22,6 +22,7 @@
 
 #include "BKE_context.hh"
 #include "BKE_deform.hh"
+#include "BKE_editmesh.hh"
 #include "BKE_lib_id.hh"
 #include "BKE_main.hh"
 #include "BKE_modifier.hh"
@@ -48,6 +49,8 @@
 
 #include "WM_api.hh"
 #include "WM_types.hh"
+
+#include "bmesh.hh"
 
 #include "wm_xr_intern.hh"
 
@@ -158,7 +161,6 @@ static void wm_xr_object_rigid_body_set(bContext *C, wmOperator *op, const eRigi
   }
   Vector<PointerRNA> selected;
   CTX_data_selected_editable_objects(C, &selected);
-  bool has_type_change = false;
   for (const PointerRNA &ptr : selected) {
     Object *ob_selected = static_cast<Object *>(ptr.data);
     if (ob_selected->rigidbody_object && ob_selected->rigidbody_object->type != type) {
@@ -167,12 +169,9 @@ static void wm_xr_object_rigid_body_set(bContext *C, wmOperator *op, const eRigi
       PropertyRNA *prop = RNA_struct_find_property(&ptr_rb, "type");
       RNA_property_enum_set(&ptr_rb, prop, type);
       RNA_property_update(C, &ptr_rb, prop);
-      has_type_change = true;
     }
   }
-  if (has_type_change) {
-    ED_undo_push(C, "Rigid Body Type");
-  }
+  /* This adds the undo step, also if all of them are rigid bodies already. */
   wm_xr_object_operator_call(
       C, "RIGIDBODY_OT_objects_add", [&](PointerRNA &ptr) { RNA_enum_set(&ptr, "type", type); });
 }
@@ -245,6 +244,10 @@ static void wm_xr_object_cloth_pin(bContext *C, wmOperator *op)
     BKE_report(op->reports, RPT_WARNING, "Add cloth to the object first");
     return;
   }
+  if (ob->type != OB_MESH || BKE_editmesh_from_object(ob)->bm->totvertsel == 0) {
+    BKE_report(op->reports, RPT_WARNING, "Select the vertices that hold the cloth first");
+    return;
+  }
   ClothModifierData *clmd = reinterpret_cast<ClothModifierData *>(md);
   const int groups_num = BKE_object_defgroup_count(ob);
   wmWindowManager *wm = CTX_wm_manager(C);
@@ -278,8 +281,11 @@ static void wm_xr_object_physics_bake(bContext *C)
   if (ED_screen_animation_playing(CTX_wm_manager(C))) {
     ED_screen_animation_play(C, 0, 0);
   }
-  /* An older bake would stay. */
+  /* An older bake would stay. Only one undo step for both. */
+  wmWindowManager *wm = CTX_wm_manager(C);
+  wm->op_undo_depth++;
   wm_xr_object_operator_call(C, "PTCACHE_OT_free_bake_all");
+  wm->op_undo_depth--;
   wm_xr_object_operator_call(
       C, "PTCACHE_OT_bake_all", [](PointerRNA &ptr) { RNA_boolean_set(&ptr, "bake", true); });
 }

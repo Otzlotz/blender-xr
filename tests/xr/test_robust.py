@@ -5,7 +5,8 @@
 """
 What can go wrong around a VR session: ending it in the middle of an action (from Blender or by
 the headset), loading files, undo and mode changes while something is held, closing windows, and
-random input. One case per run: PART=<case>, or PART=fuzz SEED=n [STEPS_N=n].
+random input. One case per run: PART=<case>, or PART=fuzz SEED=n [STEPS_N=n]
+(fuzz_tools: with all hand tools, menu commands and types of objects).
 
 See README.md.
 """
@@ -413,7 +414,7 @@ elif PART == "close_windows":
     step(lambda: (scene(), cube().select_set(True)), 1.0)
     step(lambda: bpy.ops.wm.xr_debug_gesture(command=6), 2.0)
     step(lambda: check("command_runs", len(bpy.data.objects) == 2, len(bpy.data.objects)), 0.1)
-elif PART == "fuzz":
+elif PART in {"fuzz", "fuzz_tools"}:
     seed = int(os.environ.get("SEED", "1"))
     rnd = random.Random(seed)
 
@@ -427,7 +428,7 @@ elif PART == "fuzz":
                 fn()
                 if push:
                     bpy.ops.ed.undo_push(message="Fuzz")
-        except (RuntimeError, StopIteration, AttributeError, TypeError) as ex:
+        except (RuntimeError, StopIteration, AttributeError, KeyError, TypeError) as ex:
             log("(op)", str(ex).strip()[:100])
 
     def key(key_type, **modifiers):
@@ -498,6 +499,70 @@ elif PART == "fuzz":
         ("tab", 3, lambda: key('TAB')),
         ("frame", 1, lambda: ops(lambda: bpy.context.scene.frame_set(rnd.randrange(20)), False)),
     ]
+
+    if PART == "fuzz_tools":
+        # The tools in the hand and the menu commands for all types of objects.
+        def add_any():
+            kind = rnd.choice([
+                bpy.ops.mesh.primitive_cube_add, bpy.ops.mesh.primitive_grid_add,
+                bpy.ops.curve.primitive_bezier_curve_add, bpy.ops.curve.primitive_nurbs_path_add,
+                bpy.ops.surface.primitive_nurbs_surface_sphere_add, bpy.ops.object.metaball_add,
+                bpy.ops.object.armature_add, bpy.ops.object.text_add, bpy.ops.object.camera_add,
+                bpy.ops.object.light_add, bpy.ops.object.empty_add, bpy.ops.object.grease_pencil_add,
+                bpy.ops.object.curves_random_add, bpy.ops.object.pointcloud_random_add])
+            if bpy.context.object and bpy.context.object.mode != 'OBJECT':
+                bpy.ops.object.mode_set(mode='OBJECT')
+                bpy.ops.ed.undo_push(message="Fuzz")
+            kind(location=CTX["loc"] + CTX["dir"] * rnd.uniform(0.3, 0.8), **(
+                {"scale": (0.1,) * 3} if kind.idname_py().startswith(("mesh", "curve", "surface")) else {}))
+            if kind.idname_py() in {"object.armature_add", "object.grease_pencil_add", "object.metaball_add"}:
+                bpy.context.object.scale = (0.2,) * 3
+
+        def key_pose():
+            ob = bpy.context.object
+            if ob.type == 'ARMATURE':
+                bpy.ops.object.mode_set(mode='POSE')
+            for b in ob.pose.bones:
+                b.rotation_mode = 'XYZ'
+                for frame in (1, 10, 20):
+                    b.rotation_euler.x = rnd.uniform(-1, 1)
+                    b.keyframe_insert("rotation_euler", frame=frame)
+
+        def key_object():
+            for frame in (1, 10, 20):
+                bpy.context.object.location.x += rnd.uniform(-0.1, 0.1)
+                bpy.context.object.keyframe_insert("location", frame=frame)
+
+        def select():
+            for ob in bpy.context.view_layer.objects:
+                if ob.mode == 'OBJECT':
+                    ob.select_set(rnd.random() < 0.5)
+
+        def select_all():
+            ob = bpy.context.object
+            idname = {'MESH': "mesh", 'CURVE': "curve", 'SURFACE': "curve", 'ARMATURE': "armature", 'META': "mball",
+                      'CURVES': "curves", 'POINTCLOUD': "pointcloud", 'GREASEPENCIL': "grease_pencil"}[ob.type]
+            getattr(bpy.ops, "pose" if ob.mode == 'POSE' else idname).select_all(action=rnd.choice(['SELECT', 'DESELECT', 'INVERT']))
+
+        # Not: saving, windows of the desktop and rendering.
+        commands = ([5, 6, 8, 9, 10, 12, 13, 14, 15, 16, 17, 18, 19, 21, 22, 23, 24, 25, 28] + list(range(29, 46)) +
+                    list(range(4000, 4050)) + list(range(5000, 5075)) + list(range(5300, 5316)) + [5400] +
+                    list(range(5500, 5525)) * 2 + list(range(6000, 6007)) * 2 + [6020, 6021] + list(range(7000, 7007)) * 3)
+        bpy.context.scene.frame_end = 20
+        actions = [a for a in actions if a[0] not in {"hand_tool", "layout", "add", "key", "vr_command"}] + [
+            ("hand_tool", 14, lambda: hand_tool(rnd.choice(list(range(12)) + list(range(100, 106))))),
+            ("add_any", 5, lambda: ops(add_any)),
+            ("key_pose", 3, lambda: ops(key_pose)),
+            ("key_object", 2, lambda: ops(key_object)),
+            ("select", 3, lambda: ops(select)),
+            ("select_all", 5, lambda: ops(select_all)),
+            ("edit", 6, lambda: ops(lambda: bpy.ops.object.mode_set(mode=rnd.choice(['EDIT', 'EDIT', 'POSE'])))),
+            ("command", 20, lambda: command(rnd.choice(commands))),
+        ]
+
+    def command(number):
+        log("command", number)
+        bpy.ops.wm.xr_debug_gesture(command=number)
 
     def close_window(win):
         if win:

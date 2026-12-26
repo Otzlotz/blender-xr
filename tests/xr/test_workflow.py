@@ -4,7 +4,7 @@
 
 """
 Modeling a computer mouse in VR with the radial menus and hand tools only.
-PART=model,modifiers,view,hints,together. SHOT=1 saves screenshots.
+PART=model,modifiers,view,labels,hints,toggles,together. SHOT=1 saves screenshots.
 
 See README.md.
 """
@@ -292,6 +292,31 @@ if "hints" in P:
     shot("work_hints")
     cmd("MENU_ITEM_BUTTON_HINTS", 1.0)
     expect("hints_off", lambda st: (st["hints"] == [0, 0], st["hints"]))
+
+if "toggles" in P:
+    # Switches of curves and bones: the menu stays open and shows the new state.
+    def add(kind):
+        def run():
+            empty()
+            getattr(getattr(bpy.ops, kind[0]), kind[1])(location=CTX["loc"] + CTX["dir"] * 0.6)
+            bpy.ops.object.mode_set(mode='EDIT')
+            bpy.ops.ed.undo_push(message="toggles")
+        step(run, 1.5)
+
+    def toggle(name, label, menu):
+        choose(menu, label)
+        expect(name + "_keeps_menu", lambda st: (st["radial"], st["radial"]))
+        expect(name + "_shows_state", lambda st: ("*" + label in st["labels"], st["labels"]))
+        choose(label)
+        expect(name + "_shows_off", lambda st: (st["radial"] and label in st["labels"], st["labels"]))
+        close_menu()
+
+    add(("curve", "primitive_bezier_curve_add"))
+    toggle("thickness", "Thickness", "Curve...")
+    toggle("scale_radius", "Scale Radius", "Transform...")
+    add(("object", "armature_add"))
+    toggle("bone_size", "Scale Bone Size", "Transform...")
+    toggle("bone_mirror", "Mirror X", "Transform...")
 
 if "together" in P:
     # What the menus, messages, text objects and the search trees of large meshes do together.

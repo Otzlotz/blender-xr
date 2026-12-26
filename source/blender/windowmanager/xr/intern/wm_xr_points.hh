@@ -44,6 +44,8 @@ struct XrEditPoint {
   int parent = -1;
   /** Curve the point is part of (consecutive points are connected), -1 if none. */
   int strand = -1;
+  /** That curve is closed: its last point is connected with the first one. */
+  bool is_cyclic = false;
 };
 
 /** Can the points of \a obedit (in edit mode) be edited with the hands? */
@@ -88,8 +90,9 @@ bool wm_xr_points_pick(const Scene &scene,
 
 /** Select or deselect the picked point (with its handles) or bone and make it active. */
 void wm_xr_points_select(bContext *C, Object &obedit, const XrPointPick &pick, bool select);
-/** Select or deselect all points (not handles) for which \a fn returns true (world space). */
-void wm_xr_points_select_by(bContext *C,
+/** Select or deselect all points (not handles) for which \a fn returns true (world space).
+ * \return True if the selection changed. */
+bool wm_xr_points_select_by(bContext *C,
                             Object &obedit,
                             bool select,
                             FunctionRef<bool(const float3 &co)> fn);
@@ -165,6 +168,13 @@ class XrPointsExtrude {
     Vector<bke::CurvesGeometry> curves;
     /** Legacy curves and surfaces. */
     CurveEditBackup *curve_backup = nullptr;
+    /** Armatures: only the selection, the new bones are deleted. */
+    struct Bone {
+      EditBone *ebone;
+      int flag;
+    };
+    Vector<Bone> bones;
+    EditBone *bone_active = nullptr;
   };
   Vector<Item> items_;
 

@@ -31,6 +31,8 @@ f_5|290|test_robust.py|PART=fuzz SEED=5|
 f_6|290|test_robust.py|PART=fuzz SEED=6|
 f_7|290|test_robust.py|PART=fuzz SEED=7|
 f_9|290|test_robust.py|PART=fuzz SEED=9|
+f_tools_1|290|test_robust.py|PART=fuzz_tools SEED=2 STEPS_N=170|
+f_tools_2|290|test_robust.py|PART=fuzz_tools SEED=6 STEPS_N=170|
 g_browser|170|test_grab.py|PART=browser|
 g_cancel|170|test_grab.py|PART=cancel,locks,prop|
 g_edge|170|test_grab.py|PART=edge|
@@ -86,6 +88,7 @@ d_hair|500|test_draw.py|PART=hair|
 w_model|290|test_workflow.py|PART=model|
 w_mods|250|test_workflow.py|PART=modifiers|
 w_view|250|test_workflow.py|PART=view,hints|
+w_toggles|250|test_workflow.py|PART=toggles|
 w_together|290|test_workflow.py|PART=together|
 n_popup|110|test_editors.py|PART=popup|
 n_report|110|test_editors.py|PART=report|
@@ -122,6 +125,9 @@ o_menus|290|test_object_tools.py|PART=menu_cursor,parent|
 o_origin|290|test_object_tools.py|PART=origin,parents|
 o_physics|290|test_object_tools.py|PART=stack,cloth|
 o_pivot|290|test_object_tools.py|PART=pivot,cursor|
+o_rigid|200|test_object_tools.py|PART=rigid_undo|
+o_undo|200|test_object_tools.py|PART=bake_undo,empty_undo,bone_extrude|
+o_skewed|200|test_object_tools.py|PART=skewed,cyclic|
 o_sim|290|test_object_tools.py|PART=grab_sim|
 t_touch|150|test_touch.py|PART=touch|
 t_nodes|150|test_touch.py|PART=nodes|
@@ -134,7 +140,7 @@ b_layout|150|test_touch.py|PART=layout|
 b_first|100|test_touch.py|PART=first|
 m_slide|290|test_mesh_tools.py|PART=slide|
 m_fatten|250|test_mesh_tools.py|PART=fatten|
-m_bisect|350|test_mesh_tools.py|PART=bisect|
+m_bisect|420|test_mesh_tools.py|PART=bisect|
 m_spin|200|test_mesh_tools.py|PART=spin|
 m_rip|200|test_mesh_tools.py|PART=rip|
 m_knife|200|test_mesh_tools.py|PART=knife,menu|

@@ -7,9 +7,10 @@ with the option `WITH_XR_TEST_INPUT` (see `wm_xr_test_input.hh`). Never enable i
 ## Setup (Linux)
 
     apt install monado-service libopenxr1-monado xvfb libgl1-mesa-dri mesa-vulkan-drivers
-    cmake -DWITH_XR_TEST_INPUT=ON -DWITH_IK_SOLVER=ON ../build && ninja -C ../build install
+    cmake -DWITH_XR_TEST_INPUT=ON -DWITH_IK_SOLVER=ON -DWITH_BULLET=ON ../build && ninja -C ../build install
 
-`n_ik` needs `WITH_IK_SOLVER`, which is off in the lite configuration.
+`n_ik` needs `WITH_IK_SOLVER` and the rigid bodies in `o_*` need `WITH_BULLET`, both are off in the lite
+configuration.
 The brush tests need the bundled assets (Git LFS, `assets/`).
 
 ## Running
@@ -26,6 +27,7 @@ The brush tests need the bundled assets (Git LFS, `assets/`).
 - `test_touch.py` with `PART=rate TIME=200` measures frames per second with and without the floating
   bars. `SHOT=1` saves pictures of the windows, but can make a run hang.
 - `test_robust.py` with `PART=fuzz SEED=n` does random things, the same ones for the same seed.
+  `PART=fuzz_tools` also uses all hand tools, menu commands and types of objects.
 
 `smoke_test.py` needs none of this. It checks that a build starts and that its VR add-on can be used
 on a machine without an OpenXR runtime.
